@@ -215,8 +215,9 @@ Format-agnostic layer between resolve and compile. Reads files, transforms to JS
 |---|---|---|
 | `transform.ts` | `Transformer`, `TransformerOptions` | oxc (native) → sucrase (fallback) |
 | `cache.ts` | `JscCache`, `isRemote()`, `isFileBackedPath()` | L1 memory + L2 disk bytecode cache with content-identity freshness |
+| `source-map.ts` | `composeSourceMaps()`, `traceSourceMap()` | Compose transform maps and trace diagnostics back to original source |
 
-`source/` contains **exactly** the two files in the table — there is no barrel
+`source/` contains the files in the table — there is no barrel
 `index.ts` (consumers import `../source/transform` and `../source/cache`
 directly), and no `source/oxc.ts` or `source/scan.ts`: those modules are
 top-level `cts/src/oxc.ts` (`OxcTranspiler`, `OxcModule`, `isOxcModule()`,
@@ -224,6 +225,13 @@ top-level `cts/src/oxc.ts` (`OxcTranspiler`, `OxcModule`, `isOxcModule()`,
 `hasImportAttributes()`, `isTsLikePath()`, `isScannablePath()`, `isWasmPath()`) —
 both listed in the top-level table above. `import-scanner.ts` imports them
 as `./oxc` and `./scan`, not `./source/…`.
+
+Parser grammar and decorator-lowering conformance tests belong with their
+transformer implementation: `deps/sucrase/test/` and `../ext-oxc/`. CTS tests
+should cover only pipeline integration, such as backend selection, CJS
+preprocessing, diagnostic adaptation, source-map composition, and module
+loading. Do not duplicate transformer syntax or Stage-3 semantics fixtures in
+the root `tests/cts/` suite.
 
 ### utils/ — Utilities
 No circular deps. Used everywhere.

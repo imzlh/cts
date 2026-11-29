@@ -1,10 +1,12 @@
 import { transformCnoCode } from '../../deps/sucrase/src/cno';
+import { transformCnoCapture } from '../../deps/sucrase/src/cnoCapture';
 import { dirname, joinPaths, hasSchemeId, isAbsolute, normalizePath, toPosixPath, readText, errMsg, log } from '../utils';
 import { err, ErrorKind, TransformError } from '../errors';
 import type { OxcTranspiler } from '../oxc';
 import { decodeStringToken, extractImports } from '../scan';
 import { parse } from '../../deps/sucrase/src/parser';
 import { TokenType } from '../../deps/sucrase/src/parser/tokenizer/types';
+import { composeSourceMaps, traceSourceMap } from './source-map';
 
 const engine = import.meta.use('engine');
 const smap = import.meta.use('sourcemap');
@@ -99,7 +101,7 @@ export class Transformer {
                     }
                     log.debug('transformer', () => `oxc fallback to sucrase: ${filename}`);
                 }
-                rejectNativeTransformFallback(code, filename, kind);
+                rejectBundleTransformFallback(code, filename, kind);
                 // .cts keeps TS strip + unused imports (CJS require/exports intact).
                 return this.run(
                     code, filename,
@@ -139,16 +141,14 @@ export class Transformer {
                     }
                     log.debug('transformer', () => `oxc fallback to sucrase: ${filename}`);
                 }
-                rejectNativeTransformFallback(code, filename, kind);
-                return {
-                    code: this.run(
-                        code, filename,
-                        kind !== KIND_JSX && kind !== KIND_JS_TRANSFORM,
-                        kind === KIND_TSX || kind === KIND_JSX,
-                        mapKey,
-                        kind === KIND_CTS,
-                    ),
-                };
+                rejectBundleTransformFallback(code, filename, kind);
+                return this.runSucrase(
+                    code, filename,
+                    kind !== KIND_JSX && kind !== KIND_JS_TRANSFORM,
+                    kind === KIND_TSX || kind === KIND_JSX,
+                    mapKey,
+                    kind === KIND_CTS,
+                );
             }
             case KIND_JSON: return { code: `export default ${code};` };
             default:
@@ -211,7 +211,7 @@ export class Transformer {
                     log.debug('transformer', () => `oxc fallback to sucrase: ${filename}`);
                 }
                 const decoded = engine.decodeString(bytes);
-                rejectNativeTransformFallback(decoded, filename, kind);
+                rejectBundleTransformFallback(decoded, filename, kind);
                 return this.run(
                     decoded, filename,
                     kind !== KIND_JSX && kind !== KIND_JS_TRANSFORM,
@@ -235,7 +235,7 @@ export class Transformer {
         }
     }
 
-    private registerSourceMap(name: string, sourceMap: string | Uint8Array): void {
+    private registerSourceMap(name: string, sourceMap: string | Uint8Array | object): void {
         try {
             smap.load(name, sourceMap);
             this.runtimeMappedKeys.add(name);
@@ -283,32 +283,47 @@ export class Transformer {
     /** Strip TS/JSX for CJS; does not rewrite ESM import/export. */
     transformForCjs(code: string, filename: string, lang?: string, mapKey?: string): string {
         code = stripShebang(code);
-        switch (sourceKind(filename, lang)) {
-            case KIND_TS:
-            case KIND_CTS:
-                code = this.run(code, filename, true, false, mapKey, true);
-                break;
-            case KIND_TSX:
-                code = this.run(code, filename, true, true, mapKey, true);
-                break;
-            case KIND_JSX:
-                code = this.run(code, filename, false, true, mapKey);
-                break;
-            default:
-                log.debug('transformer', () => `cjs passthrough: ${filename}`);
-                this.loadInlineSourceMap(mapKey ?? filename, filename, code);
-        }
-        const bundleFeature = hasBundleFeatureImport(code, false);
-        const decorators = hasDecoratorSyntax(code, false);
-        if (!bundleFeature && !decorators) return code;
-        const lowered = this.getOxc()?.transpileCapture(code, filename, mapKey, 'js', true);
-        if (lowered !== undefined && lowered !== null) {
-            if (this.sourceMaps && lowered.sourceMap) {
-                this.registerSourceMap(mapKey ?? filename, lowered.sourceMap);
+        const kind = sourceKind(filename, lang);
+        const isTypeScript = kind === KIND_TS || kind === KIND_CTS || kind === KIND_TSX;
+        const isJSX = kind === KIND_JSX || kind === KIND_TSX;
+        const bundleFeature = hasBundleFeatureImport(code, isTypeScript);
+        const decorators = hasDecoratorSyntax(code, isTypeScript, isJSX);
+        if (bundleFeature || decorators) {
+            const oxc = this.getOxc();
+            if (oxc) {
+                const prepass = isTypeScript || isJSX
+                    ? this.runSucrase(code, filename, isTypeScript, isJSX, mapKey, isTypeScript, true)
+                    : { code };
+                let lowered;
+                try {
+                    lowered = oxc.transpileCapture(prepass.code, filename, mapKey, 'js', true);
+                } catch (error) {
+                    if (error instanceof TransformError && prepass.sourceMap) {
+                        const original = traceSourceMap(prepass.sourceMap, error.line - 1, error.column - 1);
+                        if (original) {
+                            throw new TransformError(error.message, filename, original.line + 1, original.column + 1);
+                        }
+                    }
+                    throw error;
+                }
+                if (lowered !== null) {
+                    if (this.sourceMaps && lowered.sourceMap) {
+                        const sourceMap = prepass.sourceMap
+                            ? composeSourceMaps(lowered.sourceMap, prepass.sourceMap)
+                            : lowered.sourceMap;
+                        this.registerSourceMap(mapKey ?? filename, sourceMap);
+                    }
+                    return lowered.code;
+                }
             }
-            return lowered.code;
+            rejectBundleTransformFallback(code, filename, kind);
+            return this.run(code, filename, isTypeScript, isJSX, mapKey, isTypeScript);
         }
-        rejectNativeTransformFallback(code, filename, KIND_JS_TRANSFORM);
+        if (isTypeScript || isJSX) {
+            return this.run(code, filename, isTypeScript, isJSX, mapKey, isTypeScript);
+        }
+        log.debug('transformer', () => `cjs passthrough: ${filename}`);
+        this.loadInlineSourceMap(mapKey ?? filename, filename, code);
         return code;
     }
 
@@ -319,10 +334,36 @@ export class Transformer {
         isJSXEnabled: boolean,
         mapKey?: string,
         keepUnusedImports = false,
+        preserveDecorators = false,
     ): string {
+        const result = this.runSucrase(
+            code, filename, isTypeScriptEnabled, isJSXEnabled, mapKey,
+            keepUnusedImports, preserveDecorators,
+        );
+        if (result.sourceMap) this.registerSourceMap(mapKey ?? filename, result.sourceMap);
+        return result.code;
+    }
+
+    private runSucrase(
+        code: string,
+        filename: string,
+        isTypeScriptEnabled: boolean,
+        isJSXEnabled: boolean,
+        mapKey?: string,
+        keepUnusedImports = false,
+        preserveDecorators = false,
+    ): { code: string; sourceMap?: object } {
         try {
             const name = mapKey ?? filename;
-            return transformCnoCode(
+            if (preserveDecorators || this.sourceMaps &&
+                hasDecoratorSyntax(code, isTypeScriptEnabled, isJSXEnabled)) {
+                return transformCnoCapture(
+                    code, name, isTypeScriptEnabled, isJSXEnabled,
+                    this.jsxPragma, this.jsxFragmentPragma, name,
+                    keepUnusedImports, preserveDecorators,
+                );
+            }
+            return { code: transformCnoCode(
                 code,
                 name,
                 isTypeScriptEnabled,
@@ -330,7 +371,8 @@ export class Transformer {
                 this.jsxPragma,
                 this.jsxFragmentPragma,
                 keepUnusedImports,
-            );
+                preserveDecorators,
+            ) };
         } catch (e) {
             throw this.toTransformError(e, filename);
         }
@@ -339,14 +381,29 @@ export class Transformer {
     private toTransformError(error: unknown, filename: string): Error {
         const message = errMsg(error);
         const match = message.match(/\((\d+):(\d+)\)\s*$/);
+        const location = error !== null && typeof error === 'object'
+            ? Reflect.get(error, 'loc')
+            : undefined;
+        const line = location !== null && typeof location === 'object'
+            ? Reflect.get(location, 'line')
+            : undefined;
+        const column = location !== null && typeof location === 'object'
+            ? Reflect.get(location, 'column')
+            : undefined;
         const clean = message
             .replace(/^Error transforming .+?:\s*/, '')
             .replace(/\s*\(\d+:\d+\)\s*$/, '')
             .trim();
-        if (!match) {
-            return err(ErrorKind.TransformError, `Transform failed (${filename}): ${clean}`);
+        if (match) {
+            return new TransformError(clean, filename, Number(match[1]), Number(match[2]));
         }
-        return new TransformError(clean, filename, Number(match[1]), Number(match[2]));
+        if (typeof line === 'number' && Number.isInteger(line) && line >= 1 &&
+            typeof column === 'number' && Number.isInteger(column) && column >= 0) {
+            // Sucrase's lowering diagnostics carry a zero-based column in loc;
+            // normalize it to the one-based column used by TransformError.
+            return new TransformError(clean, filename, line, column + 1);
+        }
+        return err(ErrorKind.TransformError, `Transform failed (${filename}): ${clean}`);
     }
 }
 
@@ -426,18 +483,14 @@ function transformKind(source: string | Uint8Array, filename: string, lang?: str
         ? KIND_JS_TRANSFORM : kind;
 }
 
-function rejectNativeTransformFallback(
+function rejectBundleTransformFallback(
     source: string,
     filename: string,
     kind: number,
 ): void {
     const isTypeScript = kind === KIND_TS || kind === KIND_TSX || kind === KIND_CTS;
-    const isJSXEnabled = kind === KIND_TSX || kind === KIND_JSX || kind === KIND_JS_TRANSFORM;
     if (hasBundleFeatureImport(source, isTypeScript)) {
         throw err(ErrorKind.TransformError, `${filename}: bun:bundle requires native OXC transformation`);
-    }
-    if (hasDecoratorSyntax(source, isTypeScript, isJSXEnabled)) {
-        throw err(ErrorKind.TransformError, `${filename}: standard decorators require native OXC transformation`);
     }
 }
 
@@ -450,8 +503,7 @@ function hasDecoratorSyntax(source: string | Uint8Array, isTypeScript: boolean, 
     try {
         return parse(text, isJSXEnabled, isTypeScript, false).tokens.some(token => token.type === TokenType.at);
     } catch {
-        // Feature detection must not replace the normal transform diagnostic.
-        return false;
+        return true;
     }
 }
 
@@ -612,7 +664,7 @@ function rejectNonUtf8(bytes: Uint8Array, filename: string): void {
 /**
  * Byte offset of the first invalid UTF-8 sequence, or -1. Must fail loudly:
  * oxc returns null on non-UTF-8 (looks like "declined") and the Sucrase
- * fallback would erase namespaces/decorators silently. A false positive here
+ * fallback could erase namespaces silently. A false positive here
  * is untestable end to end, hence exported for unit tests. */
 export function firstInvalidUtf8(bytes: Uint8Array): number {
     const len = bytes.byteLength;

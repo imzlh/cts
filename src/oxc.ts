@@ -1,6 +1,6 @@
 import { log, errMsg } from './utils';
 import { readEnv } from './utils/env';
-import { err, ErrorKind } from './errors';
+import { err, ErrorKind, TransformError } from './errors';
 
 const os = import.meta.use('os');
 const fs = import.meta.use('fs');
@@ -174,11 +174,34 @@ export class OxcTranspiler {
 
 function oxcFailure(error: unknown, filename: string, operation: string): null {
     const message = errMsg(error);
+    const decoratorError = parseLocatedDecoratorError(message, filename);
+    if (decoratorError !== null) throw decoratorError;
     if (message.startsWith('oxc: bun:bundle:') || message.startsWith('oxc: decorators:')) {
         throw err(ErrorKind.TransformError, `${filename}: ${message}`, error);
     }
     log.debug('oxc', () => `${operation} failed for ${filename}: ${message}`);
     return null;
+}
+
+function parseLocatedDecoratorError(message: string, filename: string): TransformError | null {
+    const loweringError = /^oxc: decorators: (.+):(\d+):(\d+): (.+)$/.exec(message);
+    if (loweringError !== null) {
+        return new TransformError(
+            loweringError[4]!,
+            filename,
+            Number(loweringError[2]),
+            Number(loweringError[3]),
+        );
+    }
+
+    const placementError = /^oxc: (.+):(\d+):(\d+): (parameter decorators are not supported|decorators are not valid here)$/.exec(message);
+    if (placementError === null) return null;
+    return new TransformError(
+        placementError[4]!,
+        filename,
+        Number(placementError[2]),
+        Number(placementError[3]),
+    );
 }
 
 function kindFromFilename(filename: string, lang?: string): OxcKind {
