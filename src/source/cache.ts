@@ -248,20 +248,6 @@ export class JscCache {
         }
     }
 
-    private writeMtime(
-        mtPath: string,
-        moduleId: string | undefined,
-        revision: SourceFreshness,
-        bytecodeHash: string,
-        patchFunction: boolean,
-    ): void {
-        writeAtomically(
-            mtPath,
-            engine.encodeString(encodeSidecar(revision, bytecodeHash, patchFunction, moduleId)),
-            ensureDir,
-        );
-    }
-
     private writeCacheFile(
         paths: { jsc: string; mt: string },
         localPath: string,
@@ -280,7 +266,11 @@ export class JscCache {
             // A reader that crosses the two replacement windows therefore
             // rejects the pair instead of deserializing the wrong module.
             const bytecodeHash = sourceDigest(bytecode);
-            this.writeMtime(paths.mt, moduleId, revision, bytecodeHash, patchFunction);
+            writeAtomically(
+                paths.mt,
+                engine.encodeString(encodeSidecar(revision, bytecodeHash, patchFunction, moduleId)),
+                ensureDir,
+            );
         }
     }
 
@@ -423,23 +413,7 @@ export class JscCache {
         return null;
     }
 
-    /** Freshness without deserializing (precache gate). */
-    hasFresh(
-        localPath: string,
-        remote: boolean,
-        cachedMtime?: number,
-        moduleId?: string,
-    ): boolean {
-        return this.checkFreshness(localPath, remote, cachedMtime, moduleId).fresh;
-    }
-
-    /**
-     * hasFresh plus the stale-path source capture in one stat/read/hash pass.
-     * A fresh verdict still reads and hashes the source — content is the
-     * authority on every disk hit — and the read it performs IS the capture
-     * the caller must persist: running hasFresh and captureFreshness back to
-     * back would read and hash the source twice.
-     */
+    /** Checks cached bytecode freshness and captures source state in one pass. */
     checkFreshness(
         localPath: string,
         remote: boolean,
@@ -511,18 +485,6 @@ export class JscCache {
         try {
             this.writeCacheFile(paths, localPath, bc, moduleId, source, patchFunction);
         } catch (e) { log.warn('jsc', `persistBytecode failed: ${paths.jsc}`, e); }
-    }
-
-    persistMemory(localPath: string, moduleId?: string): void {
-        const bc = this.memory.get(memoryKey(localPath, moduleId));
-        if (!bc) return;
-        const paths = this.cachePaths(localPath, true);
-        if (!paths) return;
-        try {
-            this.writeCacheFile(paths, localPath, bc, moduleId);
-        } catch (e) {
-            log.warn('jsc', `persist failed: ${paths.jsc}`, e);
-        }
     }
 
     persist(localPath: string, mod: CModuleEngine.Module, moduleId?: string, source?: SourceFreshness): void {
