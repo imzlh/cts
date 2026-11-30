@@ -1,10 +1,9 @@
-/** Atomic write helpers for .jspack. This is durability (temp file, fsync,
- *  rename), not integrity; container digests live in ./format.ts. */
+/** Durable replacement for packs and bytecode caches. */
+
+import { dirname } from '../utils/path';
 
 const fs = import.meta.use('fs');
 const os = import.meta.use('os');
-
-import { dirname } from '../utils/path';
 
 let tempSeq = 0;
 
@@ -40,25 +39,9 @@ function tempBeside(path: string): string {
     return `${path}.tmp-${pid}-${Date.now()}-${tempSeq++}`;
 }
 
-/** temp + fsync + rename; Windows: keep healthy dest or unlink+retry. */
+/** Keep the previous file intact if native atomic replacement fails. */
 export function writeAtomically(path: string, bytes: Uint8Array, ensureParent: (dir: string) => void): void {
-    const dir = dirname(path);
-    if (dir !== '.') ensureParent(dir);
-    const tempPath = tempBeside(path);
-    let fd: number | null = null;
-    try {
-        fd = fs.open(tempPath, 'wx', 0o600);
-        writeAll(fd, bytes);
-        fs.fsync(fd);
-        fs.close(fd);
-        fd = null;
-        replaceWithTemp(tempPath, path, bytes);
-    } finally {
-        if (fd !== null) {
-            try { fs.close(fd); } catch { /* ignore */ }
-        }
-        try { fs.unlink(tempPath); } catch { /* ignore */ }
-    }
+    writeTempAtomically(path, fd => writeAll(fd, bytes), ensureParent, bytes);
 }
 
 /** Stream header then body chunks to path with the same atomic replace rules. */
@@ -68,62 +51,34 @@ export function writeAtomicallyStreamed(
     ensureParent: (dir: string) => void,
     expectedFinal?: Uint8Array,
 ): void {
+    writeTempAtomically(path, writeBody, ensureParent, expectedFinal);
+}
+
+function writeTempAtomically(
+    path: string,
+    write: (fd: number) => void,
+    ensureParent: (dir: string) => void,
+    expectedFinal?: Uint8Array,
+): void {
     const dir = dirname(path);
     if (dir !== '.') ensureParent(dir);
     const tempPath = tempBeside(path);
-    let fd: number | null = null;
+    let fd: number | null = fs.open(tempPath, 'wx', 0o600);
     try {
-        fd = fs.open(tempPath, 'wx', 0o600);
-        writeBody(fd);
+        write(fd);
         fs.fsync(fd);
         fs.close(fd);
         fd = null;
-        // For streamed pack outputs we do not re-read the full file for compare;
-        // rename rules still match extract (move dest aside when it exists).
         try {
             fs.rename(tempPath, path);
-        } catch {
-            if (expectedFinal && hasExpectedContent(path, expectedFinal)) return;
-            swapOverExisting(tempPath, path);
+        } catch (error) {
+            if (!expectedFinal || !hasExpectedContent(path, expectedFinal)) throw error;
         }
     } finally {
         if (fd !== null) {
             try { fs.close(fd); } catch { /* ignore */ }
         }
         try { fs.unlink(tempPath); } catch { /* ignore */ }
-    }
-}
-
-/** Windows rename never clobbers: park the old file, swap, restore on failure. */
-function swapOverExisting(tempPath: string, path: string): void {
-    const backup = `${path}.old-${tempSeq++}`;
-    let parked = false;
-    try { fs.rename(path, backup); parked = true; } catch { /* fall back to unlink */ }
-    if (!parked) {
-        try { fs.unlink(path); } catch { /* ignore */ }
-    }
-    try {
-        fs.rename(tempPath, path);
-    } catch (e) {
-        // Put the previous artifact back rather than leaving no file at all.
-        if (parked) { try { fs.rename(backup, path); } catch { /* ignore */ } }
-        throw e;
-    }
-    if (parked) { try { fs.unlink(backup); } catch { /* ignore */ } }
-}
-
-function replaceWithTemp(tempPath: string, path: string, bytes: Uint8Array): void {
-    try {
-        fs.rename(tempPath, path);
-        return;
-    } catch (e) {
-        if (hasExpectedContent(path, bytes)) return;
-        try { fs.unlink(path); } catch { /* ignore */ }
-        try {
-            fs.rename(tempPath, path);
-        } catch (e2) {
-            if (!hasExpectedContent(path, bytes)) throw e2 ?? e;
-        }
     }
 }
 
