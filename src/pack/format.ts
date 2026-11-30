@@ -1,6 +1,6 @@
 import type { ModuleFormat, FileKind } from '../types';
 import { canonicalizePath } from '../utils/path';
-import { errMsg } from '../utils/misc';
+import { errMsg, isRecord } from '../utils/misc';
 
 const engine = import.meta.use('engine');
 const crypto = import.meta.use('crypto');
@@ -324,10 +324,6 @@ function assertRange(container: PackContainer, offset: number, length: number, w
     if (!validRange(offset, length, container.blob.byteLength)) {
         throw new Error(`Invalid .jspack file: ${what} range ${offset}+${length} is out of bounds`);
     }
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-    return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
 
 /** Canonicalize module/edge-parent ids ('\' -> '/') before validation, because

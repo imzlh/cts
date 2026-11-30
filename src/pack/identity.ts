@@ -2,12 +2,6 @@
 
 import { moduleViewRef, type FileKind } from '../types';
 import { guessFileKind } from '../resolve/protocols/base';
-import { schemeId } from '../utils/path';
-
-/** Extract the normalized scheme from a module identity. */
-export function specScheme(specPath: string): string | null {
-    return schemeId(specPath);
-}
 
 /** Map import-attribute type onto a ctsview: identity when it differs from base. */
 export function attributeViewId(

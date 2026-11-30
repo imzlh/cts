@@ -29,12 +29,3 @@ export function stripSourceMappingURL(text: string): StripResult {
         .replace(LINE_COMMENT, () => { removed++; return ''; });
     return { text: out, removed };
 }
-
-/** True when `text` still carries an annotation. Used by tests to assert the
- *  strip actually fired, and cheap enough to assert with. */
-export function hasSourceMappingURL(text: string): boolean {
-    if (text.indexOf('sourceMappingURL') === -1) return false;
-    LINE_COMMENT.lastIndex = 0;
-    BLOCK_COMMENT.lastIndex = 0;
-    return LINE_COMMENT.test(text) || BLOCK_COMMENT.test(text);
-}

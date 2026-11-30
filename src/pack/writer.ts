@@ -6,11 +6,11 @@ import { guessFileKind } from '../resolve/protocols/base';
 import { hasImportAttributes, isTsLikePath } from '../scan';
 import { isBuiltinSpecifier } from '../resolve/builtins';
 import { isBunSpecifier } from '../resolve/bun-specifier';
-import { relativePath, dirname, basename, canonicalizePath, ensureDir, PrecacheProgress, log, errMsg } from '../utils';
+import { relativePath, dirname, basename, canonicalizePath, ensureDir, PrecacheProgress, log, errMsg, schemeId } from '../utils';
 import { err, ErrorKind } from '../errors';
 import { encodePackHeader, completePackManifest, type PackBlobSource, type PackManifest, type PackModuleEntry } from './format';
 import { writeAll, writeAtomicallyStreamed } from './integrity';
-import { attributeViewId, specScheme } from './identity';
+import { attributeViewId } from './identity';
 import { stripSourceMappingURL } from './sourcemap';
 
 const fs = import.meta.use('fs');
@@ -126,7 +126,7 @@ function classifyModules(modules: ScanModule[], workspaceRoots: string[]): Class
             }
         }
         if (id === null) {
-            const scheme = specScheme(m.specPath);
+            const scheme = schemeId(m.specPath);
             id = scheme && scheme !== 'file'
                 ? `pack:${scheme}/${m.specPath.slice(scheme.length + 1)}`
                 : externalLocalId(m);
@@ -198,7 +198,7 @@ export async function writePack(
         // Drop node builtins (runtime-provided; packing polyfills is dead weight).
         // Bun builtins are setup-managed sources, resolved at run time like node:.
         const packableModules = scanResult.modules.filter(m =>
-            specScheme(m.specPath) !== 'node' && !isBunSpecifier(m.specPath));
+            schemeId(m.specPath) !== 'node' && !isBunSpecifier(m.specPath));
         const classified = classifyModules(packableModules, workspaceRoots);
         classified.sort((a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
 
