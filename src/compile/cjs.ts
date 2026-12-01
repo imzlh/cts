@@ -1109,24 +1109,17 @@ export class CjsLoader {
         const runtimeParent = hasSchemeId(parentPath)
             ? parentPath
             : this.deps.runtimeParent?.(parentPath) ?? null;
-        if (runtimeParent) {
-            // resolveExternal rethrows non-miss; do not wrap in empty catch.
-            const ext = external(id, runtimeParent);
-            if (ext) return { info: ext, isCjs: isCommonJsRequest(ext) };
-            return null;
-        }
-
-        // Let the runtime resolver classify relative and absolute requests first.
-        // It has package/source context needed to distinguish local JavaScript ESM
-        // from CommonJS. The filesystem fallback below remains for createRequire()
-        // contexts that bypass the resolver.
-        const ext = external(id, parentPath);
+        // Let the runtime resolver classify requests first. Synthetic parents
+        // have no filesystem base, while plain paths retain local fallbacks.
+        // resolveExternal rethrows non-miss; do not wrap in empty catch.
+        const ext = external(id, runtimeParent || parentPath);
         if (ext) {
             return {
                 info: ext,
                 isCjs: isCommonJsRequest(ext),
             };
         }
+        if (runtimeParent) return null;
 
         // Relative/absolute requests follow Node's LOAD_AS_FILE/LOAD_AS_DIRECTORY
         // rules from the requiring file; only node_modules is searched below.
@@ -1150,15 +1143,11 @@ export class CjsLoader {
 
         const pkgDir = joinPaths(nodeModulesDir, parsed.name);
         const ctx = createCtx(pkgDir, { forceCjs: true });
-        if (!ctx) return null;
+        if (!ctx || ctx.pkg.exports === undefined) return null;
 
-        if (ctx.pkg.exports !== undefined) {
-            const resolved = resolveExports(ctx, parsed.subpath);
-            if (!resolved) throw packagePathNotExportedError(id);
-            return this.infoFromLocalPath(resolved.path, resolved.format);
-        }
-
-        return this.resolveLocalPath(joinPaths(nodeModulesDir, id));
+        const resolved = resolveExports(ctx, parsed.subpath);
+        if (!resolved) throw packagePathNotExportedError(id);
+        return this.infoFromLocalPath(resolved.path, resolved.format);
     }
 
     private resolveLocalPath(candidate: string): ResolvedCjsRequest | null {
