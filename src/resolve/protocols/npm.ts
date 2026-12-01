@@ -1412,12 +1412,6 @@ export class NpmHandler implements ProtocolHandler {
         }
         const exactRange = stripLeadingV(version);
         if (isExactSemver(exactRange)) {
-            const exactDir = joinPaths(this.cacheDir, `${name}@${exactRange}`);
-            const exactExists = yield { type: StepType.FS_EXISTS, path: joinPaths(exactDir, 'package.json') };
-            if (exactExists) {
-                yield* this.prepareInstalledPackage(name, exactRange, exactDir, onProgress, cyclePath);
-                return { dir: exactDir, resolvedVer: exactRange };
-            }
             const local = this.findLocal(name, parent);
             const pkg = local ? readPkg(local) : null;
             if (local && pkg?.version === exactRange) {
