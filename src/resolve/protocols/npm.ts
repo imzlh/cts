@@ -438,11 +438,6 @@ function trimRegistry(value: string): string {
     return value.endsWith('/') ? value.slice(0, -1) : value;
 }
 
-function lastPathSegment(path: string): string {
-    const slash = path.lastIndexOf('/');
-    return slash === -1 ? path : path.slice(slash + 1);
-}
-
 function packageScope(name: string): string | undefined {
     if (!name.startsWith('@')) return undefined;
     const slash = name.indexOf('/');
@@ -599,8 +594,7 @@ export class NpmHandler implements ProtocolHandler {
 
     /** Drain deferred npm lifecycle scripts (called by runtime after scan). */
     drainLifecycleScripts(): LifecycleScriptEntry[] {
-        const scripts = this.pendingLifecycle.splice(0);
-        return scripts;
+        return this.pendingLifecycle.splice(0);
     }
 
     /**
@@ -749,7 +743,7 @@ export class NpmHandler implements ProtocolHandler {
     }
 
     *resolve(spec: string, parent: string, attr?: Record<string, unknown>, onProgress?: ProgressCallback): Flow<ModuleInfo> {
-        const forceCjs = this.isCjsRequest(attr);
+        const forceCjs = attr?.cjs === true;
         if ((spec === '.' || spec.startsWith('./') || spec.startsWith('../')) && parent.startsWith('npm:')) {
             return yield* this.resolveRelative(spec, parent, forceCjs, onProgress);
         }
@@ -785,7 +779,7 @@ export class NpmHandler implements ProtocolHandler {
 
     tryResolveLocal(spec: string, parent: string, attr?: Record<string, unknown>): ModuleInfo | null {
         if (!spec || spec.startsWith('.') || spec.startsWith('/') || spec.startsWith('#')) return null;
-        const forceCjs = this.isCjsRequest(attr);
+        const forceCjs = attr?.cjs === true;
         let parsed: ParsedNpmSpec;
         try {
             parsed = parseNpmSpec(spec);
@@ -816,7 +810,7 @@ export class NpmHandler implements ProtocolHandler {
         if (!pkg?.name) return null;
         const kind = attr?.cjs === true ? 'require' : 'import';
         const format = detectPackageJsonFormat(normalized) ?? detectFormat(normalized, kind);
-        return this.toLocalModuleInfo(pkg.name, pkg.version ?? '0.0.0', pkgDir, normalized, format);
+        return this.toPackageModuleInfo(pkg.name, pkg.version ?? '0.0.0', pkgDir, { path: normalized, format });
     }
 
     /** Bin path: node_modules/.bin then lock index. */
@@ -918,7 +912,7 @@ export class NpmHandler implements ProtocolHandler {
             } catch { /* not a plain file; fall through */ }
             if (!parentLocal) parentLocal = resolveSubpath(ctx, subpath)?.path ?? null;
             if (!parentLocal) {
-                const targetName = lastPathSegment(subpath);
+                const targetName = subpath.slice(subpath.lastIndexOf('/') + 1);
                 if (!targetName) throw err(ErrorKind.ModuleNotFound, `Cannot resolve parent "${subpath}" in ${name}@${pkg.resolvedVer}`);
                 parentLocal = this.findFileByBasename(pkg.dir, targetName, subpath);
             }
@@ -929,8 +923,10 @@ export class NpmHandler implements ProtocolHandler {
         const targetLocal = normalizePath(joinPaths(baseDir, spec));
         const resolvedLocal = resolveFile(targetLocal);
         if (!resolvedLocal) throw err(ErrorKind.FileNotFound, `Cannot resolve "${spec}" from "${parent}": file not found at ${targetLocal}`);
-        return this.toLocalModuleInfo(name, pkg.resolvedVer, pkg.dir, resolvedLocal,
-            this.relativeFormat(parent, resolvedLocal, forceCjs));
+        return this.toPackageModuleInfo(name, pkg.resolvedVer, pkg.dir, {
+            path: resolvedLocal,
+            format: this.relativeFormat(parent, resolvedLocal, forceCjs),
+        });
     }
 
     private *resolveSubpathImport(
@@ -981,12 +977,6 @@ export class NpmHandler implements ProtocolHandler {
                 `  The package may not expose a default entry point. Try importing a specific subpath like npm:${name}@${ver}/<file>`);
         }
         return this.toPackageModuleInfo(name, ver, dir, resolved);
-    }
-
-    private highestVersion(meta: NpmMeta): string {
-        const version = latestRecordVersion(meta.versions);
-        if (!version) throw err(ErrorKind.VersionNotFound, 'No versions found in npm metadata');
-        return version;
     }
 
     private findFileByBasename(dir: string, basename: string, subpath: string): string | null {
@@ -1092,10 +1082,6 @@ export class NpmHandler implements ProtocolHandler {
         return this.toPackageModuleInfo(name, version, pkgDir, resolved);
     }
 
-    private toLocalModuleInfo(name: string, version: string, pkgDir: string, localPath: string, format: ModuleFormat = detectFormat(localPath)): ModuleInfo {
-        return this.toPackageModuleInfo(name, version, pkgDir, { path: localPath, format });
-    }
-
     private relativeFormat(parent: string, localPath: string, forceCjs: boolean): ModuleFormat {
         const ext = extname(localPath);
         if (ext === '.cjs' || ext === '.cts' || ext === '.node') return 'cjs';
@@ -1123,10 +1109,6 @@ export class NpmHandler implements ProtocolHandler {
         const targetScope = this.findOwningPackageDir(localPath);
         if (!parentScope || !targetScope) return true;
         return normalizePath(parentScope) === normalizePath(targetScope);
-    }
-
-    private isCjsRequest(attr?: Record<string, unknown>): boolean {
-        return attr?.cjs === true;
     }
 
     private localCacheKey(name: string, parent?: string): string {
@@ -1657,8 +1639,10 @@ export class NpmHandler implements ProtocolHandler {
         const meta = yield* this.fetchMeta(name, onProgress);
         const tags = meta['dist-tags'] ?? {};
         let resolved: string;
-        if (!norm || norm === 'latest') resolved = tags.latest ?? this.highestVersion(meta);
-        else if (tags[norm]) resolved = tags[norm];
+        if (!norm || norm === 'latest') {
+            resolved = tags.latest ?? latestRecordVersion(meta.versions);
+            if (!resolved) throw err(ErrorKind.VersionNotFound, 'No versions found in npm metadata');
+        } else if (tags[norm]) resolved = tags[norm];
         else if (hasSemverPrefix(norm) && meta.versions[norm]) resolved = norm;
         else {
             const matched = matchLatestRecordVersion(meta.versions, norm);
