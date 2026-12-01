@@ -868,9 +868,9 @@ export class CjsLoader {
         };
 
         const contextual: Callable = function(...args: unknown[]): unknown {
-            const body = String(args.pop() ?? '');
-            const params = new Array<string>(args.length);
-            for (let i = 0; i < args.length; i++) params[i] = String(args[i]);
+            const params = new Array<string>(Math.max(0, args.length - 1));
+            for (let i = 0; i < params.length; i++) params[i] = String(args[i]);
+            const body = args.length === 0 ? '' : String(args[args.length - 1]);
             const rewritten = rewriteDynamicImportCalls(body);
             if (rewritten === null) {
                 return NativeFunction(...params, body) as Callable;
