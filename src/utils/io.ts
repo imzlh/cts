@@ -97,21 +97,35 @@ const EXTS = ['.ts', '.tsx', '.js', '.jsx', '.mjs', '.cjs', '.json', '.node', '.
 const cache = new LRU<string, string>(2048);
 // Bounded so a long session cannot grow it without limit.
 const negCache = new LRU<string, boolean>(4096);
+const resolveNegCache = new LRU<string, boolean>(4096);
+
+function resolveCacheKey(base: string, exts: readonly string[]): string {
+    return `${base}\0${exts.join('\0')}`;
+}
 
 export function resolveFile(base: string, exts = EXTS): string {
-    const hit = cache.get(base);
+    const key = resolveCacheKey(base, exts);
+    const hit = cache.get(key);
     if (hit) return hit;
-    if (negCache.has(base)) throw err(ErrorKind.FileNotFound, `Cannot resolve: ${base}`);
-    const found = _resolve(base, exts);
-    cache.set(base, found);
-    if (found !== base) cache.set(found, found); // identity shortcut
-    return found;
+    if (resolveNegCache.has(key)) throw err(ErrorKind.FileNotFound, `Cannot resolve: ${base}`);
+    try {
+        const found = _resolve(base, exts);
+        cache.set(key, found);
+        if (found !== base) cache.set(resolveCacheKey(found, exts), found); // identity shortcut
+        return found;
+    } catch (error) {
+        resolveNegCache.set(key, true);
+        throw error;
+    }
 }
 
 /** Mark a path as definitively non-existent (stat failed). */
 function markMissing(p: string): void { negCache.set(p, true); }
 
-export function clearNegativeCache(): void { negCache.clear(); }
+export function clearNegativeCache(): void {
+    negCache.clear();
+    resolveNegCache.clear();
+}
 
 function tryIndex(base: string, exts: string[]): string | null {
     for (const e of exts) {
@@ -162,7 +176,11 @@ function _resolve(base: string, exts: string[]): string {
     throw err(ErrorKind.FileNotFound, `Cannot resolve: ${base}`);
 }
 
-export function clearResolveCache(): void { cache.clear(); negCache.clear(); }
+export function clearResolveCache(): void {
+    cache.clear();
+    negCache.clear();
+    resolveNegCache.clear();
+}
 
 export interface HardlinkWalkOptions {
     /** Top-level entry names to skip (e.g. store-owned `node_modules`). */
