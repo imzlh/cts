@@ -2,7 +2,7 @@ import type { ScanResult } from '../deps';
 import type { NodeModulesMode } from '../types';
 import {
     joinPaths, dirname, ensureDir, errMsg, npmNameVersion, isWindows,
-    hardlinkOrCopyDirRecursive, matchLatestVersion, isValidNpmPackageName,
+    hardlinkOrCopyDirRecursive, matchLatestVersion, isValidNpmPackageName, npmDepTarget,
     yieldEventLoop, toPosixPath, relativePath, isOpaqueNpmDependencyRange, isNpmUrlStoreVersion,
 } from '../utils';
 import { err, ErrorKind } from '../errors';
@@ -481,11 +481,13 @@ export function resolveStorePackage(
     parentDir?: string,
 ): string | null {
     if (!isValidNpmPackageName(name)) return null;
-    const norm = stripLeadingV(range.trim());
+    const dependency = npmDepTarget(name, range);
+    const packageName = dependency.name;
+    const norm = stripLeadingV(dependency.range.trim());
     const opaque = isOpaqueNpmDependencyRange(norm || '');
 
     if (parentDir) {
-        const existing = readExistingDepTarget(parentDir, name);
+        const existing = readExistingDepTarget(parentDir, dependency.linkName);
         if (existing && packageSatisfiesRange(existing, norm || '*')) {
             return existing;
         }
@@ -496,24 +498,24 @@ export function resolveStorePackage(
     if (opaque) return null;
 
     if (norm && isExactVersion(norm)) {
-        const dir = joinPaths(storeRoot, `${name}@${norm}`);
+        const dir = joinPaths(storeRoot, `${packageName}@${norm}`);
         if (pkgJsonExists(dir)) return dir;
     }
 
     // Semver ranges must not pick URL/github store keys (`1.2.3+u` + 8 hex).
-    const versions = listStoreVersions(storeRoot, name).filter(v => !isNpmUrlStoreVersion(v));
+    const versions = listStoreVersions(storeRoot, packageName).filter(v => !isNpmUrlStoreVersion(v));
     if (versions.length > 0) {
         const matched = matchLatestVersion(versions, norm || '*')
             ?? (versions.includes(norm) ? norm : null);
         if (matched) {
-            const dir = joinPaths(storeRoot, `${name}@${matched}`);
+            const dir = joinPaths(storeRoot, `${packageName}@${matched}`);
             if (pkgJsonExists(dir)) return dir;
         }
     }
 
     // Alias symlink/dir: <store>/<name> — only when it satisfies the range.
     // The alias points at the last-written version, which may be unrelated.
-    const alias = joinPaths(storeRoot, name);
+    const alias = joinPaths(storeRoot, packageName);
     if (pkgJsonExists(alias) && packageSatisfiesRange(alias, norm || '*')) {
         try {
             return fs.realpath(alias);
