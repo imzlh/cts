@@ -1477,34 +1477,22 @@ export class NpmHandler implements ProtocolHandler {
         cyclePath: ReadonlySet<string> = EMPTY_CYCLE,
     ): Flow<{ dir: string; resolvedVer: string }> {
         const cacheKey = `${name}@${url}`;
-        const hit = (ver: string): Flow<{ dir: string; resolvedVer: string } | null> => {
-            return (function* (self: NpmHandler) {
-                const dir = joinPaths(self.cacheDir, `${name}@${ver}`);
-                const ok = yield { type: StepType.FS_EXISTS, path: joinPaths(dir, 'package.json') };
-                if (!ok) return null;
-                yield* self.prepareInstalledPackage(name, ver, dir, onProgress, cyclePath);
-                self.verCache.set(cacheKey, ver);
-                return { dir, resolvedVer: ver };
-            })(this);
-        };
-        const cachedVer = this.verCache.get(cacheKey);
-        if (cachedVer) {
-            const ready = yield* hit(cachedVer);
-            if (ready) return ready;
-        }
+        const candidates = [this.verCache.get(cacheKey), this.readUrlRangePin(name, url)];
         // Cross-process pin for github:/opaque URLs (stores url-tagged version).
-        const pinned = this.readUrlRangePin(name, url);
-        if (pinned) {
-            const ready = yield* hit(pinned);
-            if (ready) return ready;
-        }
         // Warm path: URL embeds a version — prefer url-tagged store key, then
         // legacy plain name@version from older caches.
         const hinted = versionHintFromTarballUrl(url);
         if (hinted) {
-            const tagged = urlStoreVersion(url, hinted);
-            const ready = (yield* hit(tagged)) ?? (yield* hit(hinted));
-            if (ready) return ready;
+            candidates.push(urlStoreVersion(url, hinted), hinted);
+        }
+        for (const ver of candidates) {
+            if (!ver) continue;
+            const dir = joinPaths(this.cacheDir, `${name}@${ver}`);
+            const exists = yield { type: StepType.FS_EXISTS, path: joinPaths(dir, 'package.json') };
+            if (!exists) continue;
+            yield* this.prepareInstalledPackage(name, ver, dir, onProgress, cyclePath);
+            this.verCache.set(cacheKey, ver);
+            return { dir, resolvedVer: ver };
         }
         if (this.cfg.cachedOnly) {
             throw err(ErrorKind.ModuleNotFound, `npm package not found in cache: "${name}" (${url}), --cached-only is specified.`);

@@ -173,10 +173,6 @@ function lifecyclePathValue(cwd: string, existing: string, sep: string, nodeShim
     return existing ? `${value}${sep}${existing}` : value;
 }
 
-function isPrecompilePath(filename: string): boolean {
-    return isScannablePath(filename) && !isTypeDecl(filename);
-}
-
 /** Empty modules for every import edge during precache bytecode compile. */
 function precompileStubLoader(): {
     resolve(spec: string, parent: string, attr?: Record<string, unknown>): string;
@@ -546,7 +542,7 @@ export class TypeScriptRuntime {
             const cacheIdentity = (m: { format: ModuleFormat; specPath: string; localPath: string }) =>
                 m.format === 'cjs' ? m.localPath : moduleRef(m);
             for (const m of result.modules) {
-                if (!isPrecompilePath(m.localPath)) continue;
+                if (!isScannablePath(m.localPath) || isTypeDecl(m.localPath)) continue;
                 scannableModules.push(m);
                 const check = this.compiler.esm.jsc.checkFreshness(m.localPath, cacheRemote(m), undefined, cacheIdentity(m));
                 if (check.fresh) continue;

@@ -484,11 +484,12 @@ export function resolveStorePackage(
     const dependency = npmDepTarget(name, range);
     const packageName = dependency.name;
     const norm = stripLeadingV(dependency.range.trim());
-    const opaque = isOpaqueNpmDependencyRange(norm || '');
+    const normalizedRange = norm || '*';
+    const opaque = isOpaqueNpmDependencyRange(normalizedRange);
 
     if (parentDir) {
         const existing = readExistingDepTarget(parentDir, dependency.linkName);
-        if (existing && packageSatisfiesRange(existing, norm || '*')) {
+        if (existing && packageSatisfiesRange(existing, normalizedRange)) {
             return existing;
         }
     }
@@ -505,7 +506,7 @@ export function resolveStorePackage(
     // Semver ranges must not pick URL/github store keys (`1.2.3+u` + 8 hex).
     const versions = listStoreVersions(storeRoot, packageName).filter(v => !isNpmUrlStoreVersion(v));
     if (versions.length > 0) {
-        const matched = matchLatestVersion(versions, norm || '*')
+        const matched = matchLatestVersion(versions, normalizedRange)
             ?? (versions.includes(norm) ? norm : null);
         if (matched) {
             const dir = joinPaths(storeRoot, `${packageName}@${matched}`);
@@ -516,7 +517,7 @@ export function resolveStorePackage(
     // Alias symlink/dir: <store>/<name> — only when it satisfies the range.
     // The alias points at the last-written version, which may be unrelated.
     const alias = joinPaths(storeRoot, packageName);
-    if (pkgJsonExists(alias) && packageSatisfiesRange(alias, norm || '*')) {
+    if (pkgJsonExists(alias) && packageSatisfiesRange(alias, normalizedRange)) {
         try {
             return fs.realpath(alias);
         } catch {
