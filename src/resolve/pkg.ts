@@ -168,17 +168,13 @@ export function resolvePackageBinPath(pkgDir: string, relPath: string): string |
  * import → 'esm' (Deno single-file case).
  */
 export function detectFormat(localPath: string, kind: ResolveKind = 'import'): ModuleFormat {
-    const format = cachedDirFormat(localPath);
+    let format = formatCache.get(localPath);
+    if (format === undefined) {
+        format = _detectFormat(localPath);
+        formatCache.set(localPath, format);
+    }
     if (format !== NO_MANIFEST) return format;
     return kind === 'require' ? 'cjs' : 'esm';
-}
-
-function cachedDirFormat(localPath: string): DirFormat {
-    const hit = formatCache.get(localPath);
-    if (hit !== undefined) return hit;
-    const result = _detectFormat(localPath);
-    formatCache.set(localPath, result);
-    return result;
 }
 
 export function detectPackageJsonFormat(localPath: string): ModuleFormat | null {
@@ -333,11 +329,6 @@ function conditionSet(ctx: ResolveCtx): Set<string> {
     ]);
 }
 
-/** ctx.forceCjs is set when the resolve was driven by require(); see detectFormat. */
-function kindOf(ctx: ResolveCtx): ResolveKind {
-    return ctx.forceCjs ? 'require' : 'import';
-}
-
 function preferredFormatForPath(ctx: ResolveCtx, path: string, preferred?: ModuleFormat): ModuleFormat {
     const ext = extname(path);
     if (ext === '.cjs' || ext === '.cts' || ext === '.node') return 'cjs';
@@ -346,7 +337,7 @@ function preferredFormatForPath(ctx: ResolveCtx, path: string, preferred?: Modul
     if (preferred) return preferred;
     // Ambiguous exports target same as "module" field → treat as ESM.
     if (ctx.pkg.module && resolveLegacyPath(ctx, ctx.pkg.module) === path) return 'esm';
-    return detectPackageJsonFormat(path) ?? detectFormat(path, kindOf(ctx));
+    return detectPackageJsonFormat(path) ?? detectFormat(path, ctx.forceCjs ? 'require' : 'import');
 }
 
 function packageLocalPath(ctx: ResolveCtx, path: string): string | null {
@@ -415,10 +406,8 @@ function tryPackageFile(path: string): string | null {
 function tryPackageIndex(dir: string): string | null {
     const base = joinPaths(dir, 'index');
     for (const ext of PACKAGE_SUBPATH_EXTS) {
-        try {
-            const path = base + ext;
-            if (fs.stat(path).isFile) return path;
-        } catch {}
+        const path = base + ext;
+        if (isRegularFile(path)) return path;
     }
     return null;
 }
@@ -560,17 +549,13 @@ function exportsObjectKind(ctx: ResolveCtx, exports: Record<string, unknown>): '
 function _resolveExports(ctx: ResolveCtx, sub: string): ResolvedPath | null {
     const { exports } = ctx.pkg;
     if (exports === undefined || exports === null) return null;
-    if (typeof exports !== 'object' || Array.isArray(exports)) {
-        return sub === '.' ? resolveTarget(ctx, exports, undefined, undefined, 'exports') : null;
+    if (typeof exports === 'object' && !Array.isArray(exports) && exportsObjectKind(ctx, exports) === 'subpath') {
+        if (Object.prototype.hasOwnProperty.call(exports, sub) && !sub.includes('*') && !sub.endsWith('/')) {
+            return resolveTarget(ctx, Reflect.get(exports, sub), undefined, undefined, 'exports');
+        }
+        return matchWildcard(ctx, Object.entries(exports), sub, 'exports');
     }
-    const kind = exportsObjectKind(ctx, exports);
-    if (kind === 'conditions') {
-        return sub === '.' ? resolveTarget(ctx, exports, undefined, undefined, 'exports') : null;
-    }
-    if (Object.prototype.hasOwnProperty.call(exports, sub) && !sub.includes('*') && !sub.endsWith('/')) {
-        return resolveTarget(ctx, Reflect.get(exports, sub), undefined, undefined, 'exports');
-    }
-    return matchWildcard(ctx, Object.entries(exports), sub, 'exports');
+    return sub === '.' ? resolveTarget(ctx, exports, undefined, undefined, 'exports') : null;
 }
 
 /** Resolve a subpath import (package.json "imports" field, e.g. "#foo": "./path"). */
@@ -604,7 +589,7 @@ export function resolveMain(ctx: ResolveCtx): ResolvedPath | null {
         : ['index.js', 'index.mjs', 'index.cjs', 'index.ts'];
     for (const f of fallbacks) {
         const p = joinPaths(ctx.pkgDir, f);
-        if (fs.exists(p)) return { path: p, format: detectFormat(p, kindOf(ctx)) };
+        if (fs.exists(p)) return { path: p, format: detectFormat(p, ctx.forceCjs ? 'require' : 'import') };
     }
     return null;
 }
@@ -621,7 +606,7 @@ function resolveNestedPackageDir(ctx: ResolveCtx, dir: string): ResolvedPath | n
 }
 
 function resolvedSubpath(ctx: ResolveCtx, path: string): ResolvedPath {
-    if (extname(path)) return { path, format: detectFormat(path, kindOf(ctx)) };
+    if (extname(path)) return { path, format: detectFormat(path, ctx.forceCjs ? 'require' : 'import') };
     return { path, format: preferredFormatForPath(ctx, path), fileKind: 'source' };
 }
 
@@ -634,11 +619,7 @@ export function resolveSubpath(ctx: ResolveCtx, sub: string): ResolvedPath | nul
     // ESM package subpaths are exact. Keep the nested package.json exception,
     // but do not add source extensions or directory indexes here.
     if (!ctx.forceCjs) {
-        try {
-            if (fs.stat(base).isFile) {
-                return resolvedSubpath(ctx, base);
-            }
-        } catch {}
+        if (isRegularFile(base)) return resolvedSubpath(ctx, base);
         // react-remove-scroll-bar/constants etc. — folder package, no exports field
         const nested = resolveNestedPackageDir(ctx, base);
         if (nested) return nested;
