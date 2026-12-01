@@ -36,7 +36,7 @@ cts/
 │   ├── types.ts             # Shared types: ModuleFormat, FileKind, ModuleInfo, ConfigOptions, RuntimeConfig
 │   ├── config.ts            # parseSize(), createConfig(), loadConfigFile()
 │   ├── errors.ts            # ErrorKind enum, err(), formatError(), fatal(), TransformError
-│   ├── flow.ts              # ProgressCallback, FetchOptions, StepType, Fs*Step types
+│   ├── flow.ts              # ProgressCallback, StepType, Fs*Step types
 │   ├── lock.ts              # LockStore class
 │   ├── import-scanner.ts    # ImportScanner — oxc-first extraction used by parse workers
 │   ├── module-hooks.ts      # Process-wide synchronous node:module hook chain
@@ -150,7 +150,7 @@ Cross-cutting concerns shared by all layers. No dependencies on compile/resolve/
 | `types.ts` | `ModuleFormat`, `FileKind`, `LifecycleScriptName`, `NodeModulesMode`, `ModuleInfo` | Shared type definitions |
 | `config.ts` | `parseSize()`, `createConfig()`, `loadConfigFile()` | CLI flags, env vars, config file loading (tsconfig/deno.json/package.json), cache dir |
 | `errors.ts` | `ErrorKind` enum, `err()`, `formatError()`, `fatal()`, `TransformError` | Error creation, formatting, colourised output |
-| `flow.ts` | `ProgressCallback`, `FetchOptions`, `StepType`, `FsExistsStep`, `FsReadTextStep` | Generator-based async I/O — Step/StepResult protocol |
+| `flow.ts` | `ProgressCallback`, `StepType`, `FsExistsStep`, `FsReadTextStep` | Generator-based async I/O — Step/StepResult protocol |
 | `lock.ts` | `LockStore` | SQLite-backed persistent cache (modules, sources, imports, bins tables) |
 | `module-hooks.ts` | `registerModuleHooks()`, `runModuleResolveHooks()` | Shared synchronous `node:module` hook registry used by CTS and the Node bridge |
 | `import-scanner.ts` | `ImportScanner` | OXC-first import extraction shared by workers and explicit inline mode |
