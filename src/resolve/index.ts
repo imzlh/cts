@@ -392,11 +392,8 @@ export class ModuleResolver {
         const nodeRelative = await this.nodeRelativeAsync(spec, parent);
         parent = this.normalizeParentRef(parent);
         const requestSpec = spec;
-        // Exact cache is keyed by the caller's specifier (see exactResolveKey).
-        if (!attr) {
-            const hit = this.resolveCache.get(this.exactResolveKey(requestSpec, parent));
-            if (hit) return hit;
-        }
+        const exactHit = this.getExactResolved(requestSpec, parent, attr);
+        if (exactHit) return exactHit;
         if (spec.includes('\\') || spec[1] === ':') spec = canonicalizePath(spec);
 
         if (isBunInternalSpecifier(spec) && !this.bun.isIssuedInternal(spec)) {
@@ -537,11 +534,8 @@ export class ModuleResolver {
         const nodeRelative = this.nodeRelative(spec, parent);
         parent = this.normalizeParentRef(parent);
         const requestSpec = spec;
-        // Exact cache is keyed by the caller's specifier (see exactResolveKey).
-        if (!attr) {
-            const hit = this.resolveCache.get(this.exactResolveKey(requestSpec, parent));
-            if (hit) return hit;
-        }
+        const exactHit = this.getExactResolved(requestSpec, parent, attr);
+        if (exactHit) return exactHit;
         // Canonical path before maps/dispatch (drive case + backslashes).
         spec = canonicalizePath(spec);
 
@@ -985,6 +979,15 @@ export class ModuleResolver {
     ): void {
         if (attr) return;
         this.resolveCache.set(this.exactResolveKey(requestSpec, parent), info);
+    }
+
+    /** Read the exact-hit cache only for attribute-free requests. */
+    private getExactResolved(
+        requestSpec: string,
+        parent: string,
+        attr?: Record<string, unknown>,
+    ): ModuleInfo | undefined {
+        return attr ? undefined : this.resolveCache.get(this.exactResolveKey(requestSpec, parent));
     }
 
     /**
