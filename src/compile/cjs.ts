@@ -461,8 +461,18 @@ export class CjsCacheAdapter implements CjsCacheStore {
     }
 
     clear(): void {
+        // Replacing require.cache detaches the default view, but the backing
+        // store still owns those modules until the runtime is disposed. A
+        // runtime cleanup must release both the active replacement and the
+        // detached default entries; otherwise every cache replacement pins
+        // the previous module graph.
+        this.store.clear();
+        if (this.defaultViewDetached) {
+            for (const key of Reflect.ownKeys(this.defaultTarget)) {
+                Reflect.deleteProperty(this.defaultTarget, key);
+            }
+        }
         if (!this.external) {
-            this.store.clear();
             return;
         }
         for (const key of Object.keys(this.external)) {
