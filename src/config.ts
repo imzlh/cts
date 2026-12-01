@@ -1,5 +1,5 @@
 import type { RuntimeConfig, ConfigOptions } from './types';
-import { dirname, joinPaths, normalizePath, resolvePath, toPosixPath, readText, writeText, ensureDir, stripJsonc, safeParse, parseArgs, log, isWindows, getMemoryTier, isRelative, isAbsolute } from './utils';
+import { dirname, joinPaths, normalizePath, resolvePath, toPosixPath, readText, writeText, ensureDir, stripJsonc, safeParse, parseArgs, log, isWindows, getMemoryTier, isRelative, isAbsolute, isRecord, type MemoryTier } from './utils';
 import { err, ErrorKind } from './errors';
 import { readEnv } from './utils/env';
 
@@ -26,21 +26,18 @@ const DEFAULTS = {
 } as const;
 
 
-const TIER_MEM_LIMIT: Record<string, number> = {
+const TIER_MEM_LIMIT: Record<MemoryTier, number> = {
     low:    32 * 1024 * 1024,  // 32 MB
     normal: 256 * 1024 * 1024, // 256 MB
     high:   0,                 // unlimited
 };
 
-const TIER_STACK_SIZE: Record<string, number> = {
+const TIER_STACK_SIZE: Record<MemoryTier, number> = {
     low:     2 * 1024 * 1024,  // 2 MB
     // Windows stack usage is higher than linux, expand to avoid panic
     normal: (isWindows ? 12 : 4) * 1024 * 1024,
     high:   (isWindows ? 12 : 6) * 1024 * 1024,
 };
-
-const DEFAULT_MEM_LIMIT = TIER_MEM_LIMIT.normal;
-const DEFAULT_STACK_SIZE = TIER_STACK_SIZE.normal;
 
 export function parseSize(s: string | undefined): number | undefined {
     if (!s) return undefined;
@@ -103,10 +100,6 @@ function mergeImportMapScopes(
         merged[scope] = { ...merged[scope], ...mappings };
     }
     return merged;
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-    return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
 /**
@@ -365,8 +358,8 @@ export function createConfig(userConfig: Partial<ConfigOptions> = {}, argv: stri
 
     // Apply tier defaults unless explicitly overridden by CLI or env.
     const tier = getMemoryTier();
-    if (cfg.memoryLimit === undefined) cfg.memoryLimit = TIER_MEM_LIMIT[tier] ?? DEFAULT_MEM_LIMIT;
-    if (cfg.maxStackSize === undefined) cfg.maxStackSize = TIER_STACK_SIZE[tier] ?? DEFAULT_STACK_SIZE;
+    if (cfg.memoryLimit === undefined) cfg.memoryLimit = TIER_MEM_LIMIT[tier];
+    if (cfg.maxStackSize === undefined) cfg.maxStackSize = TIER_STACK_SIZE[tier];
     engine.setMemoryLimit(cfg.memoryLimit);
     engine.setMaxStackSize(cfg.maxStackSize);
     cfg._cli = cli;  // keep raw CLI args for unknown flag warning

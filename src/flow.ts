@@ -8,10 +8,6 @@ const curlMod = import.meta.use('curl');
 const asyncfs = import.meta.use('asyncfs');
 
 export type ProgressCallback = (now: number, total: number) => void;
-export interface FetchOptions {
-    headers?: Record<string, string>;
-    timeout?: number;
-}
 
 export const enum StepType {
     FS_EXISTS,
@@ -301,16 +297,12 @@ function executeSync(step: Step): StepResult {
     }
 }
 
-function arrayBufferBackedBytes(data: Uint8Array | ArrayBuffer): Uint8Array<ArrayBuffer> {
-    if (data instanceof ArrayBuffer) return new Uint8Array(data);
-    if (data.buffer instanceof ArrayBuffer) return new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
-    const copy = new Uint8Array(data.byteLength);
-    copy.set(data);
-    return copy;
-}
-
 async function writeFileAsync(path: string, data: Uint8Array | ArrayBuffer): Promise<void> {
-    const bytes = arrayBufferBackedBytes(data);
+    const bytes = data instanceof ArrayBuffer
+        ? new Uint8Array(data)
+        : data.buffer instanceof ArrayBuffer
+            ? new Uint8Array(data.buffer, data.byteOffset, data.byteLength)
+            : new Uint8Array(data);
     const file = await asyncfs.open(path, 'w');
     try {
         let off = 0;

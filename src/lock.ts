@@ -5,7 +5,6 @@ const sqlite3 = import.meta.use('sqlite3');
 const fs = import.meta.use('fs');
 
 const DB_FILENAME = 'cts.lock';
-type LockValue = CModuleSQLite3.SqliteValue;
 type LockRow = CModuleSQLite3.SqliteRow;
 
 function unlinkIfExists(path: string): void {

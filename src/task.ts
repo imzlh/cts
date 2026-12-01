@@ -1,4 +1,4 @@
-import { basename, dirname, joinPaths, normalizePath, pathRoot, toPosixPath, readText, stripJsonc, safeParse, errMsg, matchLatestVersion, latestVersion, compareVersions, log, findLocalBin, WIN_BIN_EXTS, isWindows, hashString, isValidNpmPackageName } from './utils';
+import { basename, dirname, joinPaths, normalizePath, pathRoot, toPosixPath, readText, stripJsonc, safeParse, errMsg, matchLatestVersion, latestVersion, compareVersions, log, findLocalBin, WIN_BIN_EXTS, isWindows, hashString, isValidNpmPackageName, isOpaqueNpmDependencyRange } from './utils';
 import { nodeCommandArgv, parseShellCommand, requiresShellEvaluation, resolveWinBinEntry, resolveUnixBinEntry } from './shell';
 import { expandArgv, expandRedirectTarget, parseTaskScript, type TaskCommand, type TaskPipeline } from './task-shell';
 import { LockStore } from './lock';
@@ -75,8 +75,7 @@ export class BinResolver {
     /** Bin → JS entry; opts.global uses only ~/.cts/npm (no cwd). */
     resolve(name: string, cwd: string, opts?: { global?: boolean }): ResolvedBin | null {
         if (name.startsWith('npm:')) return this.resolveNpmSpecifierBin(name);
-        if (name.startsWith('/') || name.startsWith('.') || !isSafeBinCommandName(name)) return null;
-        if (name.startsWith('-')) return null;
+        if (!isSafeBinCommandName(name)) return null;
 
         if (opts?.global) {
             return this.resolveNpmSpecifierBin(`npm:${name}`)
@@ -88,8 +87,8 @@ export class BinResolver {
         if (local) return this.resolveEntry(local);
 
         // 2. Lock bin index
-        const lockBin = this.resolveLockBin(name);
-        if (lockBin) return lockBin;
+        const lockPath = this.lockStore.getBin(name);
+        if (lockPath) return this.resolveEntry(lockPath.path);
 
         // 3. Cache fallback from direct project deps/devDeps when node_modules is absent.
         const cached = this.resolveCachedProjectBin(name, cwd);
@@ -129,18 +128,12 @@ export class BinResolver {
     }
 
     npmPackageSpecifier(name: string): string | null {
-        if (!name.startsWith('npm:') &&
-            (name.startsWith('/') || name.startsWith('.') || !isSafeBinCommandName(name) || name.startsWith('-'))) {
+        if (!name.startsWith('npm:') && !isSafeBinCommandName(name)) {
             return null;
         }
         const parsed = parseNpmExecSpec(name);
         if (!parsed) return null;
         return `npm:${parsed.name}@${parsed.version}`;
-    }
-
-    private resolveLockBin(name: string): ResolvedBin | null {
-        const lockBin = this.lockStore.getBin(name);
-        return lockBin ? this.resolveEntry(lockBin.path) : null;
     }
 
     private resolveNpmSpecifierBin(spec: string): ResolvedBin | null {
@@ -172,12 +165,13 @@ export class BinResolver {
 
         // Prefer a direct package-name match first, then scan the rest for custom bin names.
         const cacheDir = resolveCacheDir(this.cacheDir);
-        return findCachedBinInDeps(name, cacheDir, pkg.dependencies, true)
-            ?? findCachedBinInDeps(name, cacheDir, pkg.devDependencies, true)
-            ?? findCachedBinInDeps(name, cacheDir, pkg.optionalDependencies, true)
-            ?? findCachedBinInDeps(name, cacheDir, pkg.dependencies, false)
-            ?? findCachedBinInDeps(name, cacheDir, pkg.devDependencies, false)
-            ?? findCachedBinInDeps(name, cacheDir, pkg.optionalDependencies, false);
+        for (const directOnly of [true, false]) {
+            for (const deps of [pkg.dependencies, pkg.devDependencies, pkg.optionalDependencies]) {
+                const bin = findCachedBinInDeps(name, cacheDir, deps, directOnly);
+                if (bin) return bin;
+            }
+        }
+        return null;
     }
 
     private resolveCachedGlobalBin(name: string): ResolvedBin | null {
@@ -221,10 +215,7 @@ export class BinResolver {
     private resolveEntry(binPath: string): ResolvedBin {
         // Symlinked bins (soft store / node_modules/.bin → ~/.cts/npm/…) must
         // resolve relative requires against the real package dir, not the link.
-        let realBin = toPosixPath(binPath);
-        try {
-            if (fs.exists(binPath)) realBin = toPosixPath(fs.realpath(binPath));
-        } catch { /* keep original */ }
+        const realBin = realpathQuiet(binPath);
         const isNodeModulesBin = toPosixPath(binPath).includes('/node_modules/.bin/');
 
         if (isNodeModulesBin) {
@@ -295,44 +286,26 @@ function parseNpmExecSpec(raw: string): NpmExecSpec | null {
     while (rest.startsWith('/')) rest = rest.slice(1);
     if (!rest) return null;
 
-    let name = '';
+    let packageOffset = 0;
+    if (rest.startsWith('@')) {
+        const scopeEnd = rest.indexOf('/');
+        if (scopeEnd <= 1) return null;
+        packageOffset = scopeEnd + 1;
+    }
+    const at = rest.indexOf('@', packageOffset);
+    const slash = rest.indexOf('/', packageOffset);
+    let name = rest;
     let version = 'latest';
     let binName: string | undefined;
-
-    if (rest.startsWith('@')) {
-        const slash = rest.indexOf('/');
-        if (slash <= 1) return null;
-        const scope = rest.slice(0, slash);
-        const tail = rest.slice(slash + 1);
-        const at = tail.indexOf('@');
-        const slash2 = tail.indexOf('/');
-        if (at !== -1 && (slash2 === -1 || at < slash2)) {
-            name = `${scope}/${tail.slice(0, at)}`;
-            const after = tail.slice(at + 1);
-            const slash3 = after.indexOf('/');
-            version = slash3 === -1 ? after : after.slice(0, slash3);
-            binName = slash3 === -1 ? undefined : after.slice(slash3 + 1);
-        } else if (slash2 !== -1) {
-            name = `${scope}/${tail.slice(0, slash2)}`;
-            binName = tail.slice(slash2 + 1);
-        } else {
-            name = `${scope}/${tail}`;
-        }
-    } else {
-        const at = rest.indexOf('@');
-        const slash = rest.indexOf('/');
-        if (at !== -1 && (slash === -1 || at < slash)) {
-            name = rest.slice(0, at);
-            const after = rest.slice(at + 1);
-            const slash2 = after.indexOf('/');
-            version = slash2 === -1 ? after : after.slice(0, slash2);
-            binName = slash2 === -1 ? undefined : after.slice(slash2 + 1);
-        } else if (slash !== -1) {
-            name = rest.slice(0, slash);
-            binName = rest.slice(slash + 1);
-        } else {
-            name = rest;
-        }
+    if (at !== -1 && (slash === -1 || at < slash)) {
+        name = rest.slice(0, at);
+        const after = rest.slice(at + 1);
+        const binStart = after.indexOf('/');
+        version = binStart === -1 ? after : after.slice(0, binStart);
+        binName = binStart === -1 ? undefined : after.slice(binStart + 1);
+    } else if (slash !== -1) {
+        name = rest.slice(0, slash);
+        binName = rest.slice(slash + 1);
     }
 
     if (!name || !version || binName === '' || !isValidNpmPackageName(name) ||
@@ -358,7 +331,7 @@ function defaultBinName(pkgName: string, binMap: Record<string, string>): string
  * filesystem via findLocalBin()/lock index, so path-ish characters are rejected.
  */
 function isSafeBinCommandName(name: string): boolean {
-    return !!name && name !== '.' && name !== '..' && !name.includes('/') &&
+    return !!name && !name.startsWith('.') && !name.startsWith('-') && !name.includes('/') &&
         !name.includes('\\') && !name.includes('\0') && !name.includes(':');
 }
 
@@ -393,13 +366,6 @@ function findNearestPackageDir(start: string): string | null {
     return null;
 }
 
-/** URL/github pins — same class as npm isOpaqueVersionRange (no semver). */
-function isOpaqueTaskRange(range: string): boolean {
-    if (/^https?:\/\//i.test(range) || range.startsWith('github:')) return true;
-    if (/^(?:git\+)?https:\/\/github\.com\//i.test(range)) return true;
-    return false;
-}
-
 /** Warm pin written by NpmHandler for opaque URL/github installs. */
 function readUrlRangePin(npmDir: string, name: string, url: string): string | null {
     try {
@@ -418,7 +384,7 @@ function findCachedPackageDir(cacheDir: string, pkgName: string, range: string):
     const baseDir = scoped ? joinPaths(npmDir, pkgName.slice(0, slash)) : npmDir;
     const leaf = scoped ? pkgName.slice(slash + 1) : pkgName;
     // Opaque: only pin / exact store tag — never semver against a URL string.
-    if (isOpaqueTaskRange(range)) {
+    if (isOpaqueNpmDependencyRange(range)) {
         const pinned = readUrlRangePin(npmDir, pkgName, range);
         if (pinned) {
             const pinnedDir = joinPaths(baseDir, `${leaf}@${pinned}`);
@@ -497,13 +463,8 @@ const DENO_OPTIONAL_VALUE_FLAGS = new Set([
 
 // Boolean flags to drop silently
 const DENO_BOOL_FLAGS = new Set([
-    '--allow-all', '-A', '--allow-env', '--allow-read', '--allow-write',
-    '--allow-net', '--allow-run', '--allow-ffi', '--allow-hrtime',
-    '--allow-sys', '--deny-env', '--deny-read', '--deny-write',
-    '--deny-net', '--deny-run', '--deny-ffi', '--deny-sys',
+    '-A',
     '--no-check', '--check', '--no-lock', '--no-npm', '--no-remote',
-    '--unstable', '--unstable-bare-node-builtins', '--unstable-byonm',
-    '--unstable-sloppy-imports', '--unstable-workspaces',
     '--quiet', '-q', '--watch', '--lock-write',
     '--frozen',
 ]);
@@ -542,15 +503,11 @@ function stripDenoRunFlags(tokens: string[]): string[] {
     return out;
 }
 
-function isDirectTaskOperator(op: string | undefined): boolean {
-    return op === '&&' || op === '||' || op === ';';
-}
-
 function hasShellOnlySyntax(segments: ReturnType<typeof parseShellCommand>): boolean {
     for (let i = 0; i < segments.length; i++) {
         const seg = segments[i];
         if (!seg) continue;
-        if (seg.op && !isDirectTaskOperator(seg.op)) return true;
+        if (seg.op && seg.op !== '&&' && seg.op !== '||' && seg.op !== ';') return true;
         if (i === segments.length - 1 && seg.op && seg.op !== ';') return true;
 
         const tokens = [seg.bin, ...seg.args];
@@ -626,11 +583,6 @@ interface InternalTaskSession {
 interface InternalCommandResult {
     code: number;
     stdout?: Uint8Array;
-}
-
-function taskOutput(bytes: Uint8Array, redirectFd?: number): void {
-    if (bytes.byteLength === 0) return;
-    fs.write(redirectFd ?? os.STDOUT_FILENO, bytes);
 }
 
 function taskRedirectPath(cwd: string, target: string): string {
@@ -788,7 +740,7 @@ async function executeInternalTaskCommand(
     if (builtin) {
         try {
             if (captureOutput) return { code: builtin.code, stdout: builtin.output };
-            taskOutput(builtin.output, redirectFd);
+            if (builtin.output.byteLength > 0) fs.write(redirectFd ?? os.STDOUT_FILENO, builtin.output);
             return { code: builtin.code, stdout: capture ? new Uint8Array(0) : undefined };
         } finally {
             if (redirectFd !== undefined) fs.close(redirectFd);
@@ -811,7 +763,7 @@ async function executeInternalTaskCommand(
         const output = captureOutput
             ? readTaskPipe(child.stdout)
             : Promise.resolve(capture ? new Uint8Array(0) : undefined);
-        const [info, stdout] = await Promise.all([child.wait(), output, inputDone]).then(([info, stdout]) => [info, stdout] as const);
+        const [info, stdout] = await Promise.all([child.wait(), output, inputDone]);
         return { code: taskExitCode(info), stdout };
     } catch (e) {
         console.error(`[task] Failed to spawn: ${concrete.join(' ')}\n  ${errMsg(e)}`);
@@ -881,11 +833,6 @@ function joinQuotedArgs(args: string[]): string {
         out += quoteShellArg(args[i] ?? '');
     }
     return out;
-}
-
-function segmentCommand(bin: string, args: string[]): string {
-    if (!args.length) return quoteShellArg(bin);
-    return `${quoteShellArg(bin)} ${joinQuotedArgs(args)}`;
 }
 
 /** Run command string: deno run/task → cts; shell ops → shell; else BinResolver. */
@@ -962,7 +909,9 @@ async function execCommand(
         }
         const isLast = i === segments.length - 1;
         const trailingArgs = isLast ? extraArgs : [];
-        prevCode = await executeSegment(seg, trailingArgs, segmentCommand(seg.bin, [...seg.args, ...trailingArgs]));
+        const args = [...seg.args, ...trailingArgs];
+        const fallbackScript = shellCommand(quoteShellArg(seg.bin), args);
+        prevCode = await executeSegment(seg, trailingArgs, fallbackScript);
     }
     return prevCode;
 }

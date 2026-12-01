@@ -1,7 +1,7 @@
 import { Transformer, isPassthroughSource, hasEmbeddedSourceMap, hasEmbeddedSourceMapBytes } from './source/transform';
 import { OxcTranspiler, oxcExtPath, tryLoadOxc } from './oxc';
 import { ImportScanner } from './import-scanner';
-import { errMsg, log, getMemoryTier, getMemoryFile, readBytes, readText, type MemoryTier } from './utils';
+import { errMsg, log, getMemoryTier, getMemoryFile, readBytes, readText, isRecord, type MemoryTier } from './utils';
 import { buildCjsWrapperSource } from './compile/cjs-wrap';
 import type { ModuleFormat } from './types';
 import { readEnv } from './utils/env';
@@ -106,10 +106,6 @@ function consumeRuntimeSourceMap(transformer: Transformer, mapKey: string, local
 /** Transform worker safety timeout (ms). Scan tasks have no wall-clock kill. */
 export function parseTaskTimeoutMs(_kind: 'transform' = 'transform'): number {
     return 60_000;
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-    return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
 
 function parseWorkerData(): ParseWorkerData {
@@ -292,15 +288,11 @@ class TxWorker {
         }
     }
 
-    detach(): void {
-        this.pipe.onmessage = undefined;
-        this.pipe.onmessageerror = undefined;
-    }
-
     stop(): void {
         if (this.stopped) return;
         this.stopped = true;
-        this.detach();
+        this.pipe.onmessage = undefined;
+        this.pipe.onmessageerror = undefined;
         this.w.stop();
     }
 
@@ -325,7 +317,6 @@ export class ParseDriver {
     private onFailed?: (localPath: string, specPath: string, error: unknown) => void;
     private nextId = 0;
     private maxWorkers: number;
-    private oxcPath: string | null;
     private oxc: OxcTranspiler | null;
     private readonly importScanner: ImportScanner;
     private inlineTransformer: Transformer | null = null;
@@ -353,13 +344,13 @@ export class ParseDriver {
 
     constructor(oxc: OxcTranspiler | null = null, maxWorkers?: number) {
         this.oxc = oxc;
-        this.oxcPath = oxc ? oxcExtPath() : null;
+        const oxcPath = oxc ? oxcExtPath() : null;
         this.importScanner = new ImportScanner(oxc);
         const policy = resolveWorkerPolicy();
         this.maxWorkers = maxWorkers === undefined
             ? policy.maxWorkers
             : Number.isFinite(maxWorkers) ? Math.max(0, Math.floor(maxWorkers)) : 0;
-        log.debug('precompile', () => `oxc path: ${this.oxcPath ?? 'not found'}`);
+        log.debug('precompile', () => `oxc path: ${oxcPath ?? 'not found'}`);
         const workerSource = maxWorkers === undefined ? policy.source : 'caller override';
         log.debug('precompile', () => `worker policy: ${this.maxWorkers === 0 ? 'inline' : `${this.maxWorkers} workers`} (${workerSource})`);
     }

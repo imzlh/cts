@@ -72,6 +72,22 @@ function postNodeWorkerError(error: unknown): boolean {
     return true;
 }
 
+function postWebWorkerError(error: unknown): boolean {
+    if (!isWebWorkerRuntime()) return false;
+    const pipe = worker.pipe;
+    if (!pipe) return false;
+    const info = runtimeErrorInfo(error);
+    pipe.postMessage({
+        __cno_role: 'error',
+        message: info.message,
+        error: info,
+        filename: '',
+        lineno: 0,
+        colno: 0,
+    });
+    return true;
+}
+
 function runtimeErrorInfo(error: unknown): { name: string; message: string; stack?: string } {
     if (error instanceof Error) {
         return {
@@ -222,24 +238,17 @@ const LIFECYCLE_STDERR_CAP = 8 * 1024;
 async function drainPipe(pipe: CModuleProcess.Pipe | null, capture = false): Promise<string> {
     if (!pipe) return '';
     const buf = new Uint8Array(64 * 1024);
-    if (!capture) {
-        for (;;) {
-            const n = await pipe.read(buf);
-            if (n === 0) return '';
-        }
-    }
     const chunks: Uint8Array[] = [];
     let total = 0;
     for (;;) {
         const n = await pipe.read(buf);
         if (n === 0) break;
-        if (total < LIFECYCLE_STDERR_CAP) {
-            const take = Math.min(n, LIFECYCLE_STDERR_CAP - total);
-            chunks.push(buf.slice(0, take));
-            total += take;
-        }
+        if (!capture || total >= LIFECYCLE_STDERR_CAP) continue;
+        const take = Math.min(n, LIFECYCLE_STDERR_CAP - total);
+        chunks.push(buf.slice(0, take));
+        total += take;
     }
-    if (!chunks.length) return '';
+    if (!capture || !chunks.length) return '';
     const out = new Uint8Array(total);
     let off = 0;
     for (const c of chunks) {
@@ -378,21 +387,7 @@ export class TypeScriptRuntime {
             if (name === ET.UNHANDLED_REJECTION) {
                 const r = Array.isArray(data) ? data[1] : data;
                 if (postNodeWorkerError(r)) return false;
-                if (isWebWorkerRuntime() && !ctx.dispatched) {
-                    const pipe = worker.pipe;
-                    if (pipe) {
-                        const info = runtimeErrorInfo(r);
-                        pipe.postMessage({
-                            __cno_role: 'error',
-                            message: info.message,
-                            error: info,
-                            filename: '',
-                            lineno: 0,
-                            colno: 0,
-                        });
-                        return false;
-                    }
-                }
+                if (!ctx.dispatched && postWebWorkerError(r)) return false;
                 if (ctx.handled) return false;
                 if (trace.size > 20) trace.clear();
                 else if (trace.has(r)) return false;
@@ -404,21 +399,7 @@ export class TypeScriptRuntime {
             }
             if (name === ET.JOB_EXCEPTION) {
                 if (postNodeWorkerError(data)) return true;
-                if (isWebWorkerRuntime() && !ctx.dispatched) {
-                    const pipe = worker.pipe;
-                    if (pipe) {
-                        const info = runtimeErrorInfo(data);
-                        pipe.postMessage({
-                            __cno_role: 'error',
-                            message: info.message,
-                            error: info,
-                            filename: '',
-                            lineno: 0,
-                            colno: 0,
-                        });
-                        return true;
-                    }
-                }
+                if (!ctx.dispatched && postWebWorkerError(data)) return true;
                 if (ctx.handled) return true;
                 log.warn('runtime', formatError(data, 'unhandled job exception'));
                 requestFailureExitCode();

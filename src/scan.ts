@@ -180,7 +180,6 @@ export function hasImportAttributes(source: string, _isTs = true): boolean {
         // import / export … with {  |  assert {
         if ((c === 105 || c === 101) && isWordAt(source, i, c === 105 ? 'import' : 'export')) {
             const kwLen = 6;
-            if (!isIdentBoundary(source, i + kwLen)) { i++; continue; }
             const capped = i + STATEMENT_SCAN_CAP;
             const end = Math.min(n, capped);
             let j = i + kwLen;

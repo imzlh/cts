@@ -150,7 +150,6 @@ function resolveFunctionImport(
     parentPath: string,
     importSource: WasmImportSource,
 ): CModuleWASM.ImportFunctionDescriptor | null {
-    assert(wasm, "WASM support not available in this build");
     const { module: modName, name: fnName } = imp;
 
     let resolveErr: unknown = null;
@@ -179,7 +178,7 @@ function resolveFunctionImport(
                     `function import "${modName}::${fnName}" resolved (JavaScript trampoline)`);
                 return { module: modName, name: fnName, func: fn as WasmImportFunction };
             }
-            if (fn !== undefined) return { module: modName, name: fnName, func: () => toWasmValue(fn) };
+            if (fn !== undefined) return { module: modName, name: fnName, func: () => fn as CModuleWASM.WasmFunctionArgument };
         }
     } catch (e) {
         resolveErr = e;
@@ -203,7 +202,6 @@ function resolveTableImport(
     parentPath: string,
     importSource: WasmImportSource,
 ): CModuleWASM.TableImportDescriptor | null {
-    assert(wasm, "WASM support not available in this build");
     const { module: modName, name: fieldName } = imp;
     try {
         const exports = importSource.require(modName, parentPath);
@@ -233,7 +231,6 @@ function resolveMemoryImport(
     parentPath: string,
     importSource: WasmImportSource,
 ): CModuleWASM.MemoryImportDescriptor | null {
-    assert(wasm, "WASM support not available in this build");
     const { module: modName, name: fieldName } = imp;
     try {
         const exports = importSource.require(modName, parentPath);
@@ -259,7 +256,6 @@ function resolveGlobalImport(
     parentPath: string,
     importSource: WasmImportSource,
 ): CModuleWASM.GlobalImportDescriptor | null {
-    assert(wasm, "WASM support not available in this build");
     const { module: modName, name: fieldName } = imp;
     try {
         const exports = importSource.require(modName, parentPath);
@@ -277,8 +273,7 @@ function resolveGlobalImport(
                     return { module: modName, name: fieldName, value: 0, type: 'i32' as const, mutable, ...backing && { provider: backing.instance, sourceIndex: backing.index } };
                 }
                 const type = vtype === 'bigint' ? 'i64' as const
-                    : vtype === 'number' ? (Number.isInteger(raw) ? 'i32' as const : 'f64' as const)
-                    : 'i32' as const;
+                    : Number.isInteger(raw) ? 'i32' as const : 'f64' as const;
                 return { module: modName, name: fieldName, value: raw, type, mutable, ...backing && { provider: backing.instance, sourceIndex: backing.index } };
             }
         }
@@ -357,11 +352,11 @@ export function buildWasmModule(
 
     /* Function wrappers are created once so a table slot and the namespace can
      * share one identity, like the JS API's Table.get() === exports.fn. */
-    const fnWrappers = new Map<number, (...args: unknown[]) => CModuleWASM.WasmFunctionResult>();
+    const fnWrappers = new Map<number, (...args: CModuleWASM.WasmFunctionArgument[]) => CModuleWASM.WasmFunctionResult>();
     for (const e of exp) {
         if (e.kind !== 'function') continue;
-        fnWrappers.set(e.externIndex, (...args: unknown[]) =>
-            mapWasmError(() => inst.call(e.name, ...args.map(toWasmValue))));
+        fnWrappers.set(e.externIndex, (...args: CModuleWASM.WasmFunctionArgument[]) =>
+            mapWasmError(() => inst.call(e.name, ...args)));
     }
 
     for (const e of exp) {
@@ -398,8 +393,8 @@ export function buildWasmModule(
                         const tag = Reflect.get(cached, FUNCREF_CALLABLE) as { owner: CModuleWASM.Instance };
                         if (tag.owner === owner) return cached;
                     }
-                    const callable = ((...args: unknown[]) =>
-                        mapWasmError(() => owner.callByIndex(index, ...args.map(toWasmValue)))) as CModuleWASM.WasmTableValue;
+                    const callable = ((...args: CModuleWASM.WasmFunctionArgument[]) =>
+                        mapWasmError(() => owner.callByIndex(index, ...args))) as CModuleWASM.WasmTableValue;
                     Object.defineProperty(callable, FUNCREF_CALLABLE, { value: { owner, index } });
                     funcrefCache.set(index, callable);
                     return callable;
@@ -508,13 +503,6 @@ export function buildWasmModule(
 
     log.debug('wasm', () => `loaded: ${exp.length} exports`);
     return { mod, instance: inst };
-}
-
-function toWasmValue(v: unknown): CModuleWASM.WasmFunctionArgument {
-    /* Coercion happens at the native call boundary, where the signature is known:
-     * zeroing non-numbers here destroyed externref args (e.g. @deno/loader's
-     * wasm-bindgen options object). */
-    return v as CModuleWASM.WasmFunctionArgument;
 }
 
 // WasmCompiler — cache + circular dependency handling

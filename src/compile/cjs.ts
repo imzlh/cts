@@ -1,5 +1,5 @@
 import type { ModuleInfo } from '../types';
-import { dirname, fileUrlToPath, joinPaths, isAbsolute, extname, isRelative, resolveFile, safeParse, log, normalizePath, readText, toHostPath as sharedToHostPath, toHostPaths as sharedToHostPaths, hasSchemeId, schemeId } from '../utils';
+import { dirname, fileUrlToPath, joinPaths, isAbsolute, extname, isRelative, resolveFile, safeParse, log, normalizePath, readText, toHostPath, toHostPaths, hasSchemeId, schemeId } from '../utils';
 import { err, ErrorKind, requireCycleError } from '../errors';
 import { isBuiltinSpecifier } from '../resolve/builtins';
 import { canonicalBunSpecifier, isBunSpecifier } from '../resolve/bun-specifier';
@@ -9,7 +9,6 @@ import { buildCjsWrapperSource, cjsContextSlot, type CjsContext } from './cjs-wr
 import { getNodeModuleInterop } from './node-interop';
 import type { LoadedCompiled, SourceFreshness, SourceSnapshot } from '../source/cache';
 
-const fs = import.meta.use('fs');
 const engine = import.meta.use('engine');
 const napi = import.meta.use('nodeapi');
 const NativeFunction = globalThis.Function;
@@ -77,7 +76,6 @@ function isCommonJsRequest(info: ModuleInfo): boolean {
     return info.format === 'cjs' || info.fileKind === 'json';
 }
 
-const INTERNAL_ID = Symbol('cts.cjs.id');
 const INTERNAL_FILENAME = Symbol('cts.cjs.filename');
 const ESM_REQUIRE_VIEW = Symbol('cts.cjs.esmRequireView');
 /** Marks a cache entry that only exists to be some child's `module.parent`.
@@ -85,7 +83,6 @@ const ESM_REQUIRE_VIEW = Symbol('cts.cjs.esmRequireView');
 const PARENT_STUB = Symbol('cts.cjs.parentStub');
 
 type InternalCjsModule = CjsModule & {
-    [INTERNAL_ID]: string;
     [INTERNAL_FILENAME]: string;
     [PARENT_STUB]?: boolean;
     [ESM_REQUIRE_VIEW]?: boolean;
@@ -120,19 +117,6 @@ function splitBarePackageId(id: string): { name: string; subpath: string } | nul
     };
 }
 
-/** True for a scheme-qualified module identity, excluding Windows drives. */
-function hasProtocolScheme(s: string): boolean {
-    return hasSchemeId(s);
-}
-
-function toHostPath(path: string): string {
-    return sharedToHostPath(path);
-}
-
-function toHostPaths(paths: string[]): string[] {
-    return sharedToHostPaths(paths);
-}
-
 function getInternalFilename(mod: CjsModule): string {
     return (mod as InternalCjsModule)[INTERNAL_FILENAME] ?? mod.filename;
 }
@@ -164,16 +148,12 @@ export function clearDirPathsCache(): void {
     _dirPaths.clear();
 }
 
-function normalizeRequireResolvePath(path: string): string {
-    const local = schemeId(path) === 'file' ? fileUrlToPath(path) : path;
-    return joinPaths(local, '<require.resolve>');
-}
-
 function normalizeRequireResolvePaths(paths: string[]): string[] {
     const out = new Array<string>(paths.length);
     for (let i = 0; i < paths.length; i++) {
-        const path = paths[i];
-        out[i] = normalizeRequireResolvePath(path ?? '');
+        const value = paths[i] ?? '';
+        const local = schemeId(value) === 'file' ? fileUrlToPath(value) : value;
+        out[i] = joinPaths(local, '<require.resolve>');
     }
     return out;
 }
@@ -308,12 +288,6 @@ function rewriteDynamicImportCalls(src: string): string | null {
     return out + src.slice(pos);
 }
 
-function stringifyFunctionParams(args: unknown[]): string[] {
-    const params = new Array<string>(args.length);
-    for (let i = 0; i < args.length; i++) params[i] = String(args[i]);
-    return params;
-}
-
 /** Map-like cache surface shared with the Node module bridge. */
 export interface CjsCacheStore {
     readonly size: number;
@@ -410,10 +384,6 @@ export class CjsCacheAdapter implements CjsCacheStore {
         return normalizePath(key);
     }
 
-    private hostKey(key: string): string {
-        return toHostPath(this.normalized(key));
-    }
-
     /** Keep a saved default cache object independent after replacement. */
     private detachDefaultView(): void {
         if (this.defaultViewDetached) return;
@@ -437,11 +407,11 @@ export class CjsCacheAdapter implements CjsCacheStore {
         this.defaultViewDetached = false;
     }
 
-    private externalValue(key: string): CjsModule | undefined {
-        const host = this.hostKey(key);
+    private externalValue(normalizedKey: string): CjsModule | undefined {
+        const host = toHostPath(normalizedKey);
         const value = Reflect.get(this.external!, host) as CjsModule | undefined;
-        if (value !== undefined || host === this.normalized(key)) return value;
-        return Reflect.get(this.external!, this.normalized(key)) as CjsModule | undefined;
+        if (value !== undefined || host === normalizedKey) return value;
+        return Reflect.get(this.external!, normalizedKey) as CjsModule | undefined;
     }
 
     get(key: string): CjsModule | undefined {
@@ -452,7 +422,7 @@ export class CjsCacheAdapter implements CjsCacheStore {
     has(key: string): boolean {
         const normalized = this.normalized(key);
         if (!this.external) return this.store.has(normalized);
-        const host = this.hostKey(normalized);
+        const host = toHostPath(normalized);
         return Reflect.has(this.external, host)
             || (host !== normalized && Reflect.has(this.external, normalized));
     }
@@ -463,7 +433,7 @@ export class CjsCacheAdapter implements CjsCacheStore {
             this.store.set(normalized, value);
             return this;
         }
-        const host = this.hostKey(normalized);
+        const host = toHostPath(normalized);
         if (!Reflect.set(this.external, host, value)) {
             throw new TypeError(`Cannot set require.cache['${host}']`);
         }
@@ -473,7 +443,7 @@ export class CjsCacheAdapter implements CjsCacheStore {
     delete(key: string): boolean {
         const normalized = this.normalized(key);
         if (!this.external) return this.store.delete(normalized);
-        const host = this.hostKey(normalized);
+        const host = toHostPath(normalized);
         let removed = false;
         if (Reflect.has(this.external, host)) {
             if (!Reflect.deleteProperty(this.external, host)) {
@@ -510,30 +480,6 @@ export class CjsCacheAdapter implements CjsCacheStore {
     }
 }
 
-class CjsExtensionsAdapter {
-    private replacement: Record<string, ((m: CjsModule, f: string) => unknown) | undefined> | undefined;
-
-    constructor(private readonly fallback: Record<string, ((m: CjsModule, f: string) => unknown) | undefined>) {}
-
-    current(): Record<string, ((m: CjsModule, f: string) => unknown) | undefined> {
-        const node = getNodeModuleInterop()?.getExtensions?.();
-        return (node as Record<string, ((m: CjsModule, f: string) => unknown) | undefined> | undefined)
-            ?? this.replacement
-            ?? this.fallback;
-    }
-
-    replace(value: Record<string, ((m: CjsModule, f: string) => unknown) | undefined>): void {
-        if (value === null || (typeof value !== 'object' && typeof value !== 'function')) {
-            throw new TypeError('require.extensions must be an object');
-        }
-        this.replacement = value;
-    }
-
-    reset(): void {
-        this.replacement = undefined;
-    }
-}
-
 export class CjsLoader {
     // filename → module (includes in-progress modules for circular dep detection)
     readonly cache        = new CjsCacheAdapter();
@@ -546,19 +492,18 @@ export class CjsLoader {
     private readonly esmRequireInfos = new Map<string, ModuleInfo>();
     private readonly builtinCache = new Map<string, CjsModule>();
     private mainModule: CjsModule | null = null;
+    private replacementExtensions: Record<string, ((m: CjsModule, f: string) => unknown) | undefined> | undefined;
     /**
      * Fallback table for when the Node polyfill has not been loaded. Once
      * node:module registers its table, `currentExtensions()` switches to that
      * exact object by identity.
      */
     private readonly fallbackExtensions: Record<string, (m: CjsModule, f: string) => unknown> = Object.create(null);
-    private readonly extensions: CjsExtensionsAdapter;
 
     constructor(private readonly deps: CjsDeps) {
         this.fallbackExtensions['.js'] = (m) => this.execJs(m);
         this.fallbackExtensions['.json'] = (m) => this.execJson(m);
         this.fallbackExtensions['.node'] = (m) => this.execNodeAddon(m);
-        this.extensions = new CjsExtensionsAdapter(this.fallbackExtensions);
     }
 
     /** Drop every module-owned reference (require.cache, builtin and cycle tables). */
@@ -579,23 +524,23 @@ export class CjsLoader {
         return this.esmRequireInfos.get(path) ?? null;
     }
 
-    private currentCacheView(): Record<string, CjsModule> {
-        const external = getNodeModuleInterop()?.getCache?.();
-        return (external as Record<string, CjsModule> | undefined) ?? this.cache.view();
-    }
-
-    private currentExtensions(): Record<string, ((m: CjsModule, f: string) => unknown) | undefined> {
-        return this.extensions.current();
-    }
-
     replaceCache(value: Record<string, unknown>): void { this.cache.replace(value as Record<string, CjsModule>); }
     resetCache(value?: Record<string, unknown>): void {
         this.cache.reset(value as Record<string, CjsModule> | undefined);
     }
     replaceExtensions(value: Record<string, unknown>): void {
-        this.extensions.replace(value as Record<string, (m: CjsModule, f: string) => unknown>);
+        if (value === null || (typeof value !== 'object' && typeof value !== 'function')) {
+            throw new TypeError('require.extensions must be an object');
+        }
+        this.replacementExtensions = value as Record<string, ((m: CjsModule, f: string) => unknown) | undefined>;
     }
-    resetExtensions(): void { this.extensions.reset(); }
+    resetExtensions(): void { this.replacementExtensions = undefined; }
+
+    private currentExtensions(): Record<string, ((m: CjsModule, f: string) => unknown) | undefined> {
+        return (getNodeModuleInterop()?.getExtensions?.() as Record<string, ((m: CjsModule, f: string) => unknown) | undefined> | undefined)
+            ?? this.replacementExtensions
+            ?? this.fallbackExtensions;
+    }
 
     /** True while `filename`'s body is on the stack. An ESM module that imports
      *  such a file is closing a require()-crossed cycle: Node throws
@@ -709,7 +654,6 @@ export class CjsLoader {
             require: createUninitializedRequire(),
             children: [], parent,
             paths: toHostPaths(buildPaths(dir)),
-            [INTERNAL_ID]: filename,
             [INTERNAL_FILENAME]: filename,
             path: toHostPath(dir),
         };
@@ -729,7 +673,6 @@ export class CjsLoader {
             id: toHostPath(filename), filename: toHostPath(filename), loaded: true,
             exports: {}, require: createUninitializedRequire(),
             children: [], parent: null, paths: toHostPaths(buildPaths(dir)),
-            [INTERNAL_ID]: filename,
             [INTERNAL_FILENAME]: filename,
             path: toHostPath(dir),
         } as InternalCjsModule;
@@ -805,7 +748,6 @@ export class CjsLoader {
             mod.exports = napi.dlopen(filename);
             mod.loaded = true;
         } catch (e) {
-            this.removeFailedModule(mod);
             // Native addon failures require Node's ERR_DLOPEN_FAILED code.
             throw err(ErrorKind.Generic, `Error loading native addon '${filename}': ${e}`, e,
                 'ERR_DLOPEN_FAILED');
@@ -818,7 +760,6 @@ export class CjsLoader {
             mod.exports = safeParse(readText(filename));
             mod.loaded  = true;
         } catch (e) {
-            this.removeFailedModule(mod);
             throw err(ErrorKind.SyntaxError, `JSON parse error in '${filename}': ${e}`, e);
         }
     }
@@ -928,7 +869,8 @@ export class CjsLoader {
 
         const contextual: Callable = function(...args: unknown[]): unknown {
             const body = String(args.pop() ?? '');
-            const params = stringifyFunctionParams(args);
+            const params = new Array<string>(args.length);
+            for (let i = 0; i < args.length; i++) params[i] = String(args[i]);
             const rewritten = rewriteDynamicImportCalls(body);
             if (rewritten === null) {
                 return NativeFunction(...params, body) as Callable;
@@ -985,7 +927,7 @@ export class CjsLoader {
         };
         require.resolve = resolve;
         Object.defineProperty(require, 'cache', {
-            get: () => self.currentCacheView(),
+            get: () => (getNodeModuleInterop()?.getCache?.() as Record<string, CjsModule> | undefined) ?? self.cache.view(),
             set: (value: Record<string, CjsModule>) => {
                 const interop = getNodeModuleInterop();
                 if (interop?.setCache) interop.setCache(value);
@@ -1154,7 +1096,7 @@ export class CjsLoader {
                 : this.deps.resolveExternal(req, parent);
 
         // pack:/ctsview: parents have no FS base — full resolver; plain paths stay local-first.
-        const runtimeParent = hasProtocolScheme(parentPath)
+        const runtimeParent = hasSchemeId(parentPath)
             ? parentPath
             : this.deps.runtimeParent?.(parentPath) ?? null;
         if (runtimeParent) {
@@ -1180,9 +1122,7 @@ export class CjsLoader {
         // rules from the requiring file; only node_modules is searched below.
         if (isRelative(id) || isAbsolute(id) || id === '.' || id === '..') {
             const candidate = isAbsolute(id) ? id : joinPaths(dirname(parentPath), id);
-            const resolved = this.resolveLocalPath(candidate);
-            if (resolved) return resolved;
-            return null;
+            return this.resolveLocalPath(candidate);
         }
 
         for (const dir of buildPaths(dirname(parentPath))) {

@@ -8,12 +8,6 @@ import { CjsLoader, clearDirPathsCache } from './cjs';
 import { EsmCompiler } from './esm';
 import { WasmCompiler } from './wasm';
 
-const engine = import.meta.use('engine');
-
-function metaLang(meta: Record<string, unknown>): string | undefined {
-    return typeof meta.lang === 'string' ? meta.lang : undefined;
-}
-
 export class ModuleCompiler {
     readonly esm: EsmCompiler;
     readonly cjs: CjsLoader;
@@ -146,7 +140,11 @@ export class ModuleCompiler {
             return this.esm.loadSource(code, info, meta);
         }
         if (info.format === 'cjs') {
-            const transformed = this.esm.transformer.transformForCjs(code, info.localPath, metaLang(meta));
+            const transformed = this.esm.transformer.transformForCjs(
+                code,
+                info.localPath,
+                typeof meta.lang === 'string' ? meta.lang : undefined,
+            );
             const cjsMod = this.cjs.loadSourceAndGet(transformed, info.localPath);
             const mod = bridgeCjsToEsm(moduleRef(info), meta, cjsMod.exports);
             this.esm.setCache(info, mod);

@@ -182,12 +182,6 @@ export function applyShellBuiltin(
     return null;
 }
 
-/** @deprecated prefer applyShellBuiltin — kept for simple exit/true/false unit checks */
-export function emulateShellBuiltin(argv: string[]): number | null {
-    const session: LifecycleSession = { cwd: '.', env: {} };
-    return applyShellBuiltin(argv, session);
-}
-
 export function isShellBuiltinName(bin: string): boolean {
     if (!bin || isPathLikeCommand(bin)) return false;
     const n = bin.toLowerCase();

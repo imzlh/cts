@@ -33,14 +33,6 @@ function npmBodyNameEnd(body: string): number {
     return slash === -1 ? body.length : slash;
 }
 
-function buildCjsEsmWrapper(specPath: string, exports: Record<string, unknown>): CModuleEngine.Module {
-    const mod = new engine.Module('', specPath);
-    for (const key of Object.keys(exports)) {
-        mod.export(key, exports[key]);
-    }
-    return mod;
-}
-
 /** ESM Module from CJS exports; honors __esModule. */
 export function bridgeCjsToEsm(
     specPath: string,
@@ -77,7 +69,10 @@ export function bridgeCjsToEsm(
         out.default = exports;
     }
 
-    const mod = buildCjsEsmWrapper(specPath, out);
+    const mod = new engine.Module('', specPath);
+    for (const key of Object.keys(out)) {
+        mod.export(key, out[key]);
+    }
     Object.assign(mod.meta, meta);
     return mod;
 }

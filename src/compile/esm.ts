@@ -230,7 +230,7 @@ export class EsmCompiler {
     }
 
     loadEsmSource(code: string, info: ModuleInfo, meta: Record<string, unknown>): CModuleEngine.Module {
-        const cacheKey = this.cacheKey(info);
+        const cacheKey = moduleRef(info);
         const hit = this.esmCache.get(cacheKey);
         if (hit) {
             if (meta.main !== undefined) Reflect.set(hit.meta, 'main', meta.main);
@@ -362,10 +362,6 @@ export class EsmCompiler {
      * under the shared moduleRef key instead of re-running the file as ESM.
      */
     setCache(info: ModuleInfo, mod: CModuleEngine.Module): void {
-        this.esmCache.set(this.cacheKey(info), mod);
-    }
-
-    private cacheKey(info: ModuleInfo): string {
-        return moduleRef(info);
+        this.esmCache.set(moduleRef(info), mod);
     }
 }

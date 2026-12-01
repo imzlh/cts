@@ -1,6 +1,6 @@
 /** WASM import modules for the dep graph (host modules excluded). */
 
-import { errMsg, log, readBytes } from './utils';
+import { errMsg, log } from './utils';
 
 const wasm = import.meta.use('wasm');
 
@@ -34,16 +34,6 @@ export function scanWasmImportModules(bytes: Uint8Array, strict = false): string
         return out;
     } catch (e) {
         log.debug('wasm', () => `import scan failed: ${errMsg(e)}`);
-        if (strict) throw e;
-        return [];
-    }
-}
-
-export function scanWasmImportModulesFile(localPath: string, strict = false): string[] {
-    try {
-        return scanWasmImportModules(readBytes(localPath), strict);
-    } catch (e) {
-        log.debug('wasm', () => `import scan read failed ${localPath}: ${errMsg(e)}`);
         if (strict) throw e;
         return [];
     }

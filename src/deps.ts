@@ -101,7 +101,7 @@ export class DepScanner {
         private readonly resolver: ModuleResolver,
         private readonly cfg: RuntimeConfig,
         private readonly prog: PrecacheProgress | null = null,
-        private readonly oxc: OxcTranspiler | null = null,
+        oxc: OxcTranspiler | null = null,
         private readonly parseImports: ((localPath: string) => Promise<string[]>) | null = null,
         private readonly options: DepScannerOptions = {},
     ) {

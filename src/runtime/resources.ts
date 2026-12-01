@@ -1,4 +1,4 @@
-import { clearResolveCache, clearNegativeCache, log } from '../utils';
+import { clearResolveCache, log } from '../utils';
 import { clearPkgCache } from '../resolve/pkg';
 import { clearDnsCache } from '@cnojs/http/dns-cache';
 import { closeConnectionPools } from '../flow';
@@ -41,10 +41,7 @@ export function createResourceManager(): ResourceManager {
     mgr.register(clearDnsCache);
     mgr.register(clearPkgCache);
 
-    mgr.register(() => {
-        clearResolveCache();
-        clearNegativeCache();
-    });
+    mgr.register(clearResolveCache);
 
     return mgr;
 }
