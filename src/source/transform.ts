@@ -81,45 +81,9 @@ export class Transformer {
     }
 
     transform(code: string, filename: string, lang?: string, mapKey?: string): string {
-        code = stripShebang(code);
-        const kind = transformKind(code, filename, lang);
-        switch (kind) {
-            case KIND_TS:
-            case KIND_CTS:
-            case KIND_TSX:
-            case KIND_JS_TRANSFORM:
-            case KIND_JSX: {
-                const oxc = this.getOxc();
-                if (oxc) {
-                    const result = oxc.transpileCapture(code, filename, mapKey, oxcLang(kind), false);
-                    if (result !== null) {
-                        if (this.sourceMaps && result.sourceMap) {
-                            this.registerSourceMap(mapKey ?? filename, result.sourceMap);
-                        }
-                        log.debug('transformer', () => `oxc: ${filename}`);
-                        return result.code;
-                    }
-                    log.debug('transformer', () => `oxc fallback to sucrase: ${filename}`);
-                }
-                rejectBundleTransformFallback(code, filename, kind);
-                // .cts keeps TS strip + unused imports (CJS require/exports intact).
-                return this.run(
-                    code, filename,
-                    kind !== KIND_JSX && kind !== KIND_JS_TRANSFORM,
-                    kind === KIND_TSX || kind === KIND_JSX,
-                    mapKey,
-                    kind === KIND_CTS,
-                );
-            }
-            case KIND_JSON: return `export default ${code};`;
-            default:
-                log.debug('transformer', () => `passthrough: ${filename}`);
-                // No inline-map load here: string inputs (stdin/eval entries)
-                // have no file to resolve an annotation against. TS-family
-                // shebang sources pre-load in transformBytes; passthrough
-                // shebang sources load via the bytes-tail path.
-                return code;
-        }
+        const result = this.transformCapture(code, filename, lang, mapKey);
+        if (result.sourceMap) this.registerSourceMap(mapKey ?? filename, result.sourceMap);
+        return result.code;
     }
 
     /** Like transform(); return sourcemap for remote JSContext. */
@@ -142,6 +106,7 @@ export class Transformer {
                     log.debug('transformer', () => `oxc fallback to sucrase: ${filename}`);
                 }
                 rejectBundleTransformFallback(code, filename, kind);
+                // .cts keeps TS strip + unused imports (CJS require/exports intact).
                 return this.runSucrase(
                     code, filename,
                     kind !== KIND_JSX && kind !== KIND_JS_TRANSFORM,
@@ -153,6 +118,10 @@ export class Transformer {
             case KIND_JSON: return { code: `export default ${code};` };
             default:
                 log.debug('transformer', () => `passthrough: ${filename}`);
+                // No inline-map load here: string inputs (stdin/eval entries)
+                // have no file to resolve an annotation against. TS-family
+                // shebang sources pre-load in transformBytes; passthrough
+                // shebang sources load via the bytes-tail path.
                 return { code };
         }
     }
