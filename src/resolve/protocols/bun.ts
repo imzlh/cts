@@ -38,7 +38,7 @@ export class BunHandler implements ProtocolHandler {
     private readonly issuedInternals = new Map<string, string>();
     private readonly issuedNodeSources = new Map<string, string>();
 
-    constructor(private readonly cfg: RuntimeConfig) {
+    constructor(cfg: RuntimeConfig) {
         this.cacheRoot = normalizePath(resolvePath(cfg.cacheDir));
         this.bunRoot = joinPaths(this.cacheRoot, 'bun');
         this.nodeRoot = joinPaths(this.cacheRoot, 'node');

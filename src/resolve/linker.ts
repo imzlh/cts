@@ -3,10 +3,11 @@ import type { NodeModulesMode } from '../types';
 import {
     joinPaths, dirname, ensureDir, errMsg, npmNameVersion, isWindows,
     hardlinkOrCopyDirRecursive, matchLatestVersion, isValidNpmPackageName,
-    yieldEventLoop, toPosixPath, relativePath,
+    yieldEventLoop, toPosixPath, relativePath, isOpaqueNpmDependencyRange, isNpmUrlStoreVersion,
 } from '../utils';
 import { err, ErrorKind } from '../errors';
 import { getBinMap, readPkgFresh, resolvePackageBinPath } from './pkg';
+import { collectDeclaredDeps } from './dependencies';
 
 const fs = import.meta.use('fs');
 const asyncfs = import.meta.use('asyncfs');
@@ -59,22 +60,24 @@ export async function materializeNodeModules(
     projectDir: string,
     onLinked?: (done: number, total: number) => void,
 ): Promise<void> {
-    storeRootListings.clear();
-    storeScopeListings.clear();
+    storeListings.clear();
     const storeRoot = joinPaths(cacheDir, 'npm');
-    const { rootEdges } = partitionRootEdges(edges);
+    const rootEdges = partitionRootEdges(edges);
 
     const pendingRoots: ScanEdge[] = [];
     for (const edge of rootEdges) {
-        if (canLinkRootEdge(edge, storeRoot, projectDir)) pendingRoots.push(edge);
+        if (resolveRootTargetDir(edge, projectDir) && npmNameVersion(edge.childSpecPath)) {
+            pendingRoots.push(edge);
+        }
     }
 
     // Only project-level roots are pruned against the previous manifest.
     resetProjectRoots(projectDir, rootEdges);
 
-    // Read-only completeness check (no store writes). Soft/hard both need the
-    // install graph packages present; nested soft links are install-owned.
-    const graphMissing = findMissingRequiredDeps(pendingRoots, storeRoot);
+    // Read-only completeness check (no store writes). Hard mode also keeps the
+    // reachable package list from this traversal for its virtual store bodies.
+    const graph = collectHardPackages(pendingRoots, storeRoot, mode === 'hard');
+    const graphMissing = graph.missing;
     if (graphMissing.length) {
         const head = graphMissing.slice(0, 5).join('; ');
         const more = graphMissing.length > 5 ? ` (+${graphMissing.length - 5} more)` : '';
@@ -102,7 +105,7 @@ export async function materializeNodeModules(
     } else {
         try {
             linked = await materializeHardVirtual(
-                pendingRoots, storeRoot, projectDir, concurrency, onLinked,
+                pendingRoots, graph.packages, storeRoot, projectDir, concurrency, onLinked,
             );
         } catch (e) {
             failures.push(errMsg(e));
@@ -120,7 +123,7 @@ export async function materializeNodeModules(
     // Project .bin is not part of the install graph (bin maps live in package.json).
     materializeProjectBins(rootEdges, storeRoot, projectDir);
 
-    writeProjectManifest(projectDir, edgeNames(rootEdges));
+    writeProjectManifest(projectDir, rootEdges.map((edge) => edge.name));
 }
 
 /** Bounded concurrent map. Yields occasionally so the event loop stays responsive. */
@@ -146,11 +149,27 @@ async function mapPool<T>(
     await Promise.all(workers);
 }
 
-/** Read-only BFS: required package.json deps must exist in the store. */
-function findMissingRequiredDeps(roots: ScanEdge[], storeRoot: string): string[] {
+interface HardPkg {
+    name: string;
+    version: string;
+    storeDir: string;
+}
+
+interface InstallGraph {
+    packages: HardPkg[];
+    missing: string[];
+}
+
+/** Read-only graph check; retain packages only for hard materialization. */
+function collectHardPackages(
+    roots: ScanEdge[],
+    storeRoot: string,
+    includeOptional: boolean,
+): InstallGraph {
+    const out: HardPkg[] = [];
     const missing: string[] = [];
     const seen = new Set<string>();
-    const queue: Array<{ name: string; version: string; dir: string }> = [];
+    const queue: HardPkg[] = [];
 
     for (const edge of roots) {
         const cv = npmNameVersion(edge.childSpecPath);
@@ -160,54 +179,11 @@ function findMissingRequiredDeps(roots: ScanEdge[], storeRoot: string): string[]
             missing.push(`store package missing: ${cv.name}@${cv.version}`);
             continue;
         }
-        queue.push({ name: cv.name, version: cv.version, dir });
-    }
-
-    while (queue.length > 0) {
-        const pkg = queue.shift()!;
-        const id = `${pkg.name}@${pkg.version}`;
-        if (seen.has(id)) continue;
-        seen.add(id);
-        const manifest = readPkgFresh(pkg.dir);
-        if (!manifest) continue;
-        for (const dep of collectDeclaredDeps(manifest)) {
-            if (dep.optional) continue;
-            const depDir = resolveStorePackage(storeRoot, dep.name, dep.range, pkg.dir);
-            if (!depDir) {
-                missing.push(`${dep.name} (required by ${id})`);
-                continue;
-            }
-            const cv = packageIdFromDir(storeRoot, depDir, dep.name);
-            if (!cv) continue;
-            const childId = `${cv.name}@${cv.version}`;
-            if (!seen.has(childId)) queue.push({ name: cv.name, version: cv.version, dir: depDir });
-        }
-    }
-    return missing;
-}
-
-interface HardPkg {
-    name: string;
-    version: string;
-    storeDir: string;
-}
-
-/** Unique install-graph packages reachable from project roots (global seen). */
-function collectHardPackages(roots: ScanEdge[], storeRoot: string): HardPkg[] {
-    const out: HardPkg[] = [];
-    const seen = new Set<string>();
-    const queue: HardPkg[] = [];
-
-    for (const edge of roots) {
-        const cv = npmNameVersion(edge.childSpecPath);
-        if (!cv) continue;
-        const dir = joinPaths(storeRoot, `${cv.name}@${cv.version}`);
-        if (!fs.exists(joinPaths(dir, 'package.json'))) continue;
         const id = `${cv.name}@${cv.version}`;
         if (seen.has(id)) continue;
         seen.add(id);
         const pkg = { name: cv.name, version: cv.version, storeDir: dir };
-        out.push(pkg);
+        if (includeOptional) out.push(pkg);
         queue.push(pkg);
     }
 
@@ -216,19 +192,23 @@ function collectHardPackages(roots: ScanEdge[], storeRoot: string): HardPkg[] {
         const manifest = readPkgFresh(pkg.storeDir);
         if (!manifest) continue;
         for (const dep of collectDeclaredDeps(manifest)) {
+            if (dep.optional && !includeOptional) continue;
             const depDir = resolveStorePackage(storeRoot, dep.name, dep.range, pkg.storeDir);
-            if (!depDir) continue;
+            if (!depDir) {
+                if (!dep.optional) missing.push(`${dep.name} (required by ${pkg.name}@${pkg.version})`);
+                continue;
+            }
             const cv = packageIdFromDir(storeRoot, depDir, dep.name);
             if (!cv) continue;
             const id = `${cv.name}@${cv.version}`;
             if (seen.has(id)) continue;
             seen.add(id);
             const child = { name: cv.name, version: cv.version, storeDir: depDir };
-            out.push(child);
+            if (includeOptional) out.push(child);
             queue.push(child);
         }
     }
-    return out;
+    return { packages: out, missing };
 }
 
 /** pnpm-like key: `@scope/name@1.0.0` → `@scope+name@1.0.0`. */
@@ -251,12 +231,12 @@ function virtualBodyDir(projectDir: string, name: string, version: string): stri
  */
 async function materializeHardVirtual(
     roots: ScanEdge[],
+    packages: HardPkg[],
     storeRoot: string,
     projectDir: string,
     concurrency: number,
     onLinked?: (done: number, total: number) => void,
 ): Promise<number> {
-    const packages = collectHardPackages(roots, storeRoot);
     const desiredKeys = new Set<string>();
     for (const pkg of packages) desiredKeys.add(virtualStoreKey(pkg.name, pkg.version));
 
@@ -273,13 +253,7 @@ async function materializeHardVirtual(
         const nm = joinPaths(virtualPkgRoot(projectDir, pkg.name, pkg.version), 'node_modules');
         for (const dep of collectDeclaredDeps(manifest)) {
             const depDir = resolveStorePackage(storeRoot, dep.name, dep.range, pkg.storeDir);
-            if (!depDir) {
-                if (dep.optional) continue;
-                throw err(ErrorKind.FileNotFound,
-                    `store package missing for ${dep.name} (required by ${pkg.name}@${pkg.version}) in ${storeRoot}`,
-                );
-            }
-            const cv = packageIdFromDir(storeRoot, depDir, dep.name);
+            const cv = depDir && packageIdFromDir(storeRoot, depDir, dep.name);
             if (!cv) {
                 if (dep.optional) continue;
                 throw err(ErrorKind.FileNotFound,
@@ -428,13 +402,10 @@ function pruneVirtualOrphans(virtualRoot: string, desiredKeys: Set<string>): voi
  * Read-only install-graph edges from package.json deps/peers; never writes the store.
  */
 export function buildInstallViewEdges(edges: ScanEdge[], storeRoot: string): ViewEdge[] {
-    storeRootListings.clear();
-    storeScopeListings.clear();
+    storeListings.clear();
     const seeds = collectSeedPackages(edges, storeRoot);
     const out: ViewEdge[] = [];
     const seenPkg = new Set<string>();
-    // Dedup link targets: parentId\0depName
-    const seenLink = new Set<string>();
     const queue: Array<{ name: string; version: string; dir: string }> = [...seeds];
 
     while (queue.length > 0) {
@@ -451,40 +422,21 @@ export function buildInstallViewEdges(edges: ScanEdge[], storeRoot: string): Vie
             // Prefer install-owned links under parent/node_modules — never
             // retarget to a newer store match of the same range.
             const depDir = resolveStorePackage(storeRoot, dep.name, dep.range, pkg.dir);
-            if (!depDir) {
-                if (dep.optional) continue;
-                // Required dep missing from store: emit a view edge that will
-                // fail closed at link time (depDir empty → error).
-                const linkKey = `${id}\0${dep.name}`;
-                if (seenLink.has(linkKey)) continue;
-                seenLink.add(linkKey);
-                out.push({
-                    parentName: pkg.name,
-                    parentVersion: pkg.version,
-                    depName: dep.name,
-                    depDir: '',
-                    optional: false,
-                });
+            const cv = depDir && packageIdFromDir(storeRoot, depDir, dep.name);
+            if (depDir) {
+                if (!cv || (cv.name === pkg.name && cv.version === pkg.version)) continue;
+            } else if (dep.optional) {
                 continue;
             }
-            const cv = packageIdFromDir(storeRoot, depDir, dep.name);
-            if (!cv) continue;
-            if (cv.name === pkg.name && cv.version === pkg.version) continue;
-
-            const linkKey = `${id}\0${dep.name}`;
-            if (seenLink.has(linkKey)) continue;
-            seenLink.add(linkKey);
-
             out.push({
                 parentName: pkg.name,
                 parentVersion: pkg.version,
                 depName: dep.name,
-                depDir,
+                depDir: depDir ?? '',
                 optional: dep.optional,
             });
 
-            const childId = `${cv.name}@${cv.version}`;
-            if (!seenPkg.has(childId)) {
+            if (depDir && cv && !seenPkg.has(`${cv.name}@${cv.version}`)) {
                 queue.push({ name: cv.name, version: cv.version, dir: depDir });
             }
         }
@@ -518,51 +470,6 @@ function collectSeedPackages(
     return [...map.values()];
 }
 
-interface DeclaredDep {
-    name: string;
-    range: string;
-    optional: boolean;
-}
-
-function collectDeclaredDeps(pkg: {
-    dependencies?: Record<string, string>;
-    peerDependencies?: Record<string, string>;
-    optionalDependencies?: Record<string, string>;
-    peerDependenciesMeta?: Record<string, { optional?: boolean }>;
-}): DeclaredDep[] {
-    const out: DeclaredDep[] = [];
-    const index = new Map<string, number>();
-    // prefer: optionalDependencies overrides dependencies (npm semantics).
-    const push = (name: string, range: string, optional: boolean, prefer = false) => {
-        if (!isValidNpmPackageName(name)) return;
-        const i = index.get(name);
-        if (i !== undefined) {
-            if (prefer) out[i] = { name, range: range || '*', optional };
-            return;
-        }
-        index.set(name, out.length);
-        out.push({ name, range: range || '*', optional });
-    };
-
-    const deps = pkg.dependencies;
-    if (deps) {
-        for (const name in deps) push(name, deps[name] ?? '*', false);
-    }
-    const peers = pkg.peerDependencies;
-    const meta = pkg.peerDependenciesMeta;
-    if (peers) {
-        for (const name in peers) {
-            const optional = meta?.[name]?.optional === true;
-            push(name, peers[name] ?? '*', optional);
-        }
-    }
-    const opt = pkg.optionalDependencies;
-    if (opt) {
-        for (const name in opt) push(name, opt[name] ?? '*', true, true);
-    }
-    return out;
-}
-
 /**
  * Resolve name@range against the flat store. With `parentDir`, an install-owned
  * link there wins if it still satisfies `range` (materialize must not newer-match).
@@ -575,7 +482,7 @@ export function resolveStorePackage(
 ): string | null {
     if (!isValidNpmPackageName(name)) return null;
     const norm = stripLeadingV(range.trim());
-    const opaque = isOpaqueDepRange(norm || '');
+    const opaque = isOpaqueNpmDependencyRange(norm || '');
 
     if (parentDir) {
         const existing = readExistingDepTarget(parentDir, name);
@@ -594,7 +501,7 @@ export function resolveStorePackage(
     }
 
     // Semver ranges must not pick URL/github store keys (`1.2.3+u` + 8 hex).
-    const versions = listStoreVersions(storeRoot, name).filter(v => !isUrlTaggedStoreVersion(v));
+    const versions = listStoreVersions(storeRoot, name).filter(v => !isNpmUrlStoreVersion(v));
     if (versions.length > 0) {
         const matched = matchLatestVersion(versions, norm || '*')
             ?? (versions.includes(norm) ? norm : null);
@@ -659,7 +566,7 @@ function packageSatisfiesRange(pkgDir: string, range: string): boolean {
     const r = stripLeadingV(range.trim()) || '*';
     // github:/tarball pins are install-owned. Trust a linked package.json here;
     // resolveStorePackage never picks opaque deps via store alias/semver alone.
-    if (isOpaqueDepRange(r)) return pkgJsonExists(pkgDir);
+    if (isOpaqueNpmDependencyRange(r)) return pkgJsonExists(pkgDir);
     const pkg = readPkgFresh(pkgDir);
     const ver = pkg?.version != null ? String(pkg.version) : null;
     if (!ver) return false;
@@ -668,20 +575,12 @@ function packageSatisfiesRange(pkgDir: string, range: string): boolean {
     return matchLatestVersion([ver], r) === ver || ver === r;
 }
 
-/** Same class of ranges as npm isOpaqueVersionRange (no semver match). */
-function isOpaqueDepRange(range: string): boolean {
-    if (/^https?:\/\//i.test(range) || range.startsWith('github:')) return true;
-    if (/^(?:git\+)?https:\/\/github\.com\//i.test(range)) return true;
-    return false;
-}
-
 /** Readdir results for the read-only store, keyed by dir. Cleared at each
  *  materialize/view entry point so a listing never outlives one run. */
-const storeRootListings = new Map<string, string[]>();
-const storeScopeListings = new Map<string, string[]>();
+const storeListings = new Map<string, string[]>();
 
-function listStoreDir(dir: string, cache: Map<string, string[]>): string[] {
-    const hit = cache.get(dir);
+function listStoreDir(dir: string): string[] {
+    const hit = storeListings.get(dir);
     // [] is a valid negative listing — do not re-readdir every miss.
     if (hit !== undefined) return hit;
     let listing: string[];
@@ -690,41 +589,22 @@ function listStoreDir(dir: string, cache: Map<string, string[]>): string[] {
     } catch {
         listing = [];
     }
-    cache.set(dir, listing);
+    storeListings.set(dir, listing);
     return listing;
 }
 
 function listStoreVersions(storeRoot: string, name: string): string[] {
     if (!isValidNpmPackageName(name)) return [];
     const versions: string[] = [];
-    if (name.startsWith('@')) {
-        const slash = name.indexOf('/');
-        if (slash <= 0) return versions;
-        const scope = name.slice(0, slash);
-        const leaf = name.slice(slash + 1);
-        const scopeDir = joinPaths(storeRoot, scope);
-        for (const entry of listStoreDir(scopeDir, storeScopeListings)) {
-            const ver = versionFromScopedEntry(leaf, entry);
-            if (ver) versions.push(ver);
-        }
-    } else {
-        const prefix = `${name}@`;
-        for (const entry of listStoreDir(storeRoot, storeRootListings)) {
-            if (entry.startsWith(prefix)) {
-                const ver = entry.slice(prefix.length);
-                if (ver && !ver.includes('/')) versions.push(ver);
-            }
-        }
+    const slash = name.indexOf('/');
+    const dir = slash === -1 ? storeRoot : joinPaths(storeRoot, name.slice(0, slash));
+    const prefix = `${name.slice(slash + 1)}@`;
+    for (const entry of listStoreDir(dir)) {
+        if (!entry.startsWith(prefix)) continue;
+        const version = entry.slice(prefix.length);
+        if (version && !version.includes('/')) versions.push(version);
     }
     return versions;
-}
-
-function versionFromScopedEntry(leaf: string, entry: string): string | null {
-    // entry is "parser@7.29.7" under @babel/
-    const prefix = `${leaf}@`;
-    if (!entry.startsWith(prefix)) return null;
-    const ver = entry.slice(prefix.length);
-    return ver || null;
 }
 
 function packageIdFromDir(
@@ -761,19 +641,6 @@ function stripLeadingV(range: string): string {
         return range.slice(1);
     }
     return range;
-}
-
-/** URL/github store keys (`1.2.3+u` + 8 hex) — not valid for semver range picks. */
-function isUrlTaggedStoreVersion(ver: string): boolean {
-    const i = ver.lastIndexOf('+u');
-    if (i < 0) return false;
-    const tag = ver.slice(i + 2);
-    if (tag.length !== 8) return false;
-    for (let j = 0; j < 8; j++) {
-        const c = tag.charCodeAt(j);
-        if (!((c >= 48 && c <= 57) || (c >= 97 && c <= 102) || (c >= 65 && c <= 70))) return false;
-    }
-    return true;
 }
 
 function isExactVersion(range: string): boolean {
@@ -828,21 +695,9 @@ function materializeProjectBins(
     }
 }
 
-function edgeNames(edges: ScanEdge[]): string[] {
-    const names = new Array<string>(edges.length);
-    for (let i = 0; i < edges.length; i++) {
-        names[i] = edges[i]?.name ?? '';
-    }
-    return names;
-}
-
 function resolveRootTargetDir(edge: ScanEdge, projectDir: string): string | null {
     if (edge.parentSpecPath.startsWith('npm:') || !isValidNpmPackageName(edge.name)) return null;
     return joinPaths(projectDir, 'node_modules', edge.name);
-}
-
-function canLinkRootEdge(edge: ScanEdge, storeRoot: string, projectDir: string): boolean {
-    return !!resolveRootTargetDir(edge, projectDir) && !!npmNameVersion(edge.childSpecPath);
 }
 
 /** Soft: project root → store package (store itself is never written). */
@@ -887,13 +742,13 @@ async function placeSoftLink(linkSource: string, targetDir: string): Promise<voi
     else fs.symlink(linkSource, targetDir);
 }
 
-function partitionRootEdges(edges: ScanEdge[]): { rootEdges: ScanEdge[] } {
+function partitionRootEdges(edges: ScanEdge[]): ScanEdge[] {
     const root = new Map<string, ScanEdge>();
     for (const edge of edges) {
         if (edge.parentSpecPath.startsWith('npm:')) continue;
-        root.set(`root:${edge.name}`, edge);
+        root.set(edge.name, edge);
     }
-    return { rootEdges: [...root.values()] };
+    return [...root.values()];
 }
 
 function resetProjectRoots(projectDir: string, rootEdges: ScanEdge[]): void {
@@ -931,9 +786,7 @@ function writeProjectManifest(projectDir: string, names: string[]): void {
         const name = names[i];
         if (isValidNpmPackageName(name)) unique.add(name);
     }
-    const sorted: string[] = [];
-    for (const name of unique) sorted.push(name);
-    sorted.sort();
+    const sorted = [...unique].sort();
     fs.writeFile(joinPaths(nodeModulesDir, MANIFEST), engine.encodeString(JSON.stringify(sorted)));
 }
 

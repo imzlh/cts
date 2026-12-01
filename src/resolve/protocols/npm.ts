@@ -4,8 +4,9 @@ import { guessFileKind } from './base';
 import { expectFetch, expectTarFiles, expectText, StepType, type Flow, type TarFile, type ProgressCallback } from '../../flow';
 import { fileUrlToPath, hasLeadingSlashDrive, joinPaths, dirname, basename, extname, normalizePath, toPosixPath, pathRoot, cwd, schemeId, isPathWithin, relativePath } from '../../utils/path';
 import { readText, resolveFile, clearNegativeCache, ensureDir } from '../../utils/io';
-import { matchLatestVersion, latestVersion, latestRecordVersion, matchLatestRecordVersion, safeParse, fmtBytes, hashString, matchesIntegrity, hasSupportedIntegrity, isValidNpmPackageName, npmDepTarget, parseNpmAliasDep, errMsg } from '../../utils/misc';
+import { matchLatestVersion, latestVersion, latestRecordVersion, matchLatestRecordVersion, safeParse, fmtBytes, hashString, matchesIntegrity, hasSupportedIntegrity, isValidNpmPackageName, npmDepTarget, parseNpmAliasDep, errMsg, isDigitCode, hasSemverPrefix, isNpmUrlStoreVersion } from '../../utils/misc';
 import { detectFormat, detectPackageJsonFormat, readPkg, createCtx, resolveSubpath, resolveImports, getBinMap, resolvePackageBinPath, isPackageSubpathBlockedByExports, isRootExportRuntimeless, packagePathNotExportedError, packageImportNotDefinedError, type ResolvedPath } from '../pkg';
+import { collectDeclaredDeps } from '../dependencies';
 import { err, ErrorKind } from '../../errors';
 import { log } from '../../utils/log';
 import { isatty } from '../../utils/progress';
@@ -122,11 +123,6 @@ function isSafeStoreVersionSegment(version: string): boolean {
         !version.includes(':') && !/[\u0000-\u0020\u007f]/.test(version);
 }
 
-function isSafeNpmBinName(name: string): boolean {
-    return !!name && name !== '.' && name !== '..' && !name.includes('/') &&
-        !name.includes('\\') && !name.includes('\0') && !name.includes(':');
-}
-
 function rejectVersionAfterSubpath(raw: string, name: string, subpath: string): void {
     const at = subpath.lastIndexOf('@');
     if (at <= 0) return;
@@ -142,49 +138,31 @@ function parseNpmSpec(raw: string): ParsedNpmSpec {
     let rest = raw.startsWith('npm:') ? raw.slice(4) : raw;
     while (rest.startsWith('/')) rest = rest.slice(1);
     let name = '', ver = '', sub = '';
-
+    let packageOffset = 0;
     if (rest.startsWith('@')) {
         const sl = rest.indexOf('/');
         if (sl === -1 || sl === 1) throw err(ErrorKind.InvalidSpecifier, `Invalid scoped package: ${raw}`);
-        const scope = rest.slice(0, sl); rest = rest.slice(sl + 1);
-        const at = rest.indexOf('@'), sl2 = rest.indexOf('/');
-        if (at !== -1 && (sl2 === -1 || at < sl2)) {
-            name = `${scope}/${rest.slice(0, at)}`;
-            const after = rest.slice(at + 1);
-            if (!after) throw err(ErrorKind.InvalidSpecifier, `Invalid npm specifier (empty version): ${raw}`);
-            // http(s) tarball / github: ranges contain '/' — keep as version.
-            if (isOpaqueVersionRange(after)) {
-                ver = after;
-                sub = '';
-            } else {
-                const sl3 = after.indexOf('/');
-                ver = sl3 === -1 ? after : after.slice(0, sl3);
-                sub = sl3 === -1 ? '' : after.slice(sl3 + 1);
-            }
-        } else if (sl2 !== -1) {
-            name = `${scope}/${rest.slice(0, sl2)}`; sub = rest.slice(sl2 + 1);
-        } else { name = `${scope}/${rest}`; }
-    } else {
-        if (!rest) throw err(ErrorKind.InvalidSpecifier, `Invalid npm specifier (empty): ${raw}`);
-        const at = rest.indexOf('@'), sl = rest.indexOf('/');
-        if (at !== -1 && (sl === -1 || at < sl)) {
-            name = rest.slice(0, at);
-            const after = rest.slice(at + 1);
-            if (!after) throw err(ErrorKind.InvalidSpecifier, `Invalid npm specifier (empty version): ${raw}`);
-            if (isOpaqueVersionRange(after)) {
-                ver = after;
-                sub = '';
-            } else {
-                const sl2 = after.indexOf('/');
-                ver = sl2 === -1 ? after : after.slice(0, sl2);
-                sub = sl2 === -1 ? '' : after.slice(sl2 + 1);
-            }
-        } else if (sl !== -1) {
-            name = rest.slice(0, sl);
-            sub = rest.slice(sl + 1);
+        packageOffset = sl + 1;
+    } else if (!rest) {
+        throw err(ErrorKind.InvalidSpecifier, `Invalid npm specifier (empty): ${raw}`);
+    }
+    const at = rest.indexOf('@', packageOffset), sl = rest.indexOf('/', packageOffset);
+    if (at !== -1 && (sl === -1 || at < sl)) {
+        name = rest.slice(0, at);
+        const after = rest.slice(at + 1);
+        if (!after) throw err(ErrorKind.InvalidSpecifier, `Invalid npm specifier (empty version): ${raw}`);
+        if (isOpaqueVersionRange(after)) {
+            ver = after;
         } else {
-            name = rest;
+            const versionEnd = after.indexOf('/');
+            ver = versionEnd === -1 ? after : after.slice(0, versionEnd);
+            sub = versionEnd === -1 ? '' : after.slice(versionEnd + 1);
         }
+    } else if (sl !== -1) {
+        name = rest.slice(0, sl);
+        sub = rest.slice(sl + 1);
+    } else {
+        name = rest;
     }
     if (!name) throw err(ErrorKind.InvalidSpecifier, `Invalid npm specifier (no package name): ${raw}`);
     assertNpmPackageName(name);
@@ -243,7 +221,6 @@ function currentCpu(): string {
     if (machine === 'x86_64' || machine === 'amd64') return 'x64';
     if (machine === 'aarch64' || machine === 'arm64') return 'arm64';
     if (machine === 'i386' || machine === 'i686' || machine === 'x86') return 'ia32';
-    if (machine.startsWith('armv7')) return 'arm';
     if (machine.startsWith('arm')) return 'arm';
     return machine;
 }
@@ -296,42 +273,12 @@ function matchesAbiVariant(pkgName: string, abi: string): boolean {
     return true;
 }
 
-function recordKeysForLog(record: Record<string, string>): string {
-    let out = '';
-    for (const key in record) {
-        if (out) out += ', ';
-        out += key;
-    }
-    return out;
-}
-
-function isDigitCode(c: number): boolean {
-    return c >= 48 && c <= 57;
-}
-
 function isAsciiAlpha(c: number): boolean {
     return (c >= 65 && c <= 90) || (c >= 97 && c <= 122);
 }
 
 function isSemverSuffixCode(c: number): boolean {
     return isDigitCode(c) || isAsciiAlpha(c) || c === 45 || c === 46;
-}
-
-function hasSemverPrefix(value: string): boolean {
-    let dots = 0, partDigits = 0;
-    for (let i = 0; i < value.length; i++) {
-        const c = value.charCodeAt(i);
-        if (isDigitCode(c)) {
-            partDigits++;
-            continue;
-        }
-        if (c !== 46 || partDigits === 0) break;
-        dots++;
-        if (dots === 3) return false;
-        if (dots === 2) return i + 1 < value.length && isDigitCode(value.charCodeAt(i + 1));
-        partDigits = 0;
-    }
-    return false;
 }
 
 /** Strip a single leading `v`/`V` when the rest looks like a semver (v0.2.1). */
@@ -372,11 +319,6 @@ function isExactSemver(value: string): boolean {
 
 function canUseLocalPackageForRange(range: string): boolean {
     return !range || range === 'latest' || range === '*';
-}
-
-/** `''` / `latest` / `*` — the registry, not the store, decides what "latest" means. */
-function isUnconstrainedRange(range: string): boolean {
-    return canUseLocalPackageForRange(range);
 }
 
 /** package.json dep values like https://cdn…/pkg-1.0.0.tgz (npm/yarn/pnpm). */
@@ -431,13 +373,9 @@ function githubRangeToTarballUrl(range: string): string | null {
     return `https://codeload.github.com/${owner}/${repo}/tar.gz/${encodeURIComponent(ref)}`;
 }
 
-function isGithubDepRange(range: string): boolean {
-    return githubRangeToTarballUrl(range) !== null;
-}
-
 /** Version field that must not be split on '/' (tarball URL or github:…). */
 function isOpaqueVersionRange(range: string): boolean {
-    return isTarballUrl(range) || isGithubDepRange(range);
+    return isTarballUrl(range) || githubRangeToTarballUrl(range) !== null;
 }
 
 /** Best-effort version from URL filename: …/xlsx-0.20.3.tgz → 0.20.3 */
@@ -460,57 +398,6 @@ function urlStoreVersion(url: string, baseVer: string): string {
     return `${base}+u${hashString(url).slice(0, 8)}`;
 }
 
-/** True for store keys produced by urlStoreVersion (`1.2.3+u` + 8 hex). */
-function isUrlStoreVersion(ver: string): boolean {
-    const i = ver.lastIndexOf('+u');
-    if (i < 0) return false;
-    const tag = ver.slice(i + 2);
-    if (tag.length !== 8) return false;
-    for (let j = 0; j < 8; j++) {
-        const c = tag.charCodeAt(j);
-        if (!((c >= 48 && c <= 57) || (c >= 97 && c <= 102) || (c >= 65 && c <= 70))) return false;
-    }
-    return true;
-}
-
-/** Required + optional package.json edges for install-view BFS (mirrors linker). */
-function collectInstallGraphDeps(pkg: {
-    dependencies?: Record<string, string>;
-    peerDependencies?: Record<string, string>;
-    optionalDependencies?: Record<string, string>;
-    peerDependenciesMeta?: Record<string, { optional?: boolean }>;
-}): Array<{ name: string; linkName: string; range: string; optional: boolean }> {
-    const out: Array<{ name: string; linkName: string; range: string; optional: boolean }> = [];
-    const index = new Map<string, number>();
-    // key = package.json key = the node_modules slot; two aliases of one package
-    // are two distinct slots, so dedup on the slot rather than the target name.
-    const push = (key: string, value: string, optional: boolean, prefer = false) => {
-        const t = npmDepTarget(key, value);
-        if (!isValidNpmPackageName(t.linkName) || !isValidNpmPackageName(t.name)) return;
-        const entry = { name: t.name, linkName: t.linkName, range: t.range || '*', optional };
-        const i = index.get(t.linkName);
-        if (i !== undefined) {
-            // npm: optionalDependencies wins over dependencies for same name.
-            if (prefer) out[i] = entry;
-            return;
-        }
-        index.set(t.linkName, out.length);
-        out.push(entry);
-    };
-    const deps = pkg.dependencies;
-    if (deps) for (const n in deps) push(n, deps[n] ?? '*', false);
-    const peers = pkg.peerDependencies;
-    const meta = pkg.peerDependenciesMeta;
-    if (peers) {
-        for (const n in peers) {
-            push(n, peers[n] ?? '*', meta?.[n]?.optional === true);
-        }
-    }
-    const opt = pkg.optionalDependencies;
-    if (opt) for (const n in opt) push(n, opt[n] ?? '*', true, true);
-    return out;
-}
-
 function localPackageMatchesRange(version: string | undefined, range: string): boolean {
     if (!version) return canUseLocalPackageForRange(range);
     if (canUseLocalPackageForRange(range)) return true;
@@ -520,21 +407,7 @@ function localPackageMatchesRange(version: string | undefined, range: string): b
 }
 
 function packageJsonVersionFromTar(files: TarFile[]): string | null {
-    for (const f of files) {
-        if (f.type !== 'file') continue;
-        const p = f.path.replace(/\\/g, '/');
-        // package/package.json or bare package.json
-        if (p === 'package.json' || p.endsWith('/package.json')) {
-            // Prefer the shallowest package.json (npm pack root).
-            if (p !== 'package.json' && p.split('/').length > 2) continue;
-            try {
-                const text = engine.decodeString(f.content);
-                const pkg = safeParse<{ version?: string }>(text);
-                if (pkg?.version && typeof pkg.version === 'string') return pkg.version;
-            } catch {}
-        }
-    }
-    // Second pass: any package.json
+    let fallback: string | null = null;
     for (const f of files) {
         if (f.type !== 'file') continue;
         const p = f.path.replace(/\\/g, '/');
@@ -542,10 +415,17 @@ function packageJsonVersionFromTar(files: TarFile[]): string | null {
         try {
             const text = engine.decodeString(f.content);
             const pkg = safeParse<{ version?: string }>(text);
-            if (pkg?.version && typeof pkg.version === 'string') return pkg.version;
+            const version = pkg?.version;
+            if (typeof version !== 'string' || !version) continue;
+            // Prefer a shallow package.json (npm pack root), even if a nested
+            // package.json appeared earlier in the archive.
+            const shallow = p === 'package.json'
+                || (p.endsWith('/package.json') && p.indexOf('/') === p.lastIndexOf('/'));
+            if (shallow) return version;
+            fallback ??= version;
         } catch {}
     }
-    return null;
+    return fallback;
 }
 
 function startsWithVersionish(value: string): boolean {
@@ -608,10 +488,6 @@ function npmAuthHeaders(url: string, cfg: NpmConfig): Record<string, string> {
         }
     }
     return {};
-}
-
-function isWindowsDrivePath(path: string): boolean {
-    return path.length >= 3 && isAsciiAlpha(path.charCodeAt(0)) && path.charCodeAt(1) === 58 && path.charCodeAt(2) === 47;
 }
 
 function isVirtualProjectNodeModules(norm: string): boolean {
@@ -689,8 +565,7 @@ export class NpmHandler implements ProtocolHandler {
     /** Packages already warned about an unattested/stale store fallback (once each). */
     private readonly warnedStoreFallback = new Set<string>();
     /** One readdir of cacheDir / scope dirs for listStoreVersions. */
-    private storeRootListing: string[] | null = null;
-    private readonly storeScopeListing = new Map<string, string[]>();
+    private readonly storeListings = new Map<string, string[]>();
 
     constructor(
         private readonly cfg: RuntimeConfig,
@@ -714,8 +589,7 @@ export class NpmHandler implements ProtocolHandler {
         this.realPathCache.clear();
         this.storeVersionsCache.clear();
         this.warnedStoreFallback.clear();
-        this.storeRootListing = null;
-        this.storeScopeListing.clear();
+        this.storeListings.clear();
         this.npmCfg = null;
     }
 
@@ -754,9 +628,7 @@ export class NpmHandler implements ProtocolHandler {
             for (const seed of layer) {
                 flows.push(this.ensureInstallGraphNode(seed.name, seed.version, seen, queue, onProgress));
             }
-            if (flows.length > 0) {
-                yield { type: StepType.FLOW_ALL, flows, concurrency: this.packageInstallConcurrency() };
-            }
+            yield { type: StepType.FLOW_ALL, flows, concurrency: this.packageInstallConcurrency() };
         }
     }
 
@@ -785,7 +657,7 @@ export class NpmHandler implements ProtocolHandler {
         const manifest = readPkg(dir);
         if (!manifest) return;
         this.linkCacheAlias(name, dir);
-        const declared = collectInstallGraphDeps(manifest);
+        const declared = collectDeclaredDeps(manifest, true);
         for (const dep of declared) {
             if (dep.optional) continue;
             let child: { dir: string; resolvedVer: string } | null = null;
@@ -818,7 +690,7 @@ export class NpmHandler implements ProtocolHandler {
         onProgress?: ProgressCallback,
     ): Flow<{ dir: string; resolvedVer: string } | null> {
         if (!isValidNpmPackageName(name)) return null;
-        if (isTarballUrl(range) || githubRangeToTarballUrl(range)) {
+        if (isOpaqueVersionRange(range)) {
             // Opaque ranges need the full ensure path (URL / github codeload).
             try {
                 return yield* this.ensureInstalled(name, range, undefined, onProgress);
@@ -835,7 +707,7 @@ export class NpmHandler implements ProtocolHandler {
         // Not in store (or hollow without package.json): resolve + install body.
         const exactRange = stripLeadingV(range);
         let exactVer: string;
-        if (isUnconstrainedRange(range)) {
+        if (canUseLocalPackageForRange(range)) {
             // Deliberately ahead of the cachedOnly bail below: tiers 2/3 of the
             // unconstrained policy are local-only (store listing + on-disk
             // meta, no network), so under --cached-only this can still answer
@@ -878,11 +750,8 @@ export class NpmHandler implements ProtocolHandler {
 
     *resolve(spec: string, parent: string, attr?: Record<string, unknown>, onProgress?: ProgressCallback): Flow<ModuleInfo> {
         const forceCjs = this.isCjsRequest(attr);
-        if ((spec.startsWith('./') || spec.startsWith('../')) && parent.startsWith('npm:')) {
+        if ((spec === '.' || spec.startsWith('./') || spec.startsWith('../')) && parent.startsWith('npm:')) {
             return yield* this.resolveRelative(spec, parent, forceCjs, onProgress);
-        }
-        if (spec === '.' && parent.startsWith('npm:')) {
-            return yield* this.resolveRelative('.', parent, forceCjs, onProgress);
         }
         if (spec.startsWith('#') && parent.startsWith('npm:')) {
             return yield* this.resolveSubpathImport(spec, parent, forceCjs, attr, onProgress);
@@ -952,7 +821,7 @@ export class NpmHandler implements ProtocolHandler {
 
     /** Bin path: node_modules/.bin then lock index. */
     resolveBin(name: string, cwd: string): string | null {
-        if (name.startsWith('/') || name.startsWith('.') || !isSafeNpmBinName(name)) return null;
+        if (!name || name.startsWith('.') || /[\/\\\0:]/.test(name)) return null;
 
         // 1. Local node_modules/.bin (highest priority)
         const local = findLocalBin(name, cwd);
@@ -1301,20 +1170,13 @@ export class NpmHandler implements ProtocolHandler {
         if (!info?.localPath) return null;
         const localPath = normalizePath(info.localPath);
         const cacheRoot = normalizePath(this.cacheDir);
-        if (!isPathWithin(cacheRoot, localPath)) {
-            try {
-                if (fs.exists(localPath) && (this.isVirtualProjectNodeModulesPath(localPath) || localPath.includes('/node_modules/'))) {
-                    return localPath;
-                }
-            } catch {}
-            return null;
-        }
+        if (isPathWithin(cacheRoot, localPath)) return null;
         try {
-            if (normalizePath(this.localPath(parent)) !== localPath) return null;
-        } catch {
-            return null;
-        }
-        return isPathWithin(cacheRoot, localPath) ? null : localPath;
+            if (fs.exists(localPath) && (isVirtualProjectNodeModules(localPath) || localPath.includes('/node_modules/'))) {
+                return localPath;
+            }
+        } catch {}
+        return null;
     }
 
     private pushNodeModulesSearchDirs(startDir: string, out: string[], seen: Set<string>): void {
@@ -1333,11 +1195,6 @@ export class NpmHandler implements ProtocolHandler {
         }
     }
 
-    private isVirtualProjectNodeModulesPath(path: string): boolean {
-        const norm = normalizePath(path);
-        return isVirtualProjectNodeModules(norm);
-    }
-
     private lockedVersionForRange(name: string, range: string): string | null {
         const key = `${name}\0${range}`;
         const hit = this.lockedRangeCache.get(key);
@@ -1353,7 +1210,7 @@ export class NpmHandler implements ProtocolHandler {
             try {
                 const parsed = parseNpmSpec(spec);
                 if (parsed.name !== name || !parsed.version) continue;
-                if (!allowUrlTag && isUrlStoreVersion(parsed.version)) continue;
+                if (!allowUrlTag && isNpmUrlStoreVersion(parsed.version)) continue;
                 versions.add(parsed.version);
             } catch {}
         }
@@ -1396,7 +1253,7 @@ export class NpmHandler implements ProtocolHandler {
         let origin: 'cache' | 'node_modules' | 'project';
         if ((parent.startsWith('npm:') && !resolvedLocal) || isPathWithin(cacheRoot, norm)) {
             origin = 'cache';
-        } else if (this.isVirtualProjectNodeModulesPath(norm)) {
+        } else if (isVirtualProjectNodeModules(norm)) {
             origin = 'project';
         } else if (norm.includes('/node_modules/')) {
             origin = 'node_modules';
@@ -1437,7 +1294,7 @@ export class NpmHandler implements ProtocolHandler {
             const p = joinPaths(sp, name);
             try {
                 if (fs.stat(p).isDirectory && fs.exists(joinPaths(p, 'package.json'))) {
-                    this.indexLocalBins(p, name);
+                    this.indexBins(p, `${name}@local`);
                     this.localCache.set(key, p);
                     return p;
                 }
@@ -1506,18 +1363,6 @@ export class NpmHandler implements ProtocolHandler {
         const alias = parseNpmAliasDep(declared);
         if (alias) return { name: alias.name, range: alias.range };
         return { name, range: declared };
-    }
-
-    private indexLocalBins(pkgDir: string, name: string): void {
-        const pkg = readPkg(pkgDir);
-        if (!pkg) return;
-        const binMap = getBinMap(pkg);
-        for (const [binName, relPath] of Object.entries(binMap)) {
-            const absPath = resolvePackageBinPath(pkgDir, relPath);
-            if (absPath) {
-                this.cfg.lockStore?.addBin(binName, absPath, `${name}@local`);
-            }
-        }
     }
 
     private getNpmCfg(): NpmConfig {
@@ -1589,7 +1434,7 @@ export class NpmHandler implements ProtocolHandler {
             this.verCache.set(`${name}@${exactRange}`, hitVer);
             return { dir: storeHit, resolvedVer: hitVer };
         }
-        const exactVer = isUnconstrainedRange(version)
+        const exactVer = canUseLocalPackageForRange(version)
             ? yield* this.resolveUnconstrainedVersion(name, version, onProgress)
             : yield* this.resolveVersion(name, version, onProgress);
         const pkgDir = joinPaths(this.cacheDir, `${name}@${exactVer}`);
@@ -1725,7 +1570,7 @@ export class NpmHandler implements ProtocolHandler {
         yield* this.writeArchive(pkgDir, files);
         this.invalidateStoreListing(name);
         clearNegativeCache();
-        yield* this.indexInstalledBins(name, ver, pkgDir);
+        this.indexBins(pkgDir, `${name}@${ver}`, true);
         this.linkCacheAlias(name, pkgDir);
     }
 
@@ -1752,7 +1597,7 @@ export class NpmHandler implements ProtocolHandler {
         // Hollow/partial extract (no package.json): never mark prepared.
         if (!fs.exists(joinPaths(dir, 'package.json'))) return;
         this.linkCacheAlias(name, dir);
-        yield* this.indexInstalledBins(name, ver, dir);
+        this.indexBins(dir, `${name}@${ver}`, true);
         // Warm re-cache: complete package-local views skip recursive dep walks.
         if (this.isPackageViewComplete(dir)) {
             this.dependenciesChecked.add(key);
@@ -1789,7 +1634,7 @@ export class NpmHandler implements ProtocolHandler {
                 // A plain registry copy must not count as "complete".
                 if (isOpaqueVersionRange(range)) {
                     const id = this.storePackageId(fs.realpath(linked));
-                    return !!id && isUrlStoreVersion(id.version);
+                    return !!id && isNpmUrlStoreVersion(id.version);
                 }
                 const child = readPkg(linked);
                 return !!child && localPackageMatchesRange(child.version, range);
@@ -1872,7 +1717,7 @@ export class NpmHandler implements ProtocolHandler {
      * the network, so it is safe under `--cached-only`.
      */
     private *attestedStoreVersion(name: string, cause: unknown): Flow<string | null> {
-        const store = this.listStoreVersions(name).filter(v => !isUrlStoreVersion(v));
+        const store = this.listStoreVersions(name).filter(v => !isNpmUrlStoreVersion(v));
         if (store.length === 0) return null;
         const meta = yield* this.readMetaFromDiskAnyAge(name);
         if (meta) {
@@ -2055,7 +1900,7 @@ export class NpmHandler implements ProtocolHandler {
         this.linkCacheAlias(name, dir);
         // Clear negative exists cache poisoned by mid-extract sibling resolves.
         clearNegativeCache();
-        yield* this.indexInstalledBins(name, ver, dir);
+        this.indexBins(dir, `${name}@${ver}`, true);
     }
 
     /** Coalesce concurrent body extracts; prepare (deps) runs after the key settles. */
@@ -2110,7 +1955,7 @@ export class NpmHandler implements ProtocolHandler {
             if (optional && Object.prototype.hasOwnProperty.call(optional, depName)) continue;
             required[depName] = deps[depName]!;
         }
-        const depNames = recordKeysForLog(required);
+        const depNames = Object.keys(required).join(', ');
         if (depNames) {
             log.debug('npm', () => `deps for ${key}: ${depNames}`);
             const flows: Flow<void>[] = [];
@@ -2170,7 +2015,7 @@ export class NpmHandler implements ProtocolHandler {
         if (!peers) return;
         const meta = (pkg as { peerDependenciesMeta?: Record<string, { optional?: boolean }> })
             ?.peerDependenciesMeta;
-        const peerNames = recordKeysForLog(peers);
+        const peerNames = Object.keys(peers).join(', ');
         if (!peerNames) return;
         log.debug('npm', () => `peers for ${parentName}@${parentVer}: ${peerNames}`);
         const flows: Flow<void>[] = [];
@@ -2226,11 +2071,11 @@ export class NpmHandler implements ProtocolHandler {
         if (!isValidNpmPackageName(name)) return null;
         // URL/github ranges pin a dist; only ensureInstalledFromTarballUrl may hit them.
         if (isOpaqueVersionRange(range)) return null;
-        const unconstrained = isUnconstrainedRange(range);
+        const unconstrained = canUseLocalPackageForRange(range);
         // A lock entry is a prior *resolved* decision, i.e. the user's pinned
         // intent — it outranks dist-tags and is not gated here.
         const locked = this.lockedVersionForRange(name, range);
-        if (locked && !isUrlStoreVersion(locked)) {
+        if (locked && !isNpmUrlStoreVersion(locked)) {
             const dir = joinPaths(this.cacheDir, `${name}@${locked}`);
             if (fs.exists(joinPaths(dir, 'package.json'))) return dir;
         }
@@ -2241,7 +2086,7 @@ export class NpmHandler implements ProtocolHandler {
         }
         // Match among flat-store versions without registry meta (warm re-cache).
         // Skip URL-tagged dirs so a github pin cannot satisfy ^1.0.0 by accident.
-        const versions = this.listStoreVersions(name).filter(v => !isUrlStoreVersion(v));
+        const versions = this.listStoreVersions(name).filter(v => !isNpmUrlStoreVersion(v));
         if (versions.length > 0) {
             const matched = unconstrained
                 ? (allowUnconstrainedStoreHit ? latestVersion(versions) : null)
@@ -2284,63 +2129,35 @@ export class NpmHandler implements ProtocolHandler {
         // [] is a valid negative listing — do not re-readdir every miss.
         if (hit !== undefined) return hit;
         const versions: string[] = [];
-        try {
-            if (name.startsWith('@')) {
-                const slash = name.indexOf('/');
-                if (slash > 0) {
-                    const scope = name.slice(0, slash);
-                    const leaf = name.slice(slash + 1);
-                    const prefix = `${leaf}@`;
-                    for (const entry of this.listStoreScope(scope)) {
-                        if (entry.startsWith(prefix)) {
-                            const ver = entry.slice(prefix.length);
-                            if (ver) versions.push(ver);
-                        }
-                    }
-                }
-            } else {
-                const prefix = `${name}@`;
-                for (const entry of this.listStoreRoot()) {
-                    if (entry.startsWith(prefix)) {
-                        const ver = entry.slice(prefix.length);
-                        if (ver && !ver.includes('/')) versions.push(ver);
-                    }
-                }
+        const slash = name.indexOf('/');
+        const prefix = `${name.slice(slash + 1)}@`;
+        const entries = this.listStoreEntries(slash === -1 ? '' : name.slice(0, slash));
+        for (const entry of entries) {
+            if (entry.startsWith(prefix)) {
+                const ver = entry.slice(prefix.length);
+                if (ver && (slash !== -1 || !ver.includes('/'))) versions.push(ver);
             }
-        } catch {
-            // store missing / unreadable
         }
         this.storeVersionsCache.set(name, versions);
         return versions;
     }
 
-    private listStoreRoot(): string[] {
-        if (this.storeRootListing) return this.storeRootListing;
-        try {
-            this.storeRootListing = fs.readdir(this.cacheDir);
-        } catch {
-            this.storeRootListing = [];
-        }
-        return this.storeRootListing;
-    }
-
-    private listStoreScope(scope: string): string[] {
-        const hit = this.storeScopeListing.get(scope);
+    private listStoreEntries(scope: string): string[] {
+        const hit = this.storeListings.get(scope);
         if (hit !== undefined) return hit;
         let listing: string[] = [];
         try {
-            listing = fs.readdir(joinPaths(this.cacheDir, scope));
+            listing = fs.readdir(scope ? joinPaths(this.cacheDir, scope) : this.cacheDir);
         } catch {
             listing = [];
         }
-        this.storeScopeListing.set(scope, listing);
+        this.storeListings.set(scope, listing);
         return listing;
     }
 
     /** Drop cached readdir after a package is written into the store. */
     private invalidateStoreListing(name?: string): void {
-        this.storeRootListing = null;
-        this.storeScopeListing.clear();
+        this.storeListings.clear();
         if (name) this.storeVersionsCache.delete(name);
         else this.storeVersionsCache.clear();
     }
@@ -2354,7 +2171,7 @@ export class NpmHandler implements ProtocolHandler {
         const pkg = readPkg(dir);
         const opts = pkg?.optionalDependencies;
         if (!opts) return;
-        const optionalDepNames = recordKeysForLog(opts);
+        const optionalDepNames = Object.keys(opts).join(', ');
         if (!optionalDepNames) return;
         log.debug('npm', () => `optional deps for ${pkg.name}: ${optionalDepNames}`);
         const osName = currentOs();
@@ -2546,16 +2363,15 @@ export class NpmHandler implements ProtocolHandler {
         }
     }
 
-    private *indexInstalledBins(name: string, ver: string, dir: string): Flow<void> {
+    private indexBins(dir: string, spec: string, logIndexed = false): void {
         const pkg = readPkg(dir);
         if (!pkg) return;
         const binMap = getBinMap(pkg);
-        const spec = `${name}@${ver}`;
         for (const [binName, relPath] of Object.entries(binMap)) {
             const absPath = resolvePackageBinPath(dir, relPath);
             if (absPath) {
                 this.cfg.lockStore?.addBin(binName, absPath, spec);
-                log.debug('bin', () => `indexed: ${binName} → ${absPath} (${spec})`);
+                if (logIndexed) log.debug('bin', () => `indexed: ${binName} → ${absPath} (${spec})`);
             }
         }
     }
@@ -2632,7 +2448,7 @@ export class NpmHandler implements ProtocolHandler {
         if (
             p.startsWith('/') ||
             hasLeadingSlashDrive(p) ||
-            isWindowsDrivePath(p) ||
+            /^[a-z]:\//i.test(p) ||
             p === '..' ||
             p.startsWith('../') ||
             p.includes('/../')

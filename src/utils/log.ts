@@ -1,4 +1,3 @@
-const os = import.meta.use('os');
 const console = import.meta.use('console');
 import { readEnv } from './env';
 

@@ -59,10 +59,7 @@ export class PrecacheProgress {
     private compileTotal = 0;
 
     private items  = new Map<string, DownloadItem>();
-    private activeOrder: string[] = [];
     private lastFinished: DownloadItem | null = null;
-    private itemDone = 0;
-    private itemTotal = 0;
 
     private lastBytes    = 0;
     private lastBytesMs  = Date.now();
@@ -119,9 +116,7 @@ export class PrecacheProgress {
         if (!item || item.finished) return;
         item.finished = true;
         item.error = error;
-        this.itemDone++;
         if (item.downloaded) this.downloaded++;
-        this.removeActive(key);
         this.lastFinished = item;
         this.items.delete(key);
         this.ensureTimer();
@@ -151,7 +146,6 @@ export class PrecacheProgress {
         this.drawn = 0;
         // Drop scan/download rows so the next phase does not show stale ✓ lines.
         this.items.clear();
-        this.activeOrder.length = 0;
         this.lastFinished = null;
         this.activity = null;
     }
@@ -185,14 +179,7 @@ export class PrecacheProgress {
             downloaded,
             startedMs: Date.now(),
         });
-        this.activeOrder.push(key);
-        this.itemTotal++;
         this.ensureTimer();
-    }
-
-    private removeActive(key: string): void {
-        const index = this.activeOrder.indexOf(key);
-        if (index !== -1) this.activeOrder.splice(index, 1);
     }
 
     private updateItem(key: string, done: number, total: number): void {
@@ -241,11 +228,10 @@ export class PrecacheProgress {
             lines.push(`  ${C.cyan(spin)} ${truncate(this.activity, termWidth - 8)}`);
         }
 
-        const active: Array<{ key: string; item: DownloadItem; age: number }> = [];
-        for (const key of this.activeOrder) {
-            const item = this.items.get(key);
-            if (!item || item.finished) continue;
-            active.push({ key, item, age: now - item.startedMs });
+        const active: Array<{ item: DownloadItem; age: number }> = [];
+        for (const item of this.items.values()) {
+            if (item.finished) continue;
+            active.push({ item, age: now - item.startedMs });
         }
         active.sort((a, b) => b.age - a.age);
 

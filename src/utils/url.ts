@@ -47,22 +47,6 @@ function requireArguments(name: string, actual: number, required: number): void 
     throw new TypeError(`${name} requires at least ${required} argument${required === 1 ? '' : 's'}`);
 }
 
-const normalizeWindowsPath = (path: string): string => {
-    path = path.replace(/\\/g, '/');
-
-    // `/C:/...` -> `C:/...`
-    if (path.startsWith('/') && isWindowsDriveLetter(path.slice(1, 3))) {
-        path = path.slice(1);
-    }
-
-    // `C|/...` -> `C:/...`
-    if (isWindowsDriveLetter(path.slice(0, 2)) && path[1] === '|') {
-        path = path[0] + ':' + path.slice(2);
-    }
-
-    return path;
-};
-
 class URLSearchParams {
     #params: Array<[string, string]> = [];
     #updateCallback?: () => void;
@@ -264,10 +248,6 @@ class URLSearchParams {
         this.#parseQuery(query);
     }
 
-    _getParams(): Array<[string, string]> {
-        return [...this.#params];
-    }
-
     get [Symbol.toStringTag]() {
         return 'URLSearchParams';
     }
@@ -328,13 +308,21 @@ export class URL {
 
         // Handle special formats (only when there is no base URL)
         if (!baseUrl) {
-            if (this.#isWindowsPath(input)) {
-                this.#parseWindowsPath(input);
+            if (/^[a-zA-Z]:[\/\\]/.test(input) || /^[a-zA-Z]\|[\/\\]/.test(input)) {
+                this.#scheme = 'file';
+                input = input.replace(/\\/g, '/');
+                if (input.startsWith('/') && isWindowsDriveLetter(input.slice(1, 3))) input = input.slice(1);
+                if (isWindowsDriveLetter(input.slice(0, 2)) && input[1] === '|') {
+                    input = input[0] + ':' + input.slice(2);
+                }
+                this.#path = input.split('/').filter((part) => part);
+                this.#path.unshift('');
                 return;
             }
 
-            if (this.#isUnixPath(input)) {
-                this.#parseUnixPath(input);
+            if (input.startsWith('/') && !input.startsWith('//')) {
+                this.#scheme = 'file';
+                this.#path = input.split('/');
                 return;
             }
         }
@@ -398,28 +386,6 @@ export class URL {
         if (this.#query !== null) {
             this.#searchParams._replaceFromQuery(this.#query);
         }
-    }
-
-    #isWindowsPath(str: string): boolean {
-        return /^[a-zA-Z]:[\/\\]/.test(str) || /^[a-zA-Z]\|[\/\\]/.test(str);
-    }
-
-    #isUnixPath(str: string): boolean {
-        return str.startsWith('/') && !str.startsWith('//');
-    }
-
-    #parseWindowsPath(path: string): void {
-        this.#scheme = 'file';
-        path = normalizeWindowsPath(path);
-
-        // `C:/aaa/bbb` -> `['', 'C:', 'aaa', 'bbb']`
-        this.#path = path.split('/').filter(p => p);
-        this.#path.unshift('');
-    }
-
-    #parseUnixPath(path: string): void {
-        this.#scheme = 'file';
-        this.#path = path.split('/');
     }
 
     #parseAuthority(authority: string): void {

@@ -164,22 +164,6 @@ function _resolve(base: string, exts: string[]): string {
 
 export function clearResolveCache(): void { cache.clear(); negCache.clear(); }
 
-/** Sync walk of a tiny tree; prefer the async walk for materialize. */
-export function hardlinkOrCopyDirRecursiveSync(src: string, dest: string): void {
-    ensureDir(dest);
-    for (const entry of fs.readdir(src, true)) {
-        const s = joinPaths(src, entry.name);
-        const d = joinPaths(dest, entry.name);
-        if (entry.isSymbolicLink) {
-            linkSymlinkEntry(s, d);
-        } else if (entry.isDirectory) {
-            hardlinkOrCopyDirRecursiveSync(s, d);
-        } else {
-            hardlinkOrCopyFile(s, d);
-        }
-    }
-}
-
 export interface HardlinkWalkOptions {
     /** Top-level entry names to skip (e.g. store-owned `node_modules`). */
     skipNames?: readonly string[];

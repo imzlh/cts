@@ -47,17 +47,9 @@ export class NodeHandler implements ProtocolHandler {
      *  mirrors that layout. Anything outside those two roots is refused, the
      *  same managed-root rule the bun handler applies. */
     private *resolveFromNodeParent(bare: string, parent: string): Flow<ModuleInfo> {
-        const parentBare = parent.slice(5);
         const nodeRoot = joinPaths(this.cfg.cacheDir, 'node');
         const utilsRoot = joinPaths(this.cfg.cacheDir, 'utils');
-
-        const parentLocal = parentBare === 'utils'
-            ? joinPaths(utilsRoot, 'index.ts')
-            : parentBare.startsWith('utils/')
-                ? joinPaths(utilsRoot, `${parentBare.slice('utils/'.length)}.ts`)
-            : parentBare.includes('/')
-                ? joinPaths(nodeRoot, `${parentBare}.ts`)
-                : joinPaths(nodeRoot, parentBare, 'index.ts');
+        const parentLocal = this.localPath(parent);
         const base = normalizePath(joinPaths(dirname(parentLocal), bare));
 
         const root = isPathWithin(nodeRoot, base) ? nodeRoot
@@ -88,14 +80,7 @@ export class NodeHandler implements ProtocolHandler {
             const p = this.externalResolver(bare);
             if (p) { log.debug('node', () => `external -> ${p}`); return p; }
         }
-        const nodeDir = joinPaths(this.cfg.cacheDir, 'node');
-        const localPath = bare === 'utils'
-            ? joinPaths(this.cfg.cacheDir, 'utils', 'index.ts')
-            : bare.startsWith('utils/')
-                ? joinPaths(this.cfg.cacheDir, `${bare}.ts`)
-                : bare.includes('/')
-                    ? joinPaths(nodeDir, `${bare}.ts`)
-                    : joinPaths(nodeDir, bare, 'index.ts');
+        const localPath = this.localPath(`node:${bare}`);
         const exists = yield { type: StepType.FS_EXISTS, path: localPath };
         // ERR_UNKNOWN_BUILTIN_MODULE is what node reports for an unknown
         // `node:` specifier (measured on v24.18.0, both import and require).

@@ -3,7 +3,7 @@ import type { ProtocolHandler } from './base';
 import { guessFileKind } from './base';
 import { expectFetch, expectText, StepType, type Flow, type ProgressCallback } from '../../flow';
 import { joinPaths, dirname, normalizePath } from '../../utils/path';
-import { safeParse, isCacheExpired, matchLatestRecordVersion } from '../../utils/misc';
+import { safeParse, isCacheExpired, matchLatestRecordVersion, hasSemverPrefix } from '../../utils/misc';
 import { LRU } from '../../utils/lru';
 import { log } from '../../utils/log';
 import { isatty } from '../../utils/progress';
@@ -27,27 +27,6 @@ function parseCachedMeta<T>(text: string): T | null {
     }
 }
 
-function isDigitCode(c: number): boolean {
-    return c >= 48 && c <= 57;
-}
-
-function hasSemverPrefix(value: string): boolean {
-    let dots = 0, partDigits = 0;
-    for (let i = 0; i < value.length; i++) {
-        const c = value.charCodeAt(i);
-        if (isDigitCode(c)) {
-            partDigits++;
-            continue;
-        }
-        if (c !== 46 || partDigits === 0) break;
-        dots++;
-        if (dots === 3) return false;
-        if (dots === 2) return i + 1 < value.length && isDigitCode(value.charCodeAt(i + 1));
-        partDigits = 0;
-    }
-    return false;
-}
-
 function normalizeJsrFilePath(path: string): string {
     const normalized = normalizePath(path);
     if (!path || path.includes('\0') || normalized === '.' || normalized === '..' ||
@@ -67,7 +46,6 @@ function matchesJsrChecksum(data: Uint8Array | ArrayBuffer, checksum: string): b
 
 export class JsrHandler implements ProtocolHandler {
     readonly protocols = ['jsr'];
-    private readonly resolved = new Map<string, string>();
     /** Parsed registry metadata per `@scope/name[@ver]`. `_at` travels with the
      *  object so the per-call TTL check still drives the refresh path. Bounded
      *  LRU (npm.ts precedent): each entry carries a whole manifest, and eviction
@@ -77,7 +55,6 @@ export class JsrHandler implements ProtocolHandler {
     constructor(private readonly cfg: RuntimeConfig) {}
 
     clearCache(): void {
-        this.resolved.clear();
         this.metaMem.clear();
     }
 
@@ -103,13 +80,10 @@ export class JsrHandler implements ProtocolHandler {
         const { path: filePath, checksum } = yield* this.resolveFilePath(parsed);
         const localPath = yield* this.download(parsed.scope, parsed.name, version, filePath, checksum, onProgress);
         const specPath = `jsr:@${parsed.scope}/${parsed.name}@${version}/${filePath}`;
-        this.resolved.set(specPath, localPath);
         return { specPath, localPath, format: 'esm', fileKind: guessFileKind(localPath) };
     }
 
     localPath(specPath: string): string {
-        const cached = this.resolved.get(specPath);
-        if (cached !== undefined) return cached;
         const p = this.parseSpec(specPath);
         if (!p.version) throw err(ErrorKind.InvalidSpecifier, `JSR specifier has no version: ${specPath}`);
         const file = (p.path.startsWith('/') ? p.path.slice(1) : p.path);

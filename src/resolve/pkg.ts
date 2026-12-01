@@ -5,8 +5,6 @@ import { err, ErrorKind, setErrorCode } from '../errors';
 const fs = import.meta.use('fs');
 const engine = import.meta.use('engine');
 
-const _NO_PKG = Symbol('no.pkg');
-
 /**
  * How the module being classified was reached. A bare `.js` file with no
  * manifest anywhere up the tree resolves to a DIFFERENT format per context
@@ -22,7 +20,7 @@ export type ResolveKind = 'require' | 'import';
 const NO_MANIFEST = 'unresolved';
 type DirFormat = ModuleFormat | typeof NO_MANIFEST;
 
-const pkgCache      = new LRU<string, { pkg: PackageJson | typeof _NO_PKG; at: number }>(512);
+const pkgCache      = new LRU<string, { pkg: PackageJson | null; at: number }>(512);
 const formatCache   = new LRU<string, DirFormat>(2048);
 const formatDirCache = new LRU<string, DirFormat>(512);
 const exportsCache = new LRU<string, ResolvedPath | null>(1024);
@@ -67,18 +65,10 @@ function validatePackage(pkg: unknown, packagePath: string): PackageJson {
 
 export function readPkg(dir: string): PackageJson | null {
     const hit = pkgCache.get(dir);
-    if (hit && Date.now() - hit.at < PKG_TTL)
-        return hit.pkg === _NO_PKG ? null : hit.pkg;
-    const pkgPath = joinPaths(dir, 'package.json');
-    try {
-        const pkg = packageFromText(engine.decodeString(fs.readFile(pkgPath)), pkgPath);
-        pkgCache.set(dir, { pkg, at: Date.now() });
-        return pkg;
-    } catch (error) {
-        if (!isMissingPackageError(error)) throw error;
-        pkgCache.set(dir, { pkg: _NO_PKG, at: Date.now() });
-        return null;
-    }
+    if (hit && Date.now() - hit.at < PKG_TTL) return hit.pkg;
+    const pkg = readPkgFresh(dir);
+    pkgCache.set(dir, { pkg, at: Date.now() });
+    return pkg;
 }
 
 export function readPkgFresh(dir: string): PackageJson | null {
@@ -131,7 +121,7 @@ function buildBinMap(pkg: PackageJson, nameOk: (name: string) => boolean): Recor
     const out: Record<string, string> = Object.create(null);
     if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return out;
     for (const [name, target] of Object.entries(raw)) {
-        if (nameOk(name) && typeof target === 'string' && isSafeBinTarget(target)) out[name] = target;
+        if (nameOk(name) && typeof target === 'string' && normalizeBinTarget(target) !== null) out[name] = target;
     }
     return out;
 }
@@ -152,10 +142,6 @@ function normalizeBinTarget(target: string): string | null {
     const path = normalizePath(normalized);
     if (path === '.' || path === '..' || path.startsWith('../') || /^[a-z]:[\\/]/i.test(path)) return null;
     return path;
-}
-
-function isSafeBinTarget(target: string): boolean {
-    return normalizeBinTarget(target) !== null;
 }
 
 export function resolvePackageBinPath(pkgDir: string, relPath: string): string | null {
@@ -182,10 +168,7 @@ export function resolvePackageBinPath(pkgDir: string, relPath: string): string |
  * import → 'esm' (Deno single-file case).
  */
 export function detectFormat(localPath: string, kind: ResolveKind = 'import'): ModuleFormat {
-    return resolveDirFormat(cachedDirFormat(localPath), kind);
-}
-
-function resolveDirFormat(format: DirFormat, kind: ResolveKind): ModuleFormat {
+    const format = cachedDirFormat(localPath);
     if (format !== NO_MANIFEST) return format;
     return kind === 'require' ? 'cjs' : 'esm';
 }
@@ -545,7 +528,7 @@ function resolveTarget(
 }
 
 // Longest-prefix-first, matching Node's exports/imports pattern specificity rule.
-function matchWildcardOutcome(ctx: ResolveCtx, entries: [string, unknown][], sub: string, mode: TargetMode): TargetOutcome {
+function matchWildcard(ctx: ResolveCtx, entries: [string, unknown][], sub: string, mode: TargetMode): ResolvedPath | null {
     let best: { pre: string; suf: string; v: unknown; keyLength: number } | null = null;
     for (const [k, v] of entries) {
         if (!k.includes('*')) continue;
@@ -556,14 +539,9 @@ function matchWildcardOutcome(ctx: ResolveCtx, entries: [string, unknown][], sub
             best = { pre, suf, v, keyLength: k.length };
         }
     }
-    if (!best) return UNMATCHED;
+    if (!best) return null;
     const rep = sub.slice(best.pre.length, best.suf.length ? -best.suf.length : undefined);
-    return resolveTargetOutcome(ctx, best.v, rep, undefined, mode);
-}
-
-function matchWildcard(ctx: ResolveCtx, entries: [string, unknown][], sub: string, mode: TargetMode): ResolvedPath | null {
-    const outcome = matchWildcardOutcome(ctx, entries, sub, mode);
-    return outcome.status === 'resolved' ? outcome.value : null;
+    return resolveTarget(ctx, best.v, rep, undefined, mode);
 }
 
 function exportsObjectKind(ctx: ResolveCtx, exports: Record<string, unknown>): 'subpath' | 'conditions' {
@@ -582,8 +560,6 @@ function exportsObjectKind(ctx: ResolveCtx, exports: Record<string, unknown>): '
 function _resolveExports(ctx: ResolveCtx, sub: string): ResolvedPath | null {
     const { exports } = ctx.pkg;
     if (exports === undefined || exports === null) return null;
-    if (typeof exports === 'string')
-        return sub === '.' ? resolveTarget(ctx, exports, undefined, undefined, 'exports') : null;
     if (typeof exports !== 'object' || Array.isArray(exports)) {
         return sub === '.' ? resolveTarget(ctx, exports, undefined, undefined, 'exports') : null;
     }
@@ -644,6 +620,11 @@ function resolveNestedPackageDir(ctx: ResolveCtx, dir: string): ResolvedPath | n
     return nested ? resolveMain(nested) : null;
 }
 
+function resolvedSubpath(ctx: ResolveCtx, path: string): ResolvedPath {
+    if (extname(path)) return { path, format: detectFormat(path, kindOf(ctx)) };
+    return { path, format: preferredFormatForPath(ctx, path), fileKind: 'source' };
+}
+
 export function resolveSubpath(ctx: ResolveCtx, sub: string): ResolvedPath | null {
     if (!sub || sub === '.' || sub === './') return resolveMain(ctx);
     const norm = sub.startsWith('./') ? sub : `./${sub}`;
@@ -655,27 +636,18 @@ export function resolveSubpath(ctx: ResolveCtx, sub: string): ResolvedPath | nul
     if (!ctx.forceCjs) {
         try {
             if (fs.stat(base).isFile) {
-                if (!extname(base)) {
-                    return { path: base, format: preferredFormatForPath(ctx, base), fileKind: 'source' };
-                }
-                return { path: base, format: detectFormat(base, kindOf(ctx)) };
+                return resolvedSubpath(ctx, base);
             }
         } catch {}
         // react-remove-scroll-bar/constants etc. — folder package, no exports field
-        if (!ctx.pkg.exports) {
-            const nested = resolveNestedPackageDir(ctx, base);
-            if (nested) return nested;
-        }
+        const nested = resolveNestedPackageDir(ctx, base);
+        if (nested) return nested;
         return null;
     }
     try {
         const path = resolvePackageSubpath(base, ctx);
-        if (!extname(path)) {
-            return { path, format: preferredFormatForPath(ctx, path), fileKind: 'source' };
-        }
-        return { path, format: detectFormat(path, kindOf(ctx)) };
+        return resolvedSubpath(ctx, path);
     } catch {
-        if (ctx.pkg.exports) return null;
     }
 
     const main = resolveMain(ctx);
@@ -684,10 +656,7 @@ export function resolveSubpath(ctx: ResolveCtx, sub: string): ResolvedPath | nul
     if (mainDir === ctx.pkgDir) return null;
     try {
         const path = resolvePackageSubpath(joinPaths(mainDir, norm.slice(2)), ctx);
-        if (!extname(path)) {
-            return { path, format: preferredFormatForPath(ctx, path), fileKind: 'source' };
-        }
-        return { path, format: detectFormat(path, kindOf(ctx)) };
+        return resolvedSubpath(ctx, path);
     } catch {
         return null;
     }

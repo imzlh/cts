@@ -29,7 +29,7 @@ export function hashString(s: string): string {
 }
 
 export function isValidNpmPackageName(name: string): boolean {
-    if (!name || name.length > 214 || name.includes('\\') || name.includes('\0')) return false;
+    if (!name || name.length > 214 || name.includes('\\')) return false;
     const parts = name.startsWith('@') ? name.slice(1).split('/') : [name];
     if (name.startsWith('@') ? parts.length !== 2 : name.includes('/')) return false;
     for (const part of parts) {
@@ -75,6 +75,24 @@ export function npmDepTarget(key: string, value: string): NpmDepTarget {
     return { linkName: key, name: alias.name, range: alias.range, aliased: true };
 }
 
+export function isOpaqueNpmDependencyRange(range: string): boolean {
+    return /^https?:\/\//i.test(range) || range.startsWith('github:') ||
+        /^git\+https:\/\/github\.com\//i.test(range);
+}
+
+/** True for URL/github package store keys (`1.2.3+u` plus eight hex digits). */
+export function isNpmUrlStoreVersion(version: string): boolean {
+    const marker = version.lastIndexOf('+u');
+    if (marker < 0) return false;
+    const tag = version.slice(marker + 2);
+    if (tag.length !== 8) return false;
+    for (let index = 0; index < 8; index++) {
+        const code = tag.charCodeAt(index);
+        if (!((code >= 48 && code <= 57) || (code >= 97 && code <= 102) || (code >= 65 && code <= 70))) return false;
+    }
+    return true;
+}
+
 /** Build a stable cache filename from a URL; ext from path, hash includes query. */
 export function cacheFilename(url: string): string {
     try {
@@ -82,7 +100,7 @@ export function cacheFilename(url: string): string {
         const pathname = u.pathname;
         // Query/hash change content identity (CDN ?v=); path alone collides.
         const key = pathname + (u.search || '') + (u.hash || '');
-        const dirHash = hashString(key).slice(0, 8);
+        const dirHash = hashString(key);
         const name = extname(pathname) || '.js';
         return `${dirHash}${name}`;
     } catch {
@@ -180,8 +198,25 @@ function rangeHasPrerelease(range: string): boolean {
     return false;
 }
 
-function isDigitCode(c: number): boolean {
+export function isDigitCode(c: number): boolean {
     return c >= 48 && c <= 57;
+}
+
+export function hasSemverPrefix(value: string): boolean {
+    let dots = 0, partDigits = 0;
+    for (let i = 0; i < value.length; i++) {
+        const c = value.charCodeAt(i);
+        if (isDigitCode(c)) {
+            partDigits++;
+            continue;
+        }
+        if (c !== 46 || partDigits === 0) break;
+        dots++;
+        if (dots === 3) return false;
+        if (dots === 2) return i + 1 < value.length && isDigitCode(value.charCodeAt(i + 1));
+        partDigits = 0;
+    }
+    return false;
 }
 
 function isSemverIdentCode(c: number): boolean {

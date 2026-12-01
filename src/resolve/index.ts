@@ -123,17 +123,7 @@ function resolveLocalFile(path: string): string {
 
 /** Skip empty-prefix aliases when spec is already a real absolute/drive path. */
 function isRealAbsolutePath(spec: string): boolean {
-    if (!spec) return false;
-    if (spec.length >= 3) {
-        const c0 = spec.charCodeAt(0);
-        const alpha = (c0 >= 65 && c0 <= 90) || (c0 >= 97 && c0 <= 122);
-        if (alpha && spec.charCodeAt(1) === 58 /* : */) {
-            const sep = spec.charCodeAt(2);
-            if (sep === 47 || sep === 92) return true;
-        }
-    }
-    if (spec.charCodeAt(0) !== 47 /* / */) return false;
-    return fs.exists(spec);
+    return isFilesystemLocalPath(spec) && (spec.charCodeAt(0) !== 47 /* / */ || fs.exists(spec));
 }
 
 function isFilesystemLocalPath(spec: string): boolean {
@@ -228,12 +218,8 @@ interface PathAliasEntry {
     targets:  string[];
 }
 
-function isExternalAliasTarget(target: string): boolean {
-    return protoOf(target) !== '' || target.startsWith('//');
-}
-
 function normalizeAliasTarget(target: string, baseUrl?: string): string {
-    if (!baseUrl || isExternalAliasTarget(target) || isAbsolute(target)) return target;
+    if (!baseUrl || protoOf(target) !== '' || target.startsWith('//') || isAbsolute(target)) return target;
     return normalizePath(joinPaths(baseUrl, target));
 }
 
@@ -418,22 +404,22 @@ export class ModuleResolver {
         }
 
         if (internalNode) {
-            return this.publishResolved(requestSpec, spec, parent, internalNode, attr, { rememberExact: true });
+            return this.publishResolved(requestSpec, spec, parent, internalNode, attr);
         }
         if (nodeRelative) {
-            return this.publishResolved(requestSpec, spec, parent, nodeRelative, attr, { rememberExact: true });
+            return this.publishResolved(requestSpec, spec, parent, nodeRelative, attr);
         }
 
         if (bunInternalParent && isRelative(spec)) {
             const info = await runAsync(this.bun.resolve(spec, parent));
-            return this.publishResolved(requestSpec, spec, parent, info, attr, { rememberExact: true });
+            return this.publishResolved(requestSpec, spec, parent, info, attr);
         }
 
         // `bun` and `bun:*` are reserved builtin names. Resolve (or reject) them
         // before pack edges, import maps, lock/frozen checks, or any npm fallback.
         if (isBunSpecifier(spec)) {
             const info = await runAsync(this.bun.resolve(spec, parent));
-            return this.publishResolved(requestSpec, spec, parent, info, attr, { rememberExact: true });
+            return this.publishResolved(requestSpec, spec, parent, info, attr);
         }
 
         // pack: parent — resolve original specifier before maps/lock redirect out.
@@ -444,7 +430,7 @@ export class ModuleResolver {
             const info = packedSpec
                 ? await this.dispatchAsync(packedSpec, parent, attr, onProgress)
                 : await runAsync(this.packHandler().resolve(spec, parent, attr, onProgress));
-            return this.publishResolved(requestSpec, spec, parent, info, attr, { rememberExact: true });
+            return this.publishResolved(requestSpec, spec, parent, info, attr);
         }
 
         const mapped = (isRelative(spec) || isAbsolute(spec)) ? spec : this.applyImportMap(spec, parent);
@@ -466,7 +452,6 @@ export class ModuleResolver {
         return this.publishResolved(requestSpec, mapped, parent, info, attr, {
             persistModule: true,
             persistSource: true,
-            rememberExact: true,
         });
     }
 
@@ -495,7 +480,6 @@ export class ModuleResolver {
 
     private async resolveBareAsync(spec: string, parent: string, attr?: Record<string, unknown>, onProgress?: ProgressCallback): Promise<ModuleInfo> {
         if (spec.startsWith('@std/')) return await this.dispatchAsync(`jsr:${spec}`, parent, attr, onProgress);
-        if (isBunSpecifier(spec)) return await runAsync(this.bun.resolve(spec, parent));
         if (isBuiltinSpecifier(spec)) return await this.dispatchAsync(`node:${spec}`, parent, attr, onProgress);
         // pack: bare imports are offline edges only (no project dir at run).
         if (protoOf(parent) === 'pack') {
@@ -566,15 +550,15 @@ export class ModuleResolver {
         }
 
         if (internalNode) {
-            return this.publishResolved(requestSpec, spec, parent, internalNode, attr, { rememberExact: true });
+            return this.publishResolved(requestSpec, spec, parent, internalNode, attr);
         }
         if (nodeRelative) {
-            return this.publishResolved(requestSpec, spec, parent, nodeRelative, attr, { rememberExact: true });
+            return this.publishResolved(requestSpec, spec, parent, nodeRelative, attr);
         }
 
         if (bunInternalParent && isRelative(spec)) {
             const info = runSync(this.bun.resolve(spec, parent));
-            return this.publishResolved(requestSpec, spec, parent, info, attr, { rememberExact: true });
+            return this.publishResolved(requestSpec, spec, parent, info, attr);
         }
 
         // Do not let a project import map or --frozen turn a Bun builtin into a
@@ -582,7 +566,7 @@ export class ModuleResolver {
         // ERR_UNKNOWN_BUILTIN_MODULE.
         if (isBunSpecifier(spec)) {
             const info = runSync(this.bun.resolve(spec, parent));
-            return this.publishResolved(requestSpec, spec, parent, info, attr, { rememberExact: true });
+            return this.publishResolved(requestSpec, spec, parent, info, attr);
         }
 
         // Keep manifest edge specs; import maps can escape pack to live cache.
@@ -593,7 +577,7 @@ export class ModuleResolver {
             const info = packedSpec
                 ? this.dispatch(packedSpec, parent, attr)
                 : runSync(this.packHandler().resolve(spec, parent, attr));
-            return this.publishResolved(requestSpec, spec, parent, info, attr, { rememberExact: true });
+            return this.publishResolved(requestSpec, spec, parent, info, attr);
         }
 
         // Import map: skip for relative and absolute paths (they don't need remapping).
@@ -615,7 +599,6 @@ export class ModuleResolver {
         return this.publishResolved(requestSpec, mapped, parent, info, attr, {
             persistModule: true,
             persistSource: true,
-            rememberExact: true,
         });
     }
 
@@ -638,7 +621,7 @@ export class ModuleResolver {
             const cached = this.lock.getModule(srcKey);
             if (cached && this.canUseCachedInfo(cached)) {
                 log.debug('resolver', () => `L1 hit: "${mapped}" → "${srcKey}"`);
-                return this.publishResolved(requestSpec, mapped, parent, cached, attr, { rememberExact: true });
+                return this.publishResolved(requestSpec, mapped, parent, cached, attr);
             }
         }
 
@@ -647,7 +630,6 @@ export class ModuleResolver {
             return this.publishResolved(requestSpec, mapped, parent, localPreferred, attr, {
                 persistModule: true,
                 persistSource: true,
-                rememberExact: true,
             });
         }
 
@@ -659,7 +641,6 @@ export class ModuleResolver {
                 log.debug('resolver', () => `L2 hit: "${mapped}"`);
                 return this.publishResolved(requestSpec, mapped, parent, lockHit, attr, {
                     persistSource: true,
-                    rememberExact: true,
                 });
             }
         }
@@ -869,7 +850,6 @@ export class ModuleResolver {
 
     private resolveBare(spec: string, parent: string, attr?: Record<string, unknown>): ModuleInfo {
         if (spec.startsWith('@std/')) return this.dispatch(`jsr:${spec}`, parent, attr);
-        if (isBunSpecifier(spec)) return runSync(this.bun.resolve(spec, parent));
         if (isBuiltinSpecifier(spec)) return this.dispatch(`node:${spec}`, parent, attr);
         if (protoOf(parent) === 'pack') {
             const handler = this.handlers.get('pack');
@@ -961,7 +941,6 @@ export class ModuleResolver {
         opts?: {
             persistModule?: boolean;
             persistSource?: boolean;
-            rememberExact?: boolean;
         },
     ): ModuleInfo {
         const transient = this.isTransientResolve(attr);
@@ -993,7 +972,7 @@ export class ModuleResolver {
             // resolve — so `cno test` modules keep import.meta.main === false.
         }
 
-        if (opts?.rememberExact) this.rememberExact(requestSpec, parent, attr, resolved);
+        this.rememberExact(requestSpec, parent, attr, resolved);
         return resolved;
     }
 
