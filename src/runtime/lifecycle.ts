@@ -188,11 +188,6 @@ export function isShellBuiltinName(bin: string): boolean {
     return INTERPRETED_BUILTINS.has(n) || SHELL_ONLY_BUILTINS.has(n);
 }
 
-function isInterpretedBuiltin(bin: string): boolean {
-    if (!bin || isPathLikeCommand(bin)) return false;
-    return INTERPRETED_BUILTINS.has(bin.toLowerCase());
-}
-
 export function planLifecycleScript(script: string, opts: LifecyclePlanOptions): LifecyclePlan {
     const segments = parseShellCommand(script);
     if (!segments.length) return { commands: [], fallback: false };
@@ -204,7 +199,7 @@ export function planLifecycleScript(script: string, opts: LifecyclePlanOptions):
         const op = toLifecycleOperator(rawOp);
         if (rawOp && !op) return shellPlan(script, opts);
         if (op && op !== ';') return shellPlan(script, opts);
-        if (isInterpretedBuiltin(seg.bin) && !hasShellOnlySyntax(seg.bin, seg.args) && !needsShellExpansion(seg.args)) {
+        if (INTERPRETED_BUILTINS.has(seg.bin.toLowerCase()) && !hasShellOnlySyntax(seg.bin, seg.args) && !needsShellExpansion(seg.args)) {
             return { commands: [{ argv: [seg.bin, ...seg.args], op }], fallback: false };
         }
         if (seg.bin === 'node' && !hasShellOnlySyntax(seg.bin, seg.args)) {
@@ -231,7 +226,6 @@ export function planLifecycleScript(script: string, opts: LifecyclePlanOptions):
             if (SHELL_ONLY_BUILTINS.has(n) || needsShellExpansion(seg.args)) {
                 return shellPlan(script, opts);
             }
-            if (!isInterpretedBuiltin(seg.bin)) return shellPlan(script, opts);
             if (op) commands.push({ argv: [seg.bin, ...seg.args], op });
             else commands.push({ argv: [seg.bin, ...seg.args] });
             continue;

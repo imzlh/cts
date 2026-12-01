@@ -100,7 +100,6 @@ export class EsmCompiler {
         switch (info.fileKind) {
             case 'binary': return this.loadBytes(info);
             case 'text':   return this.loadText(info);
-            case 'json':   return this.loadEsm(info, meta);
         }
         return this.loadEsm(info, meta);
     }
