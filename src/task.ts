@@ -64,11 +64,9 @@ export interface ResolvedBin {
 }
 
 export class BinResolver {
-    private readonly isWin: boolean;
     private readonly cacheDir?: string;
 
     constructor(private lockStore: LockStore, opts: { cacheDir?: string } = {}) {
-        this.isWin = isWindows;
         this.cacheDir = opts.cacheDir;
     }
 
@@ -219,7 +217,7 @@ export class BinResolver {
         const isNodeModulesBin = toPosixPath(binPath).includes('/node_modules/.bin/');
 
         if (isNodeModulesBin) {
-            if (this.isWin) {
+            if (isWindows) {
                 // Find the .cmd/.bat file
                 let cmdPath: string | null = null;
                 if (realBin.toLowerCase().endsWith('.cmd') || realBin.toLowerCase().endsWith('.bat')) {
@@ -1271,7 +1269,6 @@ export function loadTasks(startDir: string, lockStore: LockStore, options: LoadT
         return taskRunnerForConfigs([toPosixPath(options.configPath)], startDir, lockStore, options);
     }
     let dir = toPosixPath(startDir);
-    const isWin = isWindows;
     while (true) {
         // Later configs override earlier tasks, while keeping package metadata.
         const loaded = taskRunnerForConfigs(
@@ -1283,7 +1280,7 @@ export function loadTasks(startDir: string, lockStore: LockStore, options: LoadT
         const up = dirname(dir);
         if (up === dir) break;
         // Windows: stop at drive root (e.g. "C:/")
-        if (isWin && /^[A-Za-z]:\/?$/.test(dir) && up.length < dir.length) break;
+        if (isWindows && /^[A-Za-z]:\/?$/.test(dir) && up.length < dir.length) break;
         dir = up;
     }
     return null;
