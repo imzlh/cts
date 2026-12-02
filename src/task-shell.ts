@@ -42,19 +42,14 @@ function isUnsupportedBare(ch: string): boolean {
     return ch === '`' || ch === '*' || ch === '?' || ch === '[' || ch === '<';
 }
 
-interface Lexed {
-    words: Word[];
-    /** Operators interleaved between words, recorded with their word index. */
-    ops: Array<{ at: number; op: TaskOperator | '|' | RedirectOp }>;
-}
+type TaskToken = { kind: 'word'; word: Word } | { kind: 'op'; op: TaskOperator | '|' | RedirectOp };
 
 /**
- * Lex a script into words plus positioned operators.
+ * Lex a script into an ordered stream of words and operators.
  * Returns null when the script leaves the supported subset.
  */
-function lex(script: string): Lexed | null {
-    const words: Word[] = [];
-    const ops: Array<{ at: number; op: TaskOperator | '|' | RedirectOp }> = [];
+function lex(script: string): TaskToken[] | null {
+    const tokens: TaskToken[] = [];
 
     let parts: WordPart[] = [];
     let quoted = false;
@@ -69,14 +64,14 @@ function lex(script: string): Lexed | null {
     };
     const endWord = () => {
         pushLit();
-        if (started) words.push({ parts, quoted });
+        if (started) tokens.push({ kind: 'word', word: { parts, quoted } });
         parts = [];
         quoted = false;
         started = false;
     };
     const pushOp = (op: TaskOperator | '|' | RedirectOp) => {
         endWord();
-        ops.push({ at: words.length, op });
+        tokens.push({ kind: 'op', op });
     };
 
     let i = 0;
@@ -177,7 +172,7 @@ function lex(script: string): Lexed | null {
         i++;
     }
     endWord();
-    return { words, ops };
+    return tokens;
 }
 
 /**
@@ -200,17 +195,8 @@ function readVar(script: string, i: number): { name: string; next: number } | un
  * syntax outside the supported subset — the caller must then fall back.
  */
 export function parseTaskScript(script: string): TaskPipeline[] | null {
-    const lexed = lex(script);
-    if (!lexed) return null;
-    const { words, ops } = lexed;
-    if (!words.length) return null;
-
-    const opAt = new Map<number, TaskOperator | '|' | RedirectOp>();
-    for (const entry of ops) {
-        // Two operators in a row (`a && && b`) is a syntax error, not a subset gap.
-        if (opAt.has(entry.at)) return null;
-        opAt.set(entry.at, entry.op);
-    }
+    const tokens = lex(script);
+    if (!tokens || !tokens.some((token) => token.kind === 'word')) return null;
 
     const pipelines: TaskPipeline[] = [];
     let commands: TaskCommand[] = [];
@@ -231,22 +217,22 @@ export function parseTaskScript(script: string): TaskPipeline[] | null {
         return true;
     };
 
-    for (let w = 0; w <= words.length; w++) {
-        const op = opAt.get(w);
-        if (op) {
-            if (op === '>' || op === '>>') {
-                // Redirection binds to the command being built; target is next word.
+    let previousWasOperator = false;
+    for (const token of tokens) {
+        if (token.kind === 'op') {
+            // Two operators in a row (`a && && b`) are outside the subset.
+            if (previousWasOperator) return null;
+            previousWasOperator = true;
+            if (token.op === '>' || token.op === '>>') {
                 if (pendingRedirect) return null;
-                pendingRedirect = op;
-            } else if (op === '|') {
+                pendingRedirect = token.op;
+            } else if (token.op === '|') {
                 if (!endCommand()) return null;
-            } else {
-                if (!endPipeline(op)) return null;
-            }
+            } else if (!endPipeline(token.op)) return null;
+            continue;
         }
-        if (w === words.length) break;
-        const word = words[w];
-        if (!word) return null;
+        previousWasOperator = false;
+        const word = token.word;
         if (pendingRedirect) {
             if (current.redirect) return null;      // two redirects on one command
             current.redirect = { op: pendingRedirect, target: word };
