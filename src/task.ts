@@ -16,6 +16,7 @@ import.meta.use('streams');     // prerequires
 const taskTerminalSignalNames = [
     'SIGINT', 'SIGQUIT', 'SIGTSTP', 'SIGTTIN', 'SIGTTOU',
 ] as const;
+const JS_ENTRY_EXT = /\.(?:m|c)?js$/i;
 
 interface TaskPackageMetadata {
     path: string;
@@ -243,7 +244,7 @@ export class BinResolver {
                 const entry = resolveUnixBinEntry(binPath);
                 if (entry) return { entry: realpathQuiet(entry), binPath, fallback: false, reason: 'unix-shim-entry' };
                 // Direct symlink to package bin (no wrapper text) — use realpath.
-                if (realBin.toLowerCase().endsWith('.js') || realBin.toLowerCase().endsWith('.mjs') || realBin.toLowerCase().endsWith('.cjs')) {
+                if (JS_ENTRY_EXT.test(realBin)) {
                     return { entry: realBin, binPath, fallback: false, reason: 'unix-symlink-js' };
                 }
                 // Wrapper couldn't be parsed — mark as fallback
@@ -253,7 +254,7 @@ export class BinResolver {
 
         // Lock/cache bin path (not in node_modules/.bin) — try to resolve JS entry
         // from the path itself (it might be a direct JS file or node shebang).
-        if (realBin.toLowerCase().endsWith('.js') || realBin.toLowerCase().endsWith('.mjs') || realBin.toLowerCase().endsWith('.cjs')) {
+        if (JS_ENTRY_EXT.test(realBin)) {
             return { entry: realBin, binPath, fallback: false, reason: 'direct-js' };
         }
         // Shebang parsing is pure text work; run it on every platform — Windows
