@@ -108,7 +108,7 @@ export function installEngineHooks(
         load(specPath: string): CModuleEngine.Module {
             log.debug('runtime', () => `load hook: ${specPath}`);
             const info = resolver.getInfo(specPath);
-            const key = moduleKey(info);
+            const key = `${moduleRef(info)}\0${info.fileKind}\0${info.format}`;
             // Dedup before fillMeta — dynamic import() may re-enter often.
             const dedup = loadedModules.get(key);
             if (dedup) return dedup;
@@ -144,10 +144,6 @@ export function installEngineHooks(
     function parentLocal(parent: string): string {
         try { return resolver.getInfo(parent).localPath; }
         catch { return parent; }
-    }
-
-    function moduleKey(info: ModuleInfo): string {
-        return `${moduleRef(info)}\0${info.fileKind}\0${info.format}`;
     }
 
     return {
