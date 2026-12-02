@@ -2,6 +2,19 @@ export type ModuleFormat = 'esm' | 'cjs';
 export type FileKind     = 'source' | 'json' | 'wasm' | 'binary' | 'text';
 export type LifecycleScriptName = 'install' | 'postinstall';
 
+export enum ModuleOperation {
+    StaticImport = 0,
+    DynamicImport = 1,
+    Require = 2,
+}
+
+export interface ImportRequest {
+    readonly specifier: string;
+    readonly operation: ModuleOperation;
+    readonly specifierStart: number;
+    readonly specifierEnd: number;
+}
+
 // normal: flat store only; soft: dir symlinks/junctions; hard: hardlink (copy cross-volume).
 export type NodeModulesMode = 'normal' | 'soft' | 'hard';
 

@@ -1,3 +1,4 @@
+import { ModuleOperation, type ImportRequest } from './types';
 import { parse } from '../deps/sucrase/src/parser';
 import {
     IdentifierRole,
@@ -26,6 +27,18 @@ export function extractImports(
     strict = false,
     options: { includeTypeOnlyImports?: boolean } = {},
 ): string[] {
+    const requests = extractImportRequests(source, isTs, strict, options);
+    const specifiers = new Set<string>();
+    for (const request of requests) specifiers.add(request.specifier);
+    return [...specifiers];
+}
+
+export function extractImportRequests(
+    source: string,
+    isTs = true,
+    strict = false,
+    options: { includeTypeOnlyImports?: boolean } = {},
+): ImportRequest[] {
     let file: ReturnType<typeof parse>;
     try {
         file = parse(source, true, isTs, false);
@@ -36,82 +49,88 @@ export function extractImports(
 
     const tokens = file.tokens;
     const requireShadowScopes = findRequireShadowScopes(source, tokens, file.scopes);
-    let specs: Set<string> | null = null;
+    const requests: ImportRequest[] = [];
 
     const tokenCount = tokens.length;
-    for (let i = 0; i < tokenCount; i++) {
-        const tok = tokens[i];
+    for (let tokenIndex = 0; tokenIndex < tokenCount; tokenIndex++) {
+        const tok = tokens[tokenIndex];
         if (!tok) continue;
         if (tok.type === tt._import) {
-            const next = tokens[i + 1];
+            const next = tokens[tokenIndex + 1];
             if (!next) continue;
             if (next.type === tt.parenL) {
-                const spec = callSpecifierAt(tokens, source, i + 1);
-                if (spec !== null) {
-                    specs ??= new Set<string>();
-                    specs.add(spec);
-                }
+                if (tok.isType && !options.includeTypeOnlyImports) continue;
+                const request = callImportRequestAt(tokens, source, tokenIndex + 1, ModuleOperation.DynamicImport);
+                if (request !== null) requests.push(request);
                 continue;
             }
             if (next.type === tt.string) {
-                specs ??= new Set<string>();
-                specs.add(decodeStringToken(source, next.start, next.end));
+                requests.push({
+                    specifier: decodeStringToken(source, next.start, next.end),
+                    operation: ModuleOperation.StaticImport,
+                    specifierStart: next.start,
+                    specifierEnd: next.end,
+                });
                 continue;
             }
             // `import x = require('y')` — TS import-equals. Sucrase leaves that
             // `require` token without IdentifierRole.Access, so the generic
             // require branch below never sees it.
-            const eqReq = importEqualsRequireSpec(tokens, source, i + 1);
+            const eqReq = importEqualsRequireRequest(tokens, source, tokenIndex + 1);
             if (eqReq !== null) {
-                specs ??= new Set<string>();
-                specs.add(eqReq);
+                requests.push(eqReq);
                 continue;
             }
             // type-only import; `import type from '…'` is a value binding named type.
             if (!options.includeTypeOnlyImports &&
                 next.type === tt.name && next.contextualKeyword === ContextualKeyword._type) {
-                const afterType = tokens[i + 2];
+                const afterType = tokens[tokenIndex + 2];
                 if (!afterType || afterType.contextualKeyword !== ContextualKeyword._from) continue;
             }
-            const si = findFromString(tokens, i + 1);
-            if (si !== -1 && (options.includeTypeOnlyImports || hasRuntimeImportSpecifier(tokens, i + 1, si))) {
+            const si = findFromString(tokens, tokenIndex + 1);
+            if (si !== -1 && (options.includeTypeOnlyImports || hasRuntimeImportSpecifier(tokens, tokenIndex + 1, si))) {
                 const specToken = tokens[si];
                 if (specToken) {
-                    specs ??= new Set<string>();
-                    specs.add(decodeStringToken(source, specToken.start, specToken.end));
+                    requests.push({
+                        specifier: decodeStringToken(source, specToken.start, specToken.end),
+                        operation: ModuleOperation.StaticImport,
+                        specifierStart: specToken.start,
+                        specifierEnd: specToken.end,
+                    });
                 }
             }
             continue;
         }
         if (tok.type === tt._export) {
             // `export type { X } from '...'` / `export type * from '...'` — type-only, skip.
-            const next = tokens[i + 1];
+            const next = tokens[tokenIndex + 1];
             if (next && next.type === tt.name && next.contextualKeyword === ContextualKeyword._type) continue;
-            const si = findFromString(tokens, i + 1);
-            if (si !== -1 && hasRuntimeExportSpecifier(tokens, i + 1, si)) {
+            const si = findFromString(tokens, tokenIndex + 1);
+            if (si !== -1 && hasRuntimeExportSpecifier(tokens, tokenIndex + 1, si)) {
                 const specToken = tokens[si];
                 if (specToken) {
-                    specs ??= new Set<string>();
-                    specs.add(decodeStringToken(source, specToken.start, specToken.end));
+                    requests.push({
+                        specifier: decodeStringToken(source, specToken.start, specToken.end),
+                        operation: ModuleOperation.StaticImport,
+                        specifierStart: specToken.start,
+                        specifierEnd: specToken.end,
+                    });
                 }
             }
             continue;
         }
-        const parenToken = tokens[i + 1];
+        const parenToken = tokens[tokenIndex + 1];
         if (tok.type === tt.name &&
             tok.identifierRole === IdentifierRole.Access &&
             isRequireToken(source, tok.start, tok.end) &&
-            !isShadowedRequire(i, requireShadowScopes) &&
+            !isShadowedRequire(tokenIndex, requireShadowScopes) &&
             parenToken && parenToken.type === tt.parenL)
         {
-            const spec = callSpecifierAt(tokens, source, i + 1);
-            if (spec !== null) {
-                specs ??= new Set<string>();
-                specs.add(spec);
-            }
+            const request = callImportRequestAt(tokens, source, tokenIndex + 1, ModuleOperation.Require);
+            if (request !== null) requests.push(request);
         }
     }
-    return specs ? [...specs] : [];
+    return requests;
 }
 
 /** Skip whitespace and // or /* *\/ comments starting at idx. */
@@ -522,17 +541,27 @@ function staticTemplateSpec(tokens: Tokens, source: string, start: number): numb
 }
 
 /**
- * Specifier of a call whose `(` is at `parenIndex`, or null when not static.
+ * Request for a call whose `(` is at `parenIndex`, or null when not static.
  * Accepts a string literal or a no-substitution template, then `)` or `,`
  * (a second argument is import()'s attributes bag / a require() shim's).
  */
-function callSpecifierAt(tokens: Tokens, source: string, parenIndex: number): string | null {
+function callImportRequestAt(
+    tokens: Tokens,
+    source: string,
+    parenIndex: number,
+    operation: ModuleOperation,
+): ImportRequest | null {
     if (tokens[parenIndex]?.type !== tt.parenL) return null;
     const specToken = tokens[parenIndex + 1];
     const afterSpec = tokens[parenIndex + 2];
     if (specToken && specToken.type === tt.string &&
         afterSpec && (afterSpec.type === tt.parenR || afterSpec.type === tt.comma)) {
-        return decodeStringToken(source, specToken.start, specToken.end);
+        return {
+            specifier: decodeStringToken(source, specToken.start, specToken.end),
+            operation,
+            specifierStart: specToken.start,
+            specifierEnd: specToken.end,
+        };
     }
     // import(`./a.js`): no-substitution template is as static as a string.
     // Tokens are ` template ` — a substitution puts ${ after the template, so
@@ -540,20 +569,25 @@ function callSpecifierAt(tokens: Tokens, source: string, parenIndex: number): st
     const spec = staticTemplateSpec(tokens, source, parenIndex + 1);
     if (spec === -1) return null;
     const tok = tokens[spec]!;
-    return source.slice(tok.start, tok.end);
+    return {
+        specifier: source.slice(tok.start, tok.end),
+        operation,
+        specifierStart: tokens[spec - 1]!.start,
+        specifierEnd: tokens[spec + 1]!.end,
+    };
 }
 
 /**
  * `import x = require('y')` — TS import-equals. `start` is the token after
  * `import`. Sucrase does not give that `require` IdentifierRole.Access, so the
- * generic require branch cannot see it. Returns the specifier, or null.
+ * generic require branch cannot see it. Returns the request, or null.
  */
-function importEqualsRequireSpec(tokens: Tokens, source: string, start: number): string | null {
+function importEqualsRequireRequest(tokens: Tokens, source: string, start: number): ImportRequest | null {
     if (tokens[start]?.type !== tt.name) return null;
     if (tokens[start + 1]?.type !== tt.eq) return null;
     const req = tokens[start + 2];
     if (!req || req.type !== tt.name || !isRequireToken(source, req.start, req.end)) return null;
-    return callSpecifierAt(tokens, source, start + 3);
+    return callImportRequestAt(tokens, source, start + 3, ModuleOperation.Require);
 }
 
 function findFromString(

@@ -10,6 +10,8 @@ export {
     runParseWorker,
 } from '../parse';
 export { ImportScanner } from '../import-scanner';
+export { extractImportRequests } from '../scan';
+export { ModuleOperation } from '../types';
 export { fatal, formatError, err, ErrorKind, TransformError, isErrorKind, isResolutionMiss, codeForKind, setErrorCode } from '../errors';
 export {
     log, errMsg, fmtBytes, uname, isWindows, stripJsonc,
@@ -43,7 +45,7 @@ export {
 export type { VirtualFileStore } from '../utils';
 export { isFileBackedPath } from '../source/cache';
 export type {
-    ModuleInfo, ModuleFormat, FileKind,
+    ModuleInfo, ModuleFormat, FileKind, ImportRequest,
     ConfigOptions, RuntimeConfig, PackageJson,
     NodeBuiltinResolver, NodeModulesMode,
 } from '../types';
