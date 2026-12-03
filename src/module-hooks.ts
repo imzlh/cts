@@ -63,8 +63,9 @@ export function hasModuleLoadHooks(): boolean {
 }
 
 /** Snapshot the chain before invoking hooks; newest registration runs first. */
-function runModuleHooks<Context, Result>(
+function runModuleHooks<Context, Result extends { shortCircuit?: boolean }>(
     select: (registration: SynchronousModuleHooks) => ModuleHook<Context, Result> | undefined,
+    operation: 'resolve' | 'load',
     specifier: string,
     context: Context,
     terminal: (specifier: string, context: Context) => Result,
@@ -81,7 +82,18 @@ function runModuleHooks<Context, Result>(
         const downstream = next;
         next = (nextSpecifier, nextContext) => {
             const current = nextContext ?? context;
-            return hook(nextSpecifier, current, (specifier, context) => downstream(specifier, context ?? current));
+            let continued = false;
+            const result = hook(nextSpecifier, current, (specifier, context) => {
+                continued = true;
+                return downstream(specifier, context ?? current);
+            });
+            if (!continued && result?.shortCircuit !== true) {
+                throw Object.assign(
+                    new TypeError(`Module ${operation} hook must call next() or return shortCircuit: true`),
+                    { code: 'ERR_INVALID_RETURN_PROPERTY_VALUE' },
+                );
+            }
+            return result;
         };
     }
     return next(specifier, context);
@@ -92,7 +104,7 @@ export function runModuleResolveHooks(
     context: ModuleResolveContext,
     terminal: (specifier: string, context: ModuleResolveContext) => ModuleResolveResult,
 ): ModuleResolveResult {
-    return runModuleHooks((registration) => registration.resolve, specifier, context, terminal);
+    return runModuleHooks((registration) => registration.resolve, 'resolve', specifier, context, terminal);
 }
 
 export function runModuleLoadHooks(
@@ -100,5 +112,5 @@ export function runModuleLoadHooks(
     context: ModuleLoadContext,
     terminal: (url: string, context: ModuleLoadContext) => ModuleLoadResult,
 ): ModuleLoadResult {
-    return runModuleHooks((registration) => registration.load, url, context, terminal);
+    return runModuleHooks((registration) => registration.load, 'load', url, context, terminal);
 }
