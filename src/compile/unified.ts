@@ -92,7 +92,12 @@ interface PrefetchedModule {
     readonly requests: readonly ImportRequest[];
     readonly children: ReadonlyMap<number, SourceLocation>;
     readonly deferred: ReadonlySet<number>;
-    readonly staticError?: { readonly reason: unknown };
+}
+
+interface ArtifactFallbackContext {
+    readonly prepared: Map<string, PrefetchedModule>;
+    readonly parentsByChild: Map<string, Set<string>>;
+    currentLocation: string;
 }
 
 interface DeferredResolution {
@@ -285,14 +290,16 @@ export class UnifiedCompiler {
         if (pending) return pending;
 
         const build = Promise.resolve().then(async () => {
-            try {
-                const prepared = await this.prefetchAsync(location, true);
-                return await this.enqueueBuild(() => this.commitPreparedAsync(location, prepared, true));
-            } catch (error) {
-                if (!(error instanceof ArtifactRestoreError)) throw error;
-                const prepared = await this.prefetchAsync(location, false);
-                return this.enqueueBuild(() => this.commitPreparedAsync(location, prepared, false));
+            const prepared = await this.prefetchArtifactsAsync(location);
+            if (prepared) {
+                try {
+                    return await this.enqueueBuild(() => this.commitPreparedAsync(location, prepared, true));
+                } catch (error) {
+                    if (!(error instanceof ArtifactRestoreError)) throw error;
+                }
             }
+            const sourcePrepared = await this.prefetchAsync(location, false);
+            return this.enqueueBuild(() => this.commitPreparedAsync(location, sourcePrepared, false));
         }).finally(() => {
             if (this.asyncBuilds.get(location.specPath) === build) this.asyncBuilds.delete(location.specPath);
         });
@@ -314,26 +321,6 @@ export class UnifiedCompiler {
         this.assertActive();
         const committed = this.options.graph.get(location.specPath);
         if (committed) return committed;
-        let staticError: unknown;
-        let hasStaticError = false;
-        for (const module of prepared.values()) {
-            if (!module.staticError) continue;
-            if (this.options.graph.get(module.location.specPath)) continue;
-            if (module.artifact) {
-                this.validateArtifactRequests(
-                    module.location,
-                    module.snapshot,
-                    module.artifact,
-                    module.requests,
-                    module.cacheKey!,
-                );
-            }
-            if (!hasStaticError) {
-                staticError = module.staticError.reason;
-                hasStaticError = true;
-            }
-        }
-        if (hasStaticError) throw staticError;
         const context = this.newBuildContext(prepared, useArtifacts);
         let root: ModuleRecord;
         let published: readonly ModuleRecord[];
@@ -372,8 +359,30 @@ export class UnifiedCompiler {
         };
     }
 
-    private async prefetchAsync(root: SourceLocation, useArtifacts: boolean): Promise<ReadonlyMap<string, PrefetchedModule>> {
-        const prepared = new Map<string, PrefetchedModule>();
+    private async prefetchArtifactsAsync(root: SourceLocation): Promise<ReadonlyMap<string, PrefetchedModule> | undefined> {
+        const fallback: ArtifactFallbackContext = {
+            prepared: new Map(),
+            parentsByChild: new Map(),
+            currentLocation: root.specPath,
+        };
+        try {
+            return await this.prefetchAsync(root, true, fallback);
+        } catch (error) {
+            try {
+                if (await this.enqueueBuild(() => this.validateArtifactAncestors(fallback))) return undefined;
+            } catch (validationError) {
+                if (validationError instanceof ArtifactRestoreError) return undefined;
+            }
+            throw error;
+        }
+    }
+
+    private async prefetchAsync(
+        root: SourceLocation,
+        useArtifacts: boolean,
+        fallback?: ArtifactFallbackContext,
+    ): Promise<ReadonlyMap<string, PrefetchedModule>> {
+        const prepared = fallback?.prepared ?? new Map<string, PrefetchedModule>();
         const queued = new Set<string>();
         const queue = [root];
         queued.add(root.specPath);
@@ -383,17 +392,20 @@ export class UnifiedCompiler {
             const location = queue.shift()!;
             if (this.options.graph.get(location.specPath)) continue;
 
+            if (fallback) fallback.currentLocation = location.specPath;
             const snapshot = await this.options.loader.load(location);
             this.assertActive();
             this.assertSnapshot(location, snapshot);
             const cacheKey = this.artifactKey(location, snapshot);
             const artifact = useArtifacts && cacheKey ? this.options.artifactCache?.load(cacheKey) : undefined;
             const source = artifact ? undefined : this.prepareSource(location, snapshot);
-            this.assertActive();
             const requests = artifact?.requests ?? this.scanRequests(location, source!);
+            this.assertActive();
             const children = new Map<number, SourceLocation>();
             const deferred = new Set<number>();
-            let staticError: { readonly reason: unknown } | undefined;
+            prepared.set(location.specPath, {
+                location, snapshot, source, artifact, cacheKey, requests, children, deferred,
+            });
             const resolutions = await Promise.allSettled(requests.map(request =>
                 this.isUnknownRequest(request)
                     ? Promise.resolve(null)
@@ -409,15 +421,10 @@ export class UnifiedCompiler {
             this.assertActive();
 
             for (let ordinal = 0; ordinal < resolutions.length; ordinal++) {
-                if (staticError) break;
                 const resolution = resolutions[ordinal]!;
                 const request = requests[ordinal]!;
                 if (resolution.status === 'rejected') {
-                    if (request.operation === ModuleOperation.StaticImport) {
-                        if (!artifact) throw resolution.reason;
-                        staticError ??= { reason: resolution.reason };
-                        break;
-                    }
+                    if (request.operation === ModuleOperation.StaticImport) throw resolution.reason;
                     deferred.add(ordinal);
                     continue;
                 }
@@ -425,18 +432,39 @@ export class UnifiedCompiler {
                 if (!child) continue;
                 children.set(ordinal, child);
                 if (request.operation !== ModuleOperation.StaticImport) continue;
+                if (fallback) {
+                    let parents = fallback.parentsByChild.get(child.specPath);
+                    if (!parents) fallback.parentsByChild.set(child.specPath, parents = new Set());
+                    parents.add(location.specPath);
+                }
                 if (!queued.has(child.specPath) && !this.options.graph.get(child.specPath)) {
                     queued.add(child.specPath);
                     queue.push(child);
                 }
             }
-            prepared.set(location.specPath, {
-                location, snapshot, source, artifact, cacheKey, requests, children, deferred,
-                ...(staticError === undefined ? {} : { staticError }),
-            });
-            if (staticError) break;
         }
         return prepared;
+    }
+
+    private validateArtifactAncestors(fallback: ArtifactFallbackContext): boolean {
+        this.assertActive();
+        const pending = [fallback.currentLocation];
+        const visited = new Set<string>();
+        let published = false;
+        while (pending.length > 0) {
+            const specPath = pending.pop()!;
+            if (visited.has(specPath)) continue;
+            visited.add(specPath);
+            if (this.options.graph.get(specPath)) published = true;
+            const module = fallback.prepared.get(specPath);
+            if (module?.artifact) {
+                if (!this.options.graph.get(specPath)) this.validateArtifactRequests(
+                    module.location, module.snapshot, module.artifact, module.requests, module.cacheKey!,
+                );
+            }
+            for (const parent of fallback.parentsByChild.get(specPath) ?? []) pending.push(parent);
+        }
+        return published;
     }
 
     private releaseReservations(context: BuildContext): void {
