@@ -1,0 +1,77 @@
+import type { PayloadKind } from '../model/module';
+import type { ModuleOperation } from '../types';
+
+export enum SourceCacheMode {
+    None = 0,
+    Runtime = 1,
+    Persistent = 2,
+}
+
+export interface SourceLocation {
+    readonly specPath: string;
+    readonly payloadKind: PayloadKind;
+    readonly localPath?: string;
+    readonly lang?: string;
+}
+
+export interface ModuleRequire {
+    (specifier: string): unknown;
+    resolve(specifier: string): string;
+}
+
+export interface ModuleHostOptions {
+    readonly createRequire?: (
+        location: SourceLocation,
+        rawRequire: ModuleRequire,
+    ) => ModuleRequire;
+}
+
+export interface SourceRequest {
+    readonly specifier: string;
+    readonly parent: string;
+    readonly operation: ModuleOperation;
+    readonly attributes: Readonly<Record<string, string>>;
+    readonly conditions: readonly string[];
+}
+
+export interface SourceResolveOptions {
+    readonly operation?: ModuleOperation;
+    readonly attributes?: Readonly<Record<string, string>>;
+    readonly conditions?: readonly string[];
+}
+
+export interface SourceSnapshot {
+    readonly source: string | Uint8Array | ArrayBuffer;
+    readonly descriptor: {
+        readonly payloadKind: PayloadKind;
+        readonly sourceDigest: string;
+        readonly lang?: string;
+    };
+    readonly cacheMode: SourceCacheMode;
+}
+
+export interface SourceProvider {
+    resolve?(request: SourceRequest): SourceLocation | null;
+    load?(location: SourceLocation): SourceSnapshot;
+    loadAsync?(location: SourceLocation): Promise<SourceSnapshot>;
+}
+
+export interface TransformInput {
+    readonly source: string | Uint8Array;
+    readonly sourceMap?: string | Uint8Array | object;
+}
+
+export type TransformHook = (
+    input: TransformInput,
+    location: SourceLocation,
+    next: (input?: TransformInput) => TransformInput,
+) => TransformInput;
+
+export interface SourceLoader {
+    readonly cacheKey?: string;
+    resolve(specifier: string, parent: string, options?: SourceResolveOptions): SourceLocation;
+    resolveAsync(specifier: string, parent: string, options?: SourceResolveOptions): Promise<SourceLocation>;
+    loadSync(location: SourceLocation): SourceSnapshot;
+    load(location: SourceLocation): Promise<SourceSnapshot>;
+    transform(input: TransformInput, location: SourceLocation): TransformInput;
+}

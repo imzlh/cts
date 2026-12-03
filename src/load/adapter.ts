@@ -1,0 +1,384 @@
+import { MODULE_CONDITIONS_ATTRIBUTE, ModuleOperation, moduleRef, moduleViewRef, type FileKind, type ModuleInfo } from '../types';
+import { PayloadKind, sameAttributes } from '../model/module';
+import { ModuleResolver } from '../resolve/index';
+import { readBytes } from '../utils/io';
+import { getMemoryFile } from '../utils/memfs';
+import { fileUrlToPath, isAbsolute, schemeId, toFileUrl } from '../utils/path';
+import { URL } from '../utils/url';
+import { LoaderExtensions, sourceRequest } from '../extensions/registry';
+import { sourceLocationUrl as locationUrl } from './location';
+import {
+    hasModuleLoadHooks,
+    hasModuleResolveHooks,
+    runModuleLoadHooks,
+    runModuleResolveHooks,
+    type ModuleLoadContext,
+    type ModuleResolveContext,
+    type ModuleResolveResult,
+} from '../module-hooks';
+import {
+    SourceCacheMode,
+    type SourceLoader,
+    type SourceLocation,
+    type SourceRequest,
+    type SourceResolveOptions,
+    type SourceSnapshot,
+    type TransformInput,
+} from './providers';
+
+const asyncfs = import.meta.use('asyncfs');
+const crypto = import.meta.use('crypto');
+const engine = import.meta.use('engine');
+const RESOLVER_SCHEMES = new Set(['http', 'https', 'npm', 'jsr', 'node', 'data', 'blob', 'pack', 'ctsview', 'bun']);
+
+function urlSuffix(url: string): string {
+    const query = url.indexOf('?');
+    const hash = url.indexOf('#');
+    const start = query === -1 ? hash : hash === -1 ? query : Math.min(query, hash);
+    return start === -1 ? '' : url.slice(start);
+}
+
+function payloadKind(fileKind: FileKind): PayloadKind {
+    switch (fileKind) {
+        case 'source': return PayloadKind.JavaScript;
+        case 'json': return PayloadKind.Json;
+        case 'wasm': return PayloadKind.Wasm;
+        case 'text': return PayloadKind.Text;
+        default: return PayloadKind.Bytes;
+    }
+}
+
+function digest(source: string | Uint8Array | ArrayBuffer): string {
+    const bytes = typeof source === 'string'
+        ? engine.encodeString(source)
+        : source instanceof Uint8Array ? source : new Uint8Array(source);
+    return crypto.hexEncode(crypto.sha256(bytes));
+}
+
+function requestAttributes(request: SourceRequest): Record<string, unknown> {
+    return {
+        ...request.attributes,
+        operation: request.operation,
+        [MODULE_CONDITIONS_ATTRIBUTE]: [...request.conditions],
+    };
+}
+
+function requestConditions(options: SourceResolveOptions | undefined, extensions: LoaderExtensions): readonly string[] {
+    const conditions = new Set(options?.conditions ?? []);
+    for (const condition of extensions.activeConditions) conditions.add(condition);
+    return [...conditions];
+}
+
+function requestOf(
+    specifier: string,
+    parent: string,
+    options: SourceResolveOptions | undefined,
+    resolver: ModuleResolver,
+    extensions: LoaderExtensions,
+): SourceRequest {
+    const operation = options?.operation ?? ModuleOperation.StaticImport;
+    const attributes = {
+        ...(options?.attributes ?? {}),
+        operation,
+        [MODULE_CONDITIONS_ATTRIBUTE]: requestConditions(options, extensions),
+    };
+    const conditions = resolver.profileForRequest(attributes).conditions;
+    return sourceRequest(specifier, parent, operation, options?.attributes ?? {}, conditions);
+}
+
+function locationOf(info: ModuleInfo): SourceLocation {
+    return Object.freeze({
+        specPath: moduleRef(info),
+        payloadKind: payloadKind(info.fileKind),
+        localPath: info.localPath,
+        ...(info.lang === undefined ? {} : { lang: info.lang }),
+    });
+}
+
+function payloadHint(format: string | null | undefined): PayloadKind | undefined {
+    switch (format) {
+        case 'module':
+        case 'commonjs':
+        case 'javascript':
+        case 'module-typescript':
+        case 'commonjs-typescript': return PayloadKind.JavaScript;
+        case 'json': return PayloadKind.Json;
+        case 'wasm': return PayloadKind.Wasm;
+        case 'text': return PayloadKind.Text;
+        case 'binary':
+        case 'bytes': return PayloadKind.Bytes;
+        default: return undefined;
+    }
+}
+
+function hookFormat(kind: PayloadKind): string {
+    switch (kind) {
+        case PayloadKind.Json: return 'json';
+        case PayloadKind.Wasm: return 'wasm';
+        case PayloadKind.Text: return 'text';
+        case PayloadKind.Bytes: return 'bytes';
+        default: return 'module';
+    }
+}
+
+/** Bridges the legacy resolver/file cache to the v4 source-provider contract. */
+export class ResolverSourceLoader implements SourceLoader {
+    private readonly loadContexts = new Map<string, ModuleLoadContext>();
+    private readonly locations = new Map<string, SourceLocation>();
+    private readonly views = new Map<string, SourceLocation>();
+
+    constructor(
+        private readonly resolver: ModuleResolver,
+        readonly extensions: LoaderExtensions = new LoaderExtensions(),
+    ) {}
+
+    get cacheKey(): string | undefined {
+        return this.extensions.cacheEpoch === 0 && !hasModuleResolveHooks() && !hasModuleLoadHooks()
+            ? 'cts-resolver-v4'
+            : undefined;
+    }
+
+    resolve(specifier: string, parent: string, options?: SourceResolveOptions): SourceLocation {
+        const request = requestOf(specifier, parent, options, this.resolver, this.extensions);
+        return hasModuleResolveHooks() && !this.isPacked(parent)
+            ? this.resolveWithHooks(request)
+            : this.remember(this.resolveBase(request), request);
+    }
+
+    resolveForInspection(specifier: string, parent: string, options?: SourceResolveOptions): SourceLocation {
+        const request = requestOf(specifier, parent, options, this.resolver, this.extensions);
+        return hasModuleResolveHooks() && !this.isPacked(parent)
+            ? this.resolveWithHooks(request, true) : this.resolveBase(request, true);
+    }
+
+    async resolveAsync(specifier: string, parent: string, options?: SourceResolveOptions): Promise<SourceLocation> {
+        const request = requestOf(specifier, parent, options, this.resolver, this.extensions);
+        if (hasModuleResolveHooks() && !this.isPacked(parent)) return this.resolveWithHooks(request);
+        const baseRequest = this.baseRequest(request);
+        const location = await this.extensions.resolveAsync(baseRequest, current => this.resolver.resolveAsync(
+            current.specifier, current.parent, requestAttributes(current),
+        ).then(locationOf));
+        return this.remember(location, request);
+    }
+
+    loadSync(location: SourceLocation): SourceSnapshot {
+        return hasModuleLoadHooks() && !this.isPacked(location.specPath)
+            ? this.loadWithHooks(location) : this.loadBase(location);
+    }
+
+    async load(location: SourceLocation): Promise<SourceSnapshot> {
+        if (hasModuleLoadHooks() && !this.isPacked(location.specPath)) return this.loadWithHooks(location);
+        const sourceLocation = this.views.get(location.specPath) ?? location;
+        const snapshot = await this.extensions.load(sourceLocation, () => this.readAsync(sourceLocation));
+        return this.snapshotFor(location, snapshot);
+    }
+
+    transform(input: TransformInput, location: SourceLocation): TransformInput {
+        const sourceLocation = this.views.get(location.specPath) ?? location;
+        return this.extensions.transform(input, sourceLocation, current => current);
+    }
+
+    private resolveBase(request: SourceRequest, inspect = false): SourceLocation {
+        return this.extensions.resolve(this.baseRequest(request), current => locationOf(inspect
+            ? this.resolver.resolveForInspection(current.specifier, current.parent, requestAttributes(current))
+            : this.resolver.resolve(current.specifier, current.parent, requestAttributes(current))));
+    }
+
+    private baseRequest(request: SourceRequest): SourceRequest {
+        const parent = this.views.get(request.parent);
+        return parent === undefined ? request : sourceRequest(
+            request.specifier, parent.specPath, request.operation, request.attributes, request.conditions,
+        );
+    }
+
+    private isPacked(specPath: string): boolean {
+        const location = this.views.get(specPath) ?? this.locations.get(specPath);
+        const ref = location?.specPath ?? specPath;
+        return ref.startsWith('pack:') || location?.localPath?.startsWith('pack:') === true;
+    }
+
+    private resolveWithHooks(request: SourceRequest, inspect = false): SourceLocation {
+        const parent = this.views.get(request.parent) ?? this.locations.get(request.parent) ??
+            locationOf(this.resolver.getInfo(request.parent));
+        const parentURL = locationUrl(parent);
+        const context: ModuleResolveContext = {
+            parentURL,
+            conditions: [...request.conditions],
+            importAttributes: { ...request.attributes },
+        };
+        const terminals: Array<{ result: ModuleResolveResult; url: string; location: SourceLocation; request: SourceRequest }> = [];
+        const result = runModuleResolveHooks(request.specifier, context, (specifier, nextContext) => {
+            const attributes = this.resolver.profileForRequest(nextContext.importAttributes ?? request.attributes).attributes;
+            const current = sourceRequest(
+                specifier,
+                nextContext.parentURL === parentURL ? request.parent : nextContext.parentURL ?? request.parent,
+                request.operation,
+                attributes,
+                nextContext.conditions ?? request.conditions,
+            );
+            const location = this.resolveBase(current, inspect);
+            const terminal: ModuleResolveResult = {
+                url: locationUrl(location),
+                format: hookFormat(location.payloadKind),
+                shortCircuit: true,
+            };
+            terminals.push({ result: terminal, url: terminal.url, location, request: current });
+            return terminal;
+        });
+        if (result === null || typeof result !== 'object' || typeof Reflect.get(result, 'then') === 'function' ||
+            typeof result.url !== 'string') {
+            throw new TypeError('Module resolve hook must return a URL');
+        }
+        let terminal = terminals.find(entry => entry.result === result && entry.url === result.url);
+        if (!terminal) {
+            const matching = terminals.filter(entry => entry.url === result.url);
+            const first = matching[0];
+            if (first) {
+                if (!matching.every(entry => entry.location.specPath === first.location.specPath &&
+                    entry.location.payloadKind === first.location.payloadKind &&
+                    sameAttributes(entry.request.attributes, first.request.attributes) &&
+                    entry.request.conditions.length === first.request.conditions.length &&
+                    entry.request.conditions.every((condition, index) => condition === first.request.conditions[index]))) {
+                    throw new TypeError(`Module resolve hook returned an ambiguous URL: '${result.url}'`);
+                }
+                terminal = first;
+            }
+        }
+        if (terminal) {
+            const location = this.withPayloadHint(terminal.location, result.format);
+            return inspect ? location : this.remember(location, terminal.request);
+        }
+        const scheme = schemeId(result.url);
+        if (result.shortCircuit === true && scheme !== null && !RESOLVER_SCHEMES.has(scheme) && URL.canParse(result.url)) {
+            const localPath = scheme === 'file' ? fileUrlToPath(result.url) : undefined;
+            const base: SourceLocation = Object.freeze({
+                specPath: localPath === undefined ? result.url : localPath + urlSuffix(result.url),
+                payloadKind: PayloadKind.JavaScript,
+                ...(localPath === undefined ? {} : { localPath }),
+            });
+            const location = this.withPayloadHint(base, result.format);
+            return inspect ? location : this.remember(location, request);
+        }
+        const location = this.resolveBase(sourceRequest(
+            result.url, request.parent, request.operation, request.attributes, request.conditions,
+        ), inspect);
+        const resolved = this.withPayloadHint(location, result.format);
+        return inspect ? resolved : this.remember(resolved, request);
+    }
+
+    private withPayloadHint(location: SourceLocation, format: string | null | undefined): SourceLocation {
+        const kind = payloadHint(format);
+        if (kind === undefined) return location;
+        const lang = format === 'module-typescript' || format === 'commonjs-typescript' ? 'ts'
+            : kind === PayloadKind.JavaScript && kind !== location.payloadKind ? 'js' : location.lang;
+        if (kind === location.payloadKind) {
+            return lang === location.lang ? location : Object.freeze({ ...location, lang });
+        }
+        const fileKind: FileKind = kind === PayloadKind.JavaScript ? 'source'
+            : kind === PayloadKind.Json ? 'json'
+            : kind === PayloadKind.Wasm ? 'wasm'
+            : kind === PayloadKind.Text ? 'text' : 'binary';
+        const specPath = moduleViewRef(location.specPath, fileKind);
+        this.views.set(specPath, location);
+        return Object.freeze({ ...location, specPath, payloadKind: kind,
+            ...(lang === undefined ? {} : { lang }) });
+    }
+
+    private remember(location: SourceLocation, request: SourceRequest): SourceLocation {
+        this.locations.set(location.specPath, location);
+        if (!this.loadContexts.has(location.specPath)) {
+            this.loadContexts.set(location.specPath, {
+                conditions: [...request.conditions],
+                importAttributes: { ...request.attributes },
+            });
+        }
+        return location;
+    }
+
+    private loadBase(location: SourceLocation, missingSourceUrl?: string): SourceSnapshot {
+        const sourceLocation = this.views.get(location.specPath) ?? location;
+        const snapshot = this.extensions.loadSync(sourceLocation, () => {
+            const scheme = schemeId(sourceLocation.specPath);
+            if (missingSourceUrl !== undefined && sourceLocation.localPath === undefined &&
+                scheme !== null && !RESOLVER_SCHEMES.has(scheme)) {
+                throw new TypeError(`Module load hook must return source for '${missingSourceUrl}'`);
+            }
+            return this.readSync(sourceLocation);
+        });
+        return this.snapshotFor(location, snapshot);
+    }
+
+    private snapshotFor(location: SourceLocation, snapshot: SourceSnapshot): SourceSnapshot {
+        const lang = snapshot.descriptor.lang ?? location.lang;
+        return snapshot.descriptor.payloadKind === location.payloadKind && snapshot.descriptor.lang === lang ? snapshot : {
+            ...snapshot,
+            descriptor: { ...snapshot.descriptor, payloadKind: location.payloadKind,
+                ...(lang === undefined ? {} : { lang }) },
+        };
+    }
+
+    private loadWithHooks(location: SourceLocation): SourceSnapshot {
+        const url = locationUrl(this.views.get(location.specPath) ?? location);
+        const savedContext = this.loadContexts.get(location.specPath);
+        const context: ModuleLoadContext = {
+            ...(savedContext?.conditions === undefined ? {} : { conditions: [...savedContext.conditions] }),
+            ...(savedContext?.importAttributes === undefined ? {} : { importAttributes: { ...savedContext.importAttributes } }),
+            format: hookFormat(location.payloadKind),
+        };
+        let terminalSnapshot: SourceSnapshot | undefined;
+        const result = runModuleLoadHooks(url, context, (nextUrl, nextContext) => {
+            const target = nextUrl === url ? location : this.resolveBase(sourceRequest(
+                nextUrl, location.specPath, ModuleOperation.StaticImport,
+                this.resolver.profileForRequest(nextContext.importAttributes).attributes,
+                nextContext.conditions,
+            ));
+            const snapshot = nextUrl === url
+                ? terminalSnapshot ??= this.loadBase(target, url)
+                : this.loadBase(target);
+            return { format: hookFormat(target.payloadKind), source: snapshot.source, shortCircuit: true };
+        });
+        if (result === null || typeof result !== 'object' || typeof Reflect.get(result, 'then') === 'function') {
+            throw new TypeError(`Module load hook must return source for '${url}'`);
+        }
+        const kind = payloadHint(result.format);
+        if (kind !== undefined && kind !== location.payloadKind) {
+            throw new TypeError(`Module load hook cannot change the resolved payload kind for '${url}'`);
+        }
+        const fallback = result.source === null || result.source === undefined
+            ? terminalSnapshot ?? this.loadBase(location, url) : undefined;
+        const source = result.source ?? fallback!.source;
+        if (!(typeof source === 'string' || source instanceof Uint8Array || source instanceof ArrayBuffer)) {
+            throw new TypeError(`Module load hook must return source for '${url}'`);
+        }
+        const lang = result.format === 'module-typescript' || result.format === 'commonjs-typescript'
+            ? 'ts' : fallback?.descriptor.lang ?? terminalSnapshot?.descriptor.lang ?? location.lang;
+        return {
+            source,
+            descriptor: { payloadKind: location.payloadKind, sourceDigest: digest(source),
+                ...(lang === undefined ? {} : { lang }) },
+            cacheMode: SourceCacheMode.Runtime,
+        };
+    }
+
+    private readSync(location: SourceLocation): SourceSnapshot {
+        const localPath = location.localPath ?? location.specPath;
+        const memorySource = getMemoryFile(localPath);
+        const source = memorySource ?? readBytes(localPath);
+        return {
+            source,
+            descriptor: { payloadKind: location.payloadKind, sourceDigest: digest(source) },
+            cacheMode: memorySource === undefined ? SourceCacheMode.Persistent : SourceCacheMode.Runtime,
+        };
+    }
+
+    private async readAsync(location: SourceLocation): Promise<SourceSnapshot> {
+        const localPath = location.localPath ?? location.specPath;
+        const memorySource = getMemoryFile(localPath);
+        const source = memorySource ?? new Uint8Array(await asyncfs.readFile(localPath));
+        return {
+            source,
+            descriptor: { payloadKind: location.payloadKind, sourceDigest: digest(source) },
+            cacheMode: memorySource === undefined ? SourceCacheMode.Persistent : SourceCacheMode.Runtime,
+        };
+    }
+}
