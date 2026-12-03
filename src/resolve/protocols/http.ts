@@ -49,7 +49,7 @@ export class HttpHandler implements ProtocolHandler {
             }
             this.resolved.set(url, cachePath);
         }
-        return { specPath: url, localPath: cachePath, format: 'esm', fileKind: guessFileKind(cachePath) };
+        return { specPath: url, localPath: cachePath, fileKind: guessFileKind(cachePath) };
     }
 
     localPath(specPath: string): string {

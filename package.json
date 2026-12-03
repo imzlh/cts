@@ -1,12 +1,12 @@
 {
   "name": "cts",
-  "version": "3.4.0",
-  "description": "cts - circu.js bootstrap to provide full typescript experience",
+  "version": "4.0.0",
+  "description": "Embeddable TypeScript and JavaScript module loader for circu.js",
   "main": "main.ts",
   "type": "module",
   "scripts": {
-    "build": "esbuild main.ts --bundle --platform=node --target=es2024 --format=esm --outfile=dist.js",
-    "min-build": "esbuild main.ts --minify --bundle --platform=node --target=es2024 --format=esm --outfile=dist.min.js",
+    "build": "node scripts/build.mjs",
+    "min-build": "node scripts/build.mjs --minify",
     "bundle": "cjsc -b cjs -e dist.js",
     "type-check": "node scripts/prepare-types.mjs && tsc --noEmit"
   },

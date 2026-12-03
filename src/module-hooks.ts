@@ -18,7 +18,7 @@ export interface ModuleLoadContext {
 
 export interface ModuleLoadResult {
     format?: string | null;
-    source?: string | null;
+    source?: string | Uint8Array | ArrayBuffer | null;
     shortCircuit?: boolean;
 }
 
@@ -79,7 +79,10 @@ function runModuleHooks<Context, Result>(
         const hook = select(registration);
         if (!hook) continue;
         const downstream = next;
-        next = (nextSpecifier, nextContext) => hook(nextSpecifier, nextContext ?? context, downstream);
+        next = (nextSpecifier, nextContext) => {
+            const current = nextContext ?? context;
+            return hook(nextSpecifier, current, (specifier, context) => downstream(specifier, context ?? current));
+        };
     }
     return next(specifier, context);
 }

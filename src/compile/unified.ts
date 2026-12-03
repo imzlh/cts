@@ -1,0 +1,719 @@
+import { ModuleGraph, type ModuleGraphTransaction } from '../graph';
+import { ModuleRecord } from '../graph/record';
+import type { ModuleEvaluationResult } from '../model/module';
+import {
+    ModuleOperation,
+    type ImportRequest,
+} from '../types';
+import {
+    PayloadKind,
+    type ModuleRequest,
+    type ModuleSource,
+} from '../model/module';
+import type {
+    SourceLocation,
+    SourceLoader,
+    SourceSnapshot,
+    TransformInput,
+    ModuleHostOptions,
+} from '../load/providers';
+import { SourceCacheMode } from '../load/providers';
+import { createModuleHosts, type ModuleHosts } from './hosts';
+import { prepareWasmPayload } from './wasm-payload';
+import { Transformer } from '../source/transform';
+import type { ArtifactCache, CompiledArtifact } from '../source/artifact';
+import { ImportScanner } from '../import-scanner';
+import { tryLoadOxc } from '../oxc';
+
+const engine = import.meta.use('engine');
+const crypto = import.meta.use('crypto');
+
+const HOST_NAMES = Object.freeze([
+    'require',
+    'module',
+    'exports',
+    '__filename',
+    '__dirname',
+]);
+
+export interface UnifiedCompilerOptions extends ModuleHostOptions {
+    readonly loader: SourceLoader;
+    readonly graph: ModuleGraph;
+    readonly transformer?: Transformer;
+    readonly importScanner?: ImportScanner;
+    readonly conditions?: readonly string[];
+    readonly assertActive?: () => void;
+    readonly initializeMeta: (location: SourceLocation, meta: Record<string, unknown>) => void;
+    readonly onLinked?: (location: SourceLocation) => void;
+    readonly artifactCache?: ArtifactCache;
+    readonly transformKey?: string;
+    readonly hiddenNamespaceExports?: (location: SourceLocation) => readonly string[];
+}
+
+export class UnifiedCompilerError extends Error {
+    override readonly name = 'UnifiedCompilerError';
+
+    constructor(readonly code: string, message: string, options?: { cause?: unknown }) {
+        super(message, options);
+    }
+}
+
+interface BuildContext {
+    readonly transaction: ModuleGraphTransaction;
+    readonly records: Map<string, ModuleRecord>;
+    readonly locations: Map<string, SourceLocation>;
+    readonly reserved: Set<string>;
+    readonly prepared?: ReadonlyMap<string, PrefetchedModule>;
+    readonly useArtifacts: boolean;
+}
+
+enum BuildStepKind {
+    Load = 0,
+    Resolve = 1,
+}
+
+type BuildStep =
+    | { readonly kind: BuildStepKind.Load; readonly location: SourceLocation }
+    | { readonly kind: BuildStepKind.Resolve; readonly parent: SourceLocation; readonly request: ImportRequest };
+
+type BuildResponse = SourceSnapshot | SourceLocation | DeferredResolution;
+
+interface PreparedSource {
+    readonly source: string | Uint8Array;
+    readonly bindings?: Readonly<Record<string, unknown>>;
+}
+
+interface PrefetchedModule {
+    readonly snapshot: SourceSnapshot;
+    readonly source?: PreparedSource;
+    readonly artifact?: CompiledArtifact;
+    readonly cacheKey?: string;
+    readonly requests: readonly ImportRequest[];
+    readonly children: ReadonlyMap<number, SourceLocation>;
+    readonly deferred: ReadonlySet<number>;
+}
+
+interface DeferredResolution {
+    readonly deferred: true;
+}
+
+const DEFERRED_RESOLUTION: DeferredResolution = Object.freeze({ deferred: true });
+
+class ArtifactRestoreError extends Error {}
+
+/**
+ * The v4 source compiler. Every JavaScript source is compiled as one native
+ * module; `require` and the module result object are lexical host bindings.
+ */
+export class UnifiedCompiler {
+    private readonly transformer: Transformer;
+    private readonly importScanner: ImportScanner;
+    private readonly conditions: readonly string[];
+    private readonly asyncBuilds = new Map<string, Promise<ModuleRecord>>();
+    private readonly preparing = new Set<string>();
+    private readonly hosts = new WeakMap<ModuleRecord, ModuleHosts['module']>();
+    private asyncBuildQueue: Promise<void> = Promise.resolve();
+
+    constructor(private readonly options: UnifiedCompilerOptions) {
+        const oxc = options.importScanner === undefined || options.transformer === undefined
+            ? tryLoadOxc() : null;
+        this.transformer = options.transformer ?? new Transformer({ sourceMaps: true });
+        if (options.transformer === undefined && oxc) this.transformer.setOxc(oxc);
+        this.importScanner = options.importScanner ?? new ImportScanner(oxc);
+        this.conditions = Object.freeze([...(options.conditions ?? [])]);
+    }
+
+    load(location: SourceLocation): CModuleEngine.Module {
+        this.assertActive();
+        const record = this.build(location);
+        return this.options.graph.module(record);
+    }
+
+    prepare(location: SourceLocation): void {
+        this.assertActive();
+        if (this.options.graph.get(location.specPath)) return;
+        const snapshot = this.options.loader.loadSync(location);
+        this.prepareArtifact(location, snapshot);
+    }
+
+    async prepareAsync(location: SourceLocation): Promise<void> {
+        this.assertActive();
+        if (this.options.graph.get(location.specPath)) return;
+        const snapshot = await this.options.loader.load(location);
+        await this.enqueueBuild(() => this.prepareArtifact(location, snapshot));
+    }
+
+    private prepareArtifact(location: SourceLocation, snapshot: SourceSnapshot): void {
+        this.assertActive();
+        this.assertSnapshot(location, snapshot);
+        if (this.options.graph.get(location.specPath)) return;
+        const cacheKey = this.artifactKey(location, snapshot);
+        const artifact = cacheKey ? this.options.artifactCache?.load(cacheKey) : undefined;
+        try {
+            this.prepareArtifactOnce(location, snapshot, cacheKey, artifact);
+        } catch (error) {
+            if (!(error instanceof ArtifactRestoreError)) throw error;
+            this.options.artifactCache?.invalidate(cacheKey!);
+            this.prepareArtifactOnce(location, snapshot, cacheKey);
+        }
+    }
+
+    private prepareArtifactOnce(
+        location: SourceLocation,
+        snapshot: SourceSnapshot,
+        cacheKey: string | undefined,
+        artifact?: CompiledArtifact,
+    ): void {
+        const source = artifact ? undefined : this.prepareSource(location, snapshot);
+        const requests = artifact?.requests ?? this.scanRequests(location, source!);
+        const hostNames = source?.bindings === undefined ? HOST_NAMES : [...HOST_NAMES, ...Object.keys(source.bindings)];
+        const transaction = this.options.graph.begin();
+        try {
+            let record: ModuleRecord;
+            try {
+                record = transaction.prepare(
+                    { specPath: location.specPath },
+                    { source: source?.source ?? snapshot.source, descriptor: snapshot.descriptor },
+                    { hostNames, bytecode: artifact?.bytecode },
+                );
+            } catch (error) {
+                if (!artifact) throw error;
+                throw new ArtifactRestoreError(`Cannot restore '${location.specPath}'`, { cause: error });
+            }
+            try {
+                this.validateNativeRequests(record, requests);
+            } catch (error) {
+                if (!artifact) throw error;
+                throw new ArtifactRestoreError(`Cannot restore '${location.specPath}'`, { cause: error });
+            }
+            if (artifact?.sourceMap) this.transformer.restoreSourceMap(location.specPath, artifact.sourceMap);
+            const sourceMap = this.transformer.takeSourceMap(location.specPath);
+            if (!artifact && cacheKey) {
+                this.options.artifactCache?.store(cacheKey, {
+                    bytecode: transaction.dump(record), requests, sourceMap,
+                });
+            }
+        } finally {
+            transaction.rollback();
+        }
+    }
+
+    async evaluate(location: SourceLocation): Promise<Record<string, unknown>> {
+        const result = await this.evaluateResult(location);
+        return result.namespace;
+    }
+
+    async evaluateResult(location: SourceLocation): Promise<ModuleEvaluationResult> {
+        this.assertActive();
+        const record = await this.buildAsync(location);
+        this.assertActive();
+        return this.options.graph.evaluate(record);
+    }
+
+    require(specifier: string, parent: string): unknown {
+        const location = this.options.loader.resolve(specifier, parent, {
+            operation: ModuleOperation.Require,
+            conditions: this.conditions,
+        });
+        return this.requireLocation(location);
+    }
+
+    requireLocation(location: SourceLocation): unknown {
+        this.assertActive();
+        const record = this.ensure(location);
+        return this.options.graph.requireSync(record);
+    }
+
+    getModule(specPath: string): ModuleHosts['module'] | undefined {
+        this.assertActive();
+        const record = this.options.graph.get(specPath);
+        return record ? this.hosts.get(record) : undefined;
+    }
+
+    import(specifier: string, parent: string): Promise<Record<string, unknown>> {
+        this.assertActive();
+        return this.options.loader.resolveAsync(specifier, parent, {
+            operation: ModuleOperation.DynamicImport,
+            conditions: this.conditions,
+        }).then(location => this.importLocation(location));
+    }
+
+    importLocation(location: SourceLocation): Promise<Record<string, unknown>> {
+        return this.evaluate(location);
+    }
+
+    private build(location: SourceLocation): ModuleRecord {
+        try {
+            return this.buildOnce(location, true);
+        } catch (error) {
+            if (!(error instanceof ArtifactRestoreError)) throw error;
+            return this.buildOnce(location, false);
+        }
+    }
+
+    private buildOnce(location: SourceLocation, useArtifacts: boolean): ModuleRecord {
+        this.assertActive();
+        const existing = this.options.graph.get(location.specPath);
+        if (existing) return existing;
+        if (this.asyncBuilds.has(location.specPath)) throw this.modulePreparingError(location);
+
+        const context = this.newBuildContext(undefined, useArtifacts);
+        let root: ModuleRecord;
+        let published: readonly ModuleRecord[];
+        try {
+            root = this.driveSync(this.stage(location, context));
+            this.assertActive();
+            published = context.transaction.commit();
+        } catch (error) {
+            context.transaction.rollback();
+            throw error;
+        } finally {
+            this.releaseReservations(context);
+        }
+        this.notifyLinked(context, published);
+        return root;
+    }
+
+    private buildAsync(location: SourceLocation): Promise<ModuleRecord> {
+        this.assertActive();
+        const existing = this.options.graph.get(location.specPath);
+        if (existing) return Promise.resolve(existing);
+        const pending = this.asyncBuilds.get(location.specPath);
+        if (pending) return pending;
+
+        const build = Promise.resolve().then(async () => {
+            try {
+                const prepared = await this.prefetchAsync(location, true);
+                return await this.enqueueBuild(() => this.commitPreparedAsync(location, prepared, true));
+            } catch (error) {
+                if (!(error instanceof ArtifactRestoreError)) throw error;
+                const prepared = await this.prefetchAsync(location, false);
+                return this.enqueueBuild(() => this.commitPreparedAsync(location, prepared, false));
+            }
+        }).finally(() => {
+            if (this.asyncBuilds.get(location.specPath) === build) this.asyncBuilds.delete(location.specPath);
+        });
+        this.asyncBuilds.set(location.specPath, build);
+        return build;
+    }
+
+    private enqueueBuild<T>(callback: () => T): Promise<T> {
+        const build = this.asyncBuildQueue.then(callback);
+        this.asyncBuildQueue = build.then(() => undefined, () => undefined);
+        return build;
+    }
+
+    private commitPreparedAsync(
+        location: SourceLocation,
+        prepared: ReadonlyMap<string, PrefetchedModule>,
+        useArtifacts: boolean,
+    ): ModuleRecord {
+        this.assertActive();
+        const committed = this.options.graph.get(location.specPath);
+        if (committed) return committed;
+        const context = this.newBuildContext(prepared, useArtifacts);
+        let root: ModuleRecord;
+        let published: readonly ModuleRecord[];
+        try {
+            root = this.driveSync(this.stage(location, context));
+            this.assertActive();
+            published = context.transaction.commit();
+        } catch (error) {
+            context.transaction.rollback();
+            throw error;
+        } finally {
+            this.releaseReservations(context);
+        }
+        this.notifyLinked(context, published);
+        return root;
+    }
+
+    private modulePreparingError(location: SourceLocation): UnifiedCompilerError {
+        return new UnifiedCompilerError(
+            'ERR_MODULE_PREPARING',
+            `Module '${location.specPath}' is already being prepared`,
+        );
+    }
+
+    private newBuildContext(
+        prepared: ReadonlyMap<string, PrefetchedModule> | undefined,
+        useArtifacts: boolean,
+    ): BuildContext {
+        return {
+            transaction: this.options.graph.begin(),
+            records: new Map(),
+            locations: new Map(),
+            reserved: new Set(),
+            useArtifacts,
+            ...(prepared === undefined ? {} : { prepared }),
+        };
+    }
+
+    private async prefetchAsync(root: SourceLocation, useArtifacts: boolean): Promise<ReadonlyMap<string, PrefetchedModule>> {
+        const prepared = new Map<string, PrefetchedModule>();
+        const queued = new Set<string>();
+        const queue = [root];
+        queued.add(root.specPath);
+
+        while (queue.length > 0) {
+            this.assertActive();
+            const location = queue.shift()!;
+            if (this.options.graph.get(location.specPath)) continue;
+
+            const snapshot = await this.options.loader.load(location);
+            this.assertActive();
+            this.assertSnapshot(location, snapshot);
+            const cacheKey = this.artifactKey(location, snapshot);
+            const artifact = useArtifacts && cacheKey ? this.options.artifactCache?.load(cacheKey) : undefined;
+            const source = artifact ? undefined : this.prepareSource(location, snapshot);
+            this.assertActive();
+            const requests = artifact?.requests ?? this.scanRequests(location, source!);
+            const children = new Map<number, SourceLocation>();
+            const deferred = new Set<number>();
+            const resolutions = await Promise.allSettled(requests.map(request =>
+                this.isUnknownRequest(request)
+                    ? Promise.resolve(null)
+                    : Promise.resolve().then(() => this.options.loader.resolveAsync(
+                            this.requestSpecifier(location, request),
+                            location.specPath,
+                            {
+                                operation: request.operation,
+                                attributes: request.attributes,
+                                conditions: this.conditions,
+                            },
+                        ))));
+            this.assertActive();
+
+            for (let ordinal = 0; ordinal < resolutions.length; ordinal++) {
+                const resolution = resolutions[ordinal]!;
+                const request = requests[ordinal]!;
+                if (resolution.status === 'rejected') {
+                    if (request.operation === ModuleOperation.StaticImport) throw resolution.reason;
+                    deferred.add(ordinal);
+                    continue;
+                }
+                const child = resolution.value;
+                if (!child) continue;
+                children.set(ordinal, child);
+                if (request.operation !== ModuleOperation.StaticImport) continue;
+                if (!queued.has(child.specPath) && !this.options.graph.get(child.specPath)) {
+                    queued.add(child.specPath);
+                    queue.push(child);
+                }
+            }
+            prepared.set(location.specPath, { snapshot, source, artifact, cacheKey, requests, children, deferred });
+        }
+        return prepared;
+    }
+
+    private releaseReservations(context: BuildContext): void {
+        for (const specPath of context.reserved) this.preparing.delete(specPath);
+        context.reserved.clear();
+    }
+
+    private notifyLinked(context: BuildContext, records: readonly ModuleRecord[]): void {
+        if (!this.options.onLinked) return;
+        for (const record of records) {
+            const location = context.locations.get(record.id)!;
+            try { this.options.onLinked(location); } catch { /* Observers cannot undo publication. */ }
+        }
+    }
+
+    private ensure(location: SourceLocation): ModuleRecord {
+        const existing = this.options.graph.get(location.specPath);
+        return existing ?? this.build(location);
+    }
+
+    private *stage(location: SourceLocation, context: BuildContext): Generator<BuildStep, ModuleRecord, BuildResponse> {
+        const staged = context.records.get(location.specPath);
+        if (staged) return staged;
+
+        const committed = this.options.graph.get(location.specPath);
+        if (committed) return committed;
+        if (this.preparing.has(location.specPath)) {
+            throw new UnifiedCompilerError(
+                'ERR_MODULE_PREPARING',
+                `Module '${location.specPath}' is already being prepared`,
+            );
+        }
+        this.preparing.add(location.specPath);
+        context.reserved.add(location.specPath);
+
+        const prefetched = context.prepared?.get(location.specPath);
+        const snapshot = prefetched?.snapshot ?? (yield { kind: BuildStepKind.Load, location }) as SourceSnapshot;
+        if (!prefetched) this.assertSnapshot(location, snapshot);
+        const cacheKey = prefetched?.cacheKey ?? this.artifactKey(location, snapshot);
+        const artifact = prefetched?.artifact ?? (!prefetched && context.useArtifacts && cacheKey
+            ? this.options.artifactCache?.load(cacheKey) : undefined);
+        const prepared = prefetched?.source ?? (artifact ? undefined : this.prepareSource(location, snapshot));
+        const hostNames = prepared?.bindings === undefined
+            ? HOST_NAMES
+            : [...HOST_NAMES, ...Object.keys(prepared.bindings)];
+        const source: ModuleSource = {
+            source: prepared?.source ?? snapshot.source,
+            descriptor: snapshot.descriptor,
+        };
+        const requests = prefetched?.requests ?? artifact?.requests ?? this.scanRequests(location, prepared!);
+        let record: ModuleRecord;
+        try {
+            record = context.transaction.prepare(
+                { specPath: location.specPath }, source,
+                { hostNames, bytecode: artifact?.bytecode },
+            );
+        } catch (error) {
+            if (!artifact) throw error;
+            this.options.artifactCache?.invalidate(cacheKey!);
+            throw new ArtifactRestoreError(`Cannot restore '${location.specPath}'`, { cause: error });
+        }
+        context.records.set(location.specPath, record);
+
+        if (artifact?.sourceMap) this.transformer.restoreSourceMap(location.specPath, artifact.sourceMap);
+        const sourceMap = this.transformer.takeSourceMap(location.specPath);
+        if (!artifact && cacheKey) {
+            this.options.artifactCache?.store(cacheKey, {
+                bytecode: context.transaction.dump(record), requests, sourceMap,
+            });
+        }
+        for (const name of this.options.hiddenNamespaceExports?.(location) ?? []) {
+            context.transaction.hideNamespaceExport(record, name);
+        }
+
+        const result = context.transaction.result(record);
+        result.enableOpenExports();
+        const hosts = createModuleHosts(location, record, result,
+            specifier => this.require(specifier, location.specPath),
+            specifier => this.options.loader.resolve(specifier, location.specPath, {
+                operation: ModuleOperation.Require,
+                conditions: this.conditions,
+            }).specPath,
+            this.options);
+        this.hosts.set(record, hosts.module);
+        context.transaction.bind(record, 'require', hosts.module.require);
+        context.transaction.bind(record, 'module', hosts.module);
+        context.transaction.bind(record, 'exports', hosts.exports);
+        context.transaction.bind(record, '__filename', hosts.module.filename);
+        context.transaction.bind(record, '__dirname', hosts.module.dirname);
+        for (const [name, value] of Object.entries(prepared?.bindings ?? {})) {
+            context.transaction.bind(record, name, value);
+        }
+        const frozenLocation = Object.freeze({ ...location });
+        context.locations.set(record.id, frozenLocation);
+        context.transaction.initializeMeta(record, meta => this.options.initializeMeta(frozenLocation, meta));
+
+        for (let ordinal = 0; ordinal < requests.length; ordinal++) {
+            const request = requests[ordinal]!;
+            const moduleRequest = this.moduleRequest(request, ordinal);
+            if (this.isUnknownRequest(request)) {
+                context.transaction.connectUnknown(record, moduleRequest);
+                continue;
+            }
+
+            if (prefetched?.deferred.has(ordinal)) {
+                context.transaction.connectDeferred(record, moduleRequest);
+                continue;
+            }
+
+            const childLocation = prefetched?.children.get(ordinal) ??
+                (yield { kind: BuildStepKind.Resolve, parent: location, request }) as
+                    SourceLocation | DeferredResolution;
+            if (isDeferredResolution(childLocation)) {
+                context.transaction.connectDeferred(record, moduleRequest);
+                continue;
+            }
+            if (!childLocation) {
+                throw new UnifiedCompilerError(
+                    'ERR_PREFETCHED_MODULE_MISSING',
+                    `Request '${request.specifier}' was not resolved during prefetch`,
+                );
+            }
+            if (request.operation !== ModuleOperation.StaticImport) {
+                context.transaction.connectResolved(record, moduleRequest, { specPath: childLocation.specPath });
+                continue;
+            }
+            const child = yield* this.stage(childLocation, context);
+            const nativeIndex = this.nativeRequestIndex(record, request);
+            context.transaction.connect(record, moduleRequest, child, nativeIndex);
+        }
+        return record;
+    }
+
+    private resolveRequest(parent: SourceLocation, request: ImportRequest): SourceLocation {
+        return this.options.loader.resolve(this.requestSpecifier(parent, request), parent.specPath, {
+            operation: request.operation,
+            attributes: request.attributes,
+            conditions: this.conditions,
+        });
+    }
+
+    private driveSync<T>(steps: Generator<BuildStep, T, BuildResponse>): T {
+        let response: BuildResponse | undefined;
+        for (;;) {
+            const current = response === undefined ? steps.next() : steps.next(response);
+            if (current.done === true) return current.value;
+            this.assertActive();
+            const step = current.value;
+            if (step.kind === BuildStepKind.Load) {
+                response = this.options.loader.loadSync(step.location);
+            } else {
+                try {
+                    response = this.resolveRequest(step.parent, step.request);
+                } catch (error) {
+                    if (step.request.operation === ModuleOperation.StaticImport) throw error;
+                    response = DEFERRED_RESOLUTION;
+                }
+            }
+            this.assertActive();
+        }
+    }
+
+    private requestSpecifier(parent: SourceLocation, request: ImportRequest): string {
+        if (request.runtimeUnknown === true || request.specifier === null) {
+            throw new UnifiedCompilerError(
+                'ERR_RUNTIME_MODULE_REQUEST_UNKNOWN',
+                `Cannot load a non-literal runtime module request from '${parent.specPath}'`,
+            );
+        }
+        if (request.attributesKnown === false) {
+            throw new UnifiedCompilerError(
+                'ERR_IMPORT_ATTRIBUTE_UNKNOWN',
+                `Cannot resolve '${request.specifier}' with unknown import attributes from '${parent.specPath}'`,
+            );
+        }
+        return request.specifier;
+    }
+
+    private isUnknownRequest(request: ImportRequest): boolean {
+        return request.operation !== ModuleOperation.StaticImport &&
+            (request.runtimeUnknown === true || request.specifier === null || request.attributesKnown === false);
+    }
+
+    private moduleRequest(request: ImportRequest, ordinal: number): ModuleRequest {
+        return Object.freeze({
+            ...request,
+            ordinal,
+            ...(request.attributes === undefined
+                ? {}
+                : { attributes: Object.freeze({ ...request.attributes }) }),
+        });
+    }
+
+    private nativeRequestIndex(record: ModuleRecord, request: ImportRequest): number {
+        for (let index = 0; index < record.nativeRequests.length; index++) {
+            const native = record.nativeRequests[index]!;
+            if (native.specifier !== request.specifier) continue;
+            const left = native.attributes ?? {};
+            const right = request.attributes ?? {};
+            const keys = Object.keys(left);
+            if (keys.length !== Object.keys(right).length) continue;
+            if (keys.every(key => left[key] === right[key])) {
+                return index;
+            }
+        }
+        throw new UnifiedCompilerError(
+            'ERR_NATIVE_REQUEST_MISSING',
+            `Static request '${request.specifier}' is absent from the compiled module`,
+        );
+    }
+
+    private validateNativeRequests(record: ModuleRecord, requests: readonly ImportRequest[]): void {
+        const matched = new Set<number>();
+        for (const request of requests) {
+            if (request.operation === ModuleOperation.StaticImport) {
+                matched.add(this.nativeRequestIndex(record, request));
+            }
+        }
+        for (let index = 0; index < record.nativeRequests.length; index++) {
+            if (!matched.has(index)) {
+                throw new UnifiedCompilerError(
+                    'ERR_MODULE_EDGE_MISSING',
+                    `Missing dependency ${index} in ${record.id}`,
+                );
+            }
+        }
+    }
+
+    private scanRequests(location: SourceLocation, prepared: PreparedSource): ImportRequest[] {
+        const filename = location.localPath ?? location.specPath;
+        return typeof prepared.source === 'string'
+            ? this.importScanner.scanRequests(prepared.source, filename, 'js', true)
+            : this.importScanner.scanRequestsBytes(prepared.source, filename, 'js', true);
+    }
+
+    private prepareSource(location: SourceLocation, snapshot: SourceSnapshot): PreparedSource {
+        const input: TransformInput = { source: sourceInput(snapshot.source) };
+        const transformed = this.options.loader.transform(input, location);
+        const filename = location.localPath ?? location.specPath;
+        const lang = snapshot.descriptor.lang ?? location.lang;
+        if (transformed.sourceMap !== undefined && location.payloadKind !== PayloadKind.JavaScript) {
+            throw new UnifiedCompilerError('ERR_SOURCE_MAP_PAYLOAD', 'Source maps require JavaScript payloads.');
+        }
+
+        switch (location.payloadKind) {
+            case PayloadKind.JavaScript: {
+                const code = typeof transformed.source === 'string'
+                    ? this.transformer.transform(transformed.source, filename, lang, location.specPath, transformed.sourceMap)
+                    : this.transformer.transformBytes(transformed.source, filename, lang, location.specPath, transformed.sourceMap);
+                return { source: code };
+            }
+            case PayloadKind.Json: {
+                const code = `export default ${typeof transformed.source === 'string'
+                    ? transformed.source
+                    : engine.decodeString(transformed.source)};`;
+                return { source: code };
+            }
+            case PayloadKind.Text: {
+                const text = typeof transformed.source === 'string'
+                    ? transformed.source
+                    : engine.decodeString(transformed.source);
+                const code = `export default ${JSON.stringify(text)};`;
+                return { source: code };
+            }
+            case PayloadKind.Bytes: {
+                const bytes = typeof transformed.source === 'string'
+                    ? engine.encodeString(transformed.source)
+                    : sourceInput(transformed.source);
+                const code = 'export default __cts_payload;';
+                return { source: code, bindings: { __cts_payload: bytes.slice() } };
+            }
+            case PayloadKind.Wasm:
+                return prepareWasmPayload(transformed.source, filename);
+            default:
+                throw new UnifiedCompilerError('ERR_UNIFIED_PAYLOAD', `Unsupported payload for '${location.specPath}'`);
+        }
+    }
+
+    private artifactKey(location: SourceLocation, snapshot: SourceSnapshot): string | undefined {
+        const loaderKey = this.options.loader.cacheKey;
+        if (!this.options.artifactCache || !this.options.transformKey || !loaderKey ||
+            snapshot.cacheMode !== SourceCacheMode.Persistent ||
+            location.payloadKind === PayloadKind.Wasm || location.payloadKind === PayloadKind.Bytes) return undefined;
+        const key = JSON.stringify([
+            'cts-module-v4-1', this.options.transformKey, loaderKey, HOST_NAMES,
+            location.specPath, location.localPath, location.payloadKind, location.lang,
+            snapshot.descriptor.lang, snapshot.descriptor.sourceDigest,
+        ]);
+        return crypto.hexEncode(crypto.sha256(engine.encodeString(key)));
+    }
+
+    private assertSnapshot(location: SourceLocation, snapshot: SourceSnapshot): void {
+        if (snapshot.descriptor.payloadKind !== location.payloadKind) {
+            throw new UnifiedCompilerError(
+                'ERR_SOURCE_PAYLOAD_MISMATCH',
+                `Source provider returned payload ${snapshot.descriptor.payloadKind} for '${location.specPath}', expected ${location.payloadKind}`,
+            );
+        }
+    }
+
+    private assertActive(): void {
+        this.options.assertActive?.();
+    }
+}
+
+function sourceInput(source: string | Uint8Array | ArrayBuffer): string | Uint8Array {
+    if (typeof source === 'string' || source instanceof Uint8Array) return source;
+    return new Uint8Array(source);
+}
+
+function isDeferredResolution(value: SourceLocation | DeferredResolution): value is DeferredResolution {
+    return 'deferred' in value;
+}

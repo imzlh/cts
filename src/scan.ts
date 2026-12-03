@@ -1,4 +1,4 @@
-import { ModuleOperation, type ImportRequest } from './types';
+import { ModuleOperation, type ImportRequest, type SourceImportRequest, type SourceRequest, type SourceUnknownRuntimeImportRequest } from './types';
 import { parse } from '../deps/sucrase/src/parser';
 import {
     IdentifierRole,
@@ -8,6 +8,7 @@ import {
 } from '../deps/sucrase/src/parser/tokenizer';
 import { TokenType as tt } from '../deps/sucrase/src/parser/tokenizer/types';
 import { ContextualKeyword } from '../deps/sucrase/src/parser/tokenizer/keywords';
+import { getIdentifierName } from '../deps/sucrase/src/util/getLiteralName';
 
 /** Per-statement window for hasImportAttributes (was 4000 — too small for minified bundles). */
 const STATEMENT_SCAN_CAP = 64 * 1024;
@@ -27,9 +28,14 @@ export function extractImports(
     strict = false,
     options: { includeTypeOnlyImports?: boolean } = {},
 ): string[] {
-    const requests = extractImportRequests(source, isTs, strict, options);
+    return requestSpecifiers(extractImportRequests(source, isTs, strict, options));
+}
+
+export function requestSpecifiers(requests: readonly ImportRequest[]): string[] {
     const specifiers = new Set<string>();
-    for (const request of requests) specifiers.add(request.specifier);
+    for (const request of requests) {
+        if (request.specifier !== null) specifiers.add(request.specifier);
+    }
     return [...specifiers];
 }
 
@@ -38,7 +44,7 @@ export function extractImportRequests(
     isTs = true,
     strict = false,
     options: { includeTypeOnlyImports?: boolean } = {},
-): ImportRequest[] {
+): SourceRequest[] {
     let file: ReturnType<typeof parse>;
     try {
         file = parse(source, true, isTs, false);
@@ -49,7 +55,7 @@ export function extractImportRequests(
 
     const tokens = file.tokens;
     const requireShadowScopes = findRequireShadowScopes(source, tokens, file.scopes);
-    const requests: ImportRequest[] = [];
+    const requests: SourceRequest[] = [];
 
     const tokenCount = tokens.length;
     for (let tokenIndex = 0; tokenIndex < tokenCount; tokenIndex++) {
@@ -60,7 +66,7 @@ export function extractImportRequests(
             if (!next) continue;
             if (next.type === tt.parenL) {
                 if (tok.isType && !options.includeTypeOnlyImports) continue;
-                const request = callImportRequestAt(tokens, source, tokenIndex + 1, ModuleOperation.DynamicImport);
+                const request = callImportRequestAt(tokens, source, tokenIndex + 1, ModuleOperation.DynamicImport, tok.start);
                 if (request !== null) requests.push(request);
                 continue;
             }
@@ -68,6 +74,7 @@ export function extractImportRequests(
                 requests.push({
                     specifier: decodeStringToken(source, next.start, next.end),
                     operation: ModuleOperation.StaticImport,
+                    ...staticImportAttributes(tokens, source, tokenIndex + 2, next.end),
                     specifierStart: next.start,
                     specifierEnd: next.end,
                 });
@@ -94,6 +101,7 @@ export function extractImportRequests(
                     requests.push({
                         specifier: decodeStringToken(source, specToken.start, specToken.end),
                         operation: ModuleOperation.StaticImport,
+                        ...staticImportAttributes(tokens, source, si + 1, specToken.end),
                         specifierStart: specToken.start,
                         specifierEnd: specToken.end,
                     });
@@ -112,6 +120,7 @@ export function extractImportRequests(
                     requests.push({
                         specifier: decodeStringToken(source, specToken.start, specToken.end),
                         operation: ModuleOperation.StaticImport,
+                        ...staticImportAttributes(tokens, source, si + 1, specToken.end),
                         specifierStart: specToken.start,
                         specifierEnd: specToken.end,
                     });
@@ -119,14 +128,15 @@ export function extractImportRequests(
             }
             continue;
         }
-        const parenToken = tokens[tokenIndex + 1];
+        const parenIndex = tokenIndex + (tokens[tokenIndex + 1]?.type === tt.questionDot ? 2 : 1);
+        const parenToken = tokens[parenIndex];
         if (tok.type === tt.name &&
             tok.identifierRole === IdentifierRole.Access &&
             isRequireToken(source, tok.start, tok.end) &&
             !isShadowedRequire(tokenIndex, requireShadowScopes) &&
             parenToken && parenToken.type === tt.parenL)
         {
-            const request = callImportRequestAt(tokens, source, tokenIndex + 1, ModuleOperation.Require);
+            const request = callImportRequestAt(tokens, source, parenIndex, ModuleOperation.Require, tok.start);
             if (request !== null) requests.push(request);
         }
     }
@@ -312,17 +322,23 @@ function isShadowedRequire(tokenIndex: number, ranges: TokenRange[]): boolean {
 export function decodeStringToken(source: string, start: number, end: number): string {
     const contentStart = start + 1;
     const contentEnd = end - 1;
+    const isTemplate = source.charCodeAt(start) === 96;
     const firstSlash = source.indexOf('\\', contentStart);
     if (firstSlash === -1 || firstSlash >= contentEnd) {
-        return source.slice(contentStart, contentEnd);
+        const value = source.slice(contentStart, contentEnd);
+        return isTemplate ? value.replace(/\r\n?/g, '\n') : value;
     }
 
     let value = source.slice(contentStart, firstSlash);
+    if (isTemplate) value = value.replace(/\r\n?/g, '\n');
     let i = firstSlash;
     while (i < contentEnd) {
         const code = source.charCodeAt(i++);
         if (code !== 92) {
-            value += String.fromCharCode(code);
+            if (isTemplate && code === 13) {
+                value += '\n';
+                if (source.charCodeAt(i) === 10) i++;
+            } else value += String.fromCharCode(code);
             continue;
         }
         if (i >= contentEnd) {
@@ -526,18 +542,16 @@ function hasRuntimeExportSpecifier(tokens: Tokens, start: number, fromStringInde
 /**
  * `import(`./a.js`)` — index of the template token, or -1.
  * Requires ` template ` then ) or , so a substitution (${ after the template)
- * is excluded. Raw slice, so a token containing an escape is skipped instead of
- * emitting a wrong specifier.
+ * is excluded.
  */
-function staticTemplateSpec(tokens: Tokens, source: string, start: number): number {
+function staticTemplateSpec(tokens: Tokens, start: number): number {
     if (tokens[start]?.type !== tt.backQuote) return -1;
     const spec = tokens[start + 1];
-    if (!spec || spec.type !== tt.template || spec.end <= spec.start) return -1;
+    if (!spec || spec.type !== tt.template) return -1;
     if (tokens[start + 2]?.type !== tt.backQuote) return -1;
     const after = tokens[start + 3];
     if (!after || (after.type !== tt.parenR && after.type !== tt.comma)) return -1;
-    const escape = source.indexOf('\\', spec.start);
-    return escape === -1 || escape >= spec.end ? start + 1 : -1;
+    return start + 1;
 }
 
 /**
@@ -550,15 +564,20 @@ function callImportRequestAt(
     source: string,
     parenIndex: number,
     operation: ModuleOperation,
-): ImportRequest | null {
+    callStart?: number,
+): SourceRequest | null {
     if (tokens[parenIndex]?.type !== tt.parenL) return null;
     const specToken = tokens[parenIndex + 1];
     const afterSpec = tokens[parenIndex + 2];
     if (specToken && specToken.type === tt.string &&
         afterSpec && (afterSpec.type === tt.parenR || afterSpec.type === tt.comma)) {
+        const requestAttributes = operation === ModuleOperation.DynamicImport
+            ? dynamicImportAttributes(tokens, source, parenIndex + 2)
+            : { attributes: {}, attributesKnown: true };
         return {
             specifier: decodeStringToken(source, specToken.start, specToken.end),
             operation,
+            ...requestAttributes,
             specifierStart: specToken.start,
             specifierEnd: specToken.end,
         };
@@ -566,15 +585,144 @@ function callImportRequestAt(
     // import(`./a.js`): no-substitution template is as static as a string.
     // Tokens are ` template ` — a substitution puts ${ after the template, so
     // requiring backQuote here excludes dynamic ones.
-    const spec = staticTemplateSpec(tokens, source, parenIndex + 1);
-    if (spec === -1) return null;
-    const tok = tokens[spec]!;
+    const spec = staticTemplateSpec(tokens, parenIndex + 1);
+    if (spec === -1) {
+        const expression = tokens[parenIndex + 1];
+        const end = matchingCallEnd(tokens, parenIndex);
+        if (!expression) return null;
+        return {
+            specifier: null,
+            runtimeUnknown: true,
+            operation,
+            attributes: {},
+            attributesKnown: true,
+            specifierStart: callStart ?? tokens[parenIndex]!.start,
+            specifierEnd: end ?? expression.end,
+        };
+    }
+    const requestAttributes = operation === ModuleOperation.DynamicImport
+        ? dynamicImportAttributes(tokens, source, spec + 2)
+        : { attributes: {}, attributesKnown: true };
     return {
-        specifier: source.slice(tok.start, tok.end),
+        specifier: decodeStringToken(source, tokens[spec - 1]!.start, tokens[spec + 1]!.end),
         operation,
+        ...requestAttributes,
         specifierStart: tokens[spec - 1]!.start,
         specifierEnd: tokens[spec + 1]!.end,
     };
+}
+
+function matchingCallEnd(tokens: Tokens, parenIndex: number): number | undefined {
+    let depth = 0;
+    for (let index = parenIndex; index < tokens.length; index++) {
+        const token = tokens[index];
+        if (token?.type === tt.parenL) depth++;
+        else if (token?.type === tt.parenR && --depth === 0) return token.end;
+    }
+    return undefined;
+}
+
+type ParsedAttributes = { attributes: Readonly<Record<string, string>>; attributesKnown: boolean };
+
+const EMPTY_ATTRIBUTES: ParsedAttributes = { attributes: {}, attributesKnown: true };
+const UNKNOWN_ATTRIBUTES: ParsedAttributes = { attributes: {}, attributesKnown: false };
+
+function staticImportAttributes(tokens: Tokens, source: string, start: number, previousEnd: number): ParsedAttributes {
+    const marker = tokens[start];
+    const key = marker?.type === tt._with ? 'with'
+        : marker?.type === tt.name && marker.contextualKeyword === ContextualKeyword._assert ? 'assert'
+        : null;
+    if (key === null) return EMPTY_ATTRIBUTES;
+    if (key === 'assert' && /[\r\n\u2028\u2029]/.test(source.slice(previousEnd, marker.start))) return EMPTY_ATTRIBUTES;
+    if (tokens[start + 1]?.type !== tt.braceL) return EMPTY_ATTRIBUTES;
+    const parsed = parseStringAttributes(tokens, source, start + 1);
+    return parsed === null ? UNKNOWN_ATTRIBUTES : { attributes: parsed.attributes, attributesKnown: true };
+}
+
+function dynamicImportAttributes(tokens: Tokens, source: string, afterSpecifierIndex: number): ParsedAttributes {
+    const comma = tokens[afterSpecifierIndex];
+    if (comma?.type !== tt.comma) return EMPTY_ATTRIBUTES;
+    const optionsIndex = afterSpecifierIndex + 1;
+    const options = tokens[optionsIndex];
+    if (options?.type === tt.parenR) return EMPTY_ATTRIBUTES;
+    if (options?.type !== tt.braceL) return UNKNOWN_ATTRIBUTES;
+
+    let index = optionsIndex + 1;
+    let attributes: Readonly<Record<string, string>> | undefined;
+    while (index < tokens.length) {
+        const token = tokens[index]!;
+        if (token.type === tt.braceR) {
+            const afterOptions = tokens[index + 1]?.type === tt.comma ? index + 2 : index + 1;
+            return tokens[afterOptions]?.type === tt.parenR
+                ? { attributes: attributes ?? {}, attributesKnown: true }
+                : UNKNOWN_ATTRIBUTES;
+        }
+        if (token.type === tt.bracketL || token.type === tt.ellipsis) return UNKNOWN_ATTRIBUTES;
+        const key = readObjectKey(tokens, source, index);
+        if (key === null) return UNKNOWN_ATTRIBUTES;
+        if (tokens[index + 1]?.type === tt.colon) {
+            if (key === '__proto__') return UNKNOWN_ATTRIBUTES;
+            if (key === 'with' || key === 'assert') {
+                if (attributes !== undefined) return UNKNOWN_ATTRIBUTES;
+                const parsed = parseStringAttributes(tokens, source, index + 2, true);
+                if (!parsed) return UNKNOWN_ATTRIBUTES;
+                attributes = parsed.attributes;
+                index = parsed.endIndex;
+            } else {
+                index += 2;
+                let depth = 0;
+                while (index < tokens.length) {
+                    const value = tokens[index]!;
+                    if (!value.isType) {
+                        if (depth === 0 && (value.type === tt.comma || value.type === tt.braceR)) break;
+                        if (value.type === tt.parenL || value.type === tt.bracketL ||
+                            value.type === tt.braceL || value.type === tt.dollarBraceL) depth++;
+                        else if (value.type === tt.parenR || value.type === tt.bracketR || value.type === tt.braceR) depth--;
+                    }
+                    index++;
+                }
+            }
+        } else if (token.identifierRole === IdentifierRole.ObjectShorthand && key !== 'with' && key !== 'assert') {
+            index++;
+        } else return UNKNOWN_ATTRIBUTES;
+        if (tokens[index]?.type === tt.comma) index++;
+        else if (tokens[index]?.type !== tt.braceR) return UNKNOWN_ATTRIBUTES;
+    }
+    return UNKNOWN_ATTRIBUTES;
+}
+
+function readObjectKey(tokens: Tokens, source: string, index: number): string | null {
+    const token = tokens[index];
+    if (!token) return null;
+    if (token.type === tt.string) return decodeStringToken(source, token.start, token.end);
+    return token.type === tt.name || (token.type & tt.IS_KEYWORD) !== 0
+        ? getIdentifierName(source, token) : null;
+}
+
+function parseStringAttributes(
+    tokens: Tokens,
+    source: string,
+    openIndex: number,
+    rejectPrototype = false,
+): { attributes: Readonly<Record<string, string>>; endIndex: number } | null {
+    if (tokens[openIndex]?.type !== tt.braceL) return null;
+    const attributes: Record<string, string> = Object.create(null);
+    let index = openIndex + 1;
+    while (index < tokens.length) {
+        if (tokens[index]?.type === tt.braceR) return { attributes, endIndex: index + 1 };
+        const key = readObjectKey(tokens, source, index);
+        if (key === null || (rejectPrototype && key === '__proto__') || tokens[index + 1]?.type !== tt.colon ||
+            tokens[index + 2]?.type !== tt.string ||
+            Object.hasOwn(attributes, key)) return null;
+        const value = tokens[index + 2]!;
+        attributes[key] = decodeStringToken(source, value.start, value.end);
+        index += 3;
+        if (tokens[index]?.type === tt.braceR) return { attributes, endIndex: index + 1 };
+        if (tokens[index]?.type !== tt.comma) return null;
+        index++;
+        if (tokens[index]?.type === tt.braceR) return { attributes, endIndex: index + 1 };
+    }
+    return null;
 }
 
 /**
@@ -582,7 +730,7 @@ function callImportRequestAt(
  * `import`. Sucrase does not give that `require` IdentifierRole.Access, so the
  * generic require branch cannot see it. Returns the request, or null.
  */
-function importEqualsRequireRequest(tokens: Tokens, source: string, start: number): ImportRequest | null {
+function importEqualsRequireRequest(tokens: Tokens, source: string, start: number): SourceRequest | null {
     if (tokens[start]?.type !== tt.name) return null;
     if (tokens[start + 1]?.type !== tt.eq) return null;
     const req = tokens[start + 2];

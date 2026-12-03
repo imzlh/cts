@@ -25,11 +25,9 @@ export interface PackLoadStats {
 /** Lazy 0-copy subarrays of one mapped .jspack blob. */
 export class PackBlobStore implements VirtualFileStore {
     private readonly container: PackContainer;
-    private readonly abiOk: boolean;
 
     constructor(container: PackContainer) {
         this.container = container;
-        this.abiOk = container.manifest.bytecodeVersion === engine.versions.quickjs;
     }
 
     has(path: string): boolean {
@@ -40,18 +38,16 @@ export class PackBlobStore implements VirtualFileStore {
     get(path: string): Uint8Array | undefined {
         const entry = this.entry(path);
         if (!entry) return undefined;
-        return entry.fileKind === 'source'
-            ? readSourceBlob(this.container, entry)
-            : readBlob(this.container, entry);
+        return readSourceBlob(this.container, entry, path);
     }
 
-    /** 0-copy bytecode if ABI matches and not sourceOnly; else recompile. */
+    /** 0-copy compiler artifact when its fingerprint matches; otherwise recompile. */
     bytecode(path: string): Uint8Array | undefined {
         const entry = this.entry(path);
-        if (!entry || entry.fileKind !== 'source' || entry.sourceOnly || !this.abiOk) {
+        if (!entry || !entry.artifact || entry.artifact.fingerprint !== engine.versions.quickjs) {
             return undefined;
         }
-        return readBlob(this.container, entry);
+        return readBlob(this.container, entry, path);
     }
 
     private entry(path: string): PackModuleEntry | undefined {
@@ -96,7 +92,10 @@ export class PackSession {
 
     /** Activate lazy store + pack: resolve. Re-install is safe (same store). */
     install(resolver: ModuleResolver): void {
-        resolver.registerPackHandler(new PackHandler(this.manifest), this.store);
+        resolver.registerPackHandler(
+            new PackHandler(this.manifest, attr => resolver.profileForRequest(attr)),
+            this.store,
+        );
         if (this.installed) return;
         this.installed = true;
         log.debug('pack', () =>

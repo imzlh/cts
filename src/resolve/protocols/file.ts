@@ -3,7 +3,6 @@ import type { ProtocolHandler } from './base';
 import { guessFileKind } from './base';
 import { StepType, type Flow } from '../../flow';
 import { fileUrlToPath, normalizePath, schemeId } from '../../utils/path';
-import { detectFormat, detectPackageJsonFormat } from '../pkg';
 import { err, ErrorKind } from '../../errors';
 
 export class FileHandler implements ProtocolHandler {
@@ -14,7 +13,7 @@ export class FileHandler implements ProtocolHandler {
         const localPath = this.strip(spec);
         const exists = yield { type: StepType.FS_EXISTS, path: localPath };
         if (!exists) throw err(ErrorKind.FileNotFound, `File not found: ${localPath}`);
-        return { specPath: spec, localPath, format: detectPackageJsonFormat(localPath) ?? detectFormat(localPath), fileKind: guessFileKind(localPath) };
+        return { specPath: spec, localPath, fileKind: guessFileKind(localPath) };
     }
 
     localPath(specPath: string): string { return this.strip(specPath); }

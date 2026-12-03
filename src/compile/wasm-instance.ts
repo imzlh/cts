@@ -1,12 +1,9 @@
-import { moduleRef, type ModuleInfo } from '../types';
-import { errMsg, log, assert, readBytes } from '../utils';
-import { err, codeForKind, ErrorKind, isErrorKind, setErrorCode } from '../errors';
-import { promiseResultHandled } from './bridge';
+import { errMsg, log } from '../utils';
+import { ErrorKind } from '../errors';
 
-const engine = import.meta.use('engine');
 const wasm = import.meta.use('wasm');
 
-type WasmImportExports = Record<string, unknown>;
+export type WasmImportExports = Record<string, unknown>;
 type WasmImportFunction = (...args: CModuleWASM.WasmFunctionArgument[]) =>
     CModuleWASM.WasmFunctionResult | void;
 
@@ -103,46 +100,6 @@ function mapWasmError<T>(fn: () => T): T {
     } catch (e) {
         throw toWasmFacadeError(e);
     }
-}
-
-function pendingExportValue(values: Record<string, unknown>, name: string): unknown {
-    const value = values[name];
-    if (value === undefined) throw new LinkError(`Circular WASM export "${name}" is not initialized`);
-    return value;
-}
-
-function pendingObjectExport(values: Record<string, unknown>, name: string): object {
-    return new Proxy({}, {
-        get(_target, key) {
-            const value = pendingExportValue(values, name);
-            if ((typeof value !== 'object' || value === null) && typeof value !== 'function') {
-                throw new LinkError(`Circular WASM export "${name}" is not an object`);
-            }
-            const field = Reflect.get(value, key, value);
-            return typeof field === 'function' ? field.bind(value) : field;
-        },
-        set(_target, key, field) {
-            const value = pendingExportValue(values, name);
-            if ((typeof value !== 'object' || value === null) && typeof value !== 'function') {
-                throw new LinkError(`Circular WASM export "${name}" is not an object`);
-            }
-            return Reflect.set(value, key, field, value);
-        },
-    });
-}
-
-function pendingNamedExport(
-    values: Record<string, unknown>,
-    descriptor: CModuleWASM.ModuleExportDescriptor,
-): unknown {
-    if (descriptor.kind !== 'function') return pendingObjectExport(values, descriptor.name);
-    return (...args: unknown[]) => {
-        const value = pendingExportValue(values, descriptor.name);
-        if (typeof value !== 'function') {
-            throw new LinkError(`Circular WASM export "${descriptor.name}" is not callable`);
-        }
-        return Reflect.apply(value, undefined, args);
-    };
 }
 
 function resolveFunctionImport(
@@ -283,15 +240,26 @@ function resolveGlobalImport(
     return null;
 }
 
-export function buildWasmModule(
-    info: ModuleInfo,
+export interface WasmInstanceResult {
+    readonly exports: Record<string, unknown>;
+    readonly wrappedInstance: {
+        callFunction(name: string, ...args: CModuleWASM.WasmValue[]): CModuleWASM.WasmFunctionResult;
+        exports: Record<string, unknown>;
+    };
+    readonly instance: CModuleWASM.Instance;
+}
+
+export function loadWasmSource(source: Uint8Array | ArrayBuffer): CModuleWASM.Module {
+    if (!wasm) throw new CompileError('WASM support not available in this build');
+    return mapWasmError(() => wasm.load(source));
+}
+
+export function instantiateWasmModule(
+    wmod: CModuleWASM.Module,
+    specPath: string,
     importSource: WasmImportSource,
-): { mod: CModuleEngine.Module; instance: CModuleWASM.Instance } | null {
-    if (!wasm) return null;
-
-    const raw = readBytes(info.localPath);
-    const wmod = mapWasmError(() => wasm.load(raw));
-
+    displayPath = specPath,
+): WasmInstanceResult {
     const imports = wmod.imports();
     if (imports.length > 0) {
         const funcDescs: CModuleWASM.ImportFunctionDescriptor[] = [];
@@ -303,36 +271,36 @@ export function buildWasmModule(
             if (WASI_MODULES.has(imp.module)) continue;
 
             if (imp.kind === 'function') {
-                const resolved = resolveFunctionImport(imp, info.specPath, importSource);
+                const resolved = resolveFunctionImport(imp, specPath, importSource);
                 if (resolved) {
                     funcDescs.push(resolved);
                 } else {
                     throw new LinkError(
-                        `Unresolved import: ${imp.module}::${imp.name} (function) in ${info.localPath}`);
+                        `Unresolved import: ${imp.module}::${imp.name} (function) in ${displayPath}`);
                 }
             } else if (imp.kind === 'global') {
-                const resolved = resolveGlobalImport(imp, info.specPath, importSource);
+                const resolved = resolveGlobalImport(imp, specPath, importSource);
                 if (resolved) {
                     globalDescs.push(resolved);
                 } else {
                     throw new LinkError(
-                        `Unresolved import: ${imp.module}::${imp.name} (global) in ${info.localPath}`);
+                        `Unresolved import: ${imp.module}::${imp.name} (global) in ${displayPath}`);
                 }
             } else if (imp.kind === 'table') {
-                const resolved = resolveTableImport(imp, info.specPath, importSource);
+                const resolved = resolveTableImport(imp, specPath, importSource);
                 if (resolved) {
                     tableDescs.push(resolved);
                 } else {
                     throw new LinkError(
-                        `Unresolved import: ${imp.module}::${imp.name} (table) in ${info.localPath}`);
+                        `Unresolved import: ${imp.module}::${imp.name} (table) in ${displayPath}`);
                 }
             } else if (imp.kind === 'memory') {
-                const resolved = resolveMemoryImport(imp, info.specPath, importSource);
+                const resolved = resolveMemoryImport(imp, specPath, importSource);
                 if (resolved) {
                     memoryDescs.push(resolved);
                 } else {
                     throw new LinkError(
-                        `Unresolved import: ${imp.module}::${imp.name} (memory) in ${info.localPath}`);
+                        `Unresolved import: ${imp.module}::${imp.name} (memory) in ${displayPath}`);
                 }
             }
         }
@@ -347,8 +315,7 @@ export function buildWasmModule(
     const inst = mapWasmError(() => wmod.instantiate());
 
     const exp = wmod.exports();
-    const mod = engine.Module.create(info.specPath);
-    const ns: Record<string, unknown> = {};
+    const ns = Object.create(null) as Record<string, unknown>;
 
     /* Function wrappers are created once so a table slot and the namespace can
      * share one identity, like the JS API's Table.get() === exports.fn. */
@@ -365,7 +332,6 @@ export function buildWasmModule(
                 const fn = fnWrappers.get(e.externIndex)!;
                 tagNativeExport(fn, inst, e.externIndex);
                 ns[e.name] = fn;
-                mod.export(e.name, fn);
                 break;
             }
             case 'memory': {
@@ -380,7 +346,6 @@ export function buildWasmModule(
                 Object.defineProperty(mem, Symbol.toStringTag, { value: 'WebAssembly.Memory' });
                 tagNativeExport(mem, inst, e.externIndex);
                 ns[e.name] = mem;
-                mod.export(e.name, mem);
                 break;
             }
             case 'table': {
@@ -461,7 +426,6 @@ export function buildWasmModule(
                 Object.defineProperty(tbl, Symbol.toStringTag, { value: 'WebAssembly.Table' });
                 tagNativeExport(tbl, inst, e.externIndex);
                 ns[e.name] = tbl;
-                mod.export(e.name, tbl);
                 break;
             }
             case 'global': {
@@ -481,7 +445,6 @@ export function buildWasmModule(
                 Object.defineProperty(gl, Symbol.toStringTag, { value: 'WebAssembly.Global' });
                 tagNativeExport(gl, inst, e.externIndex);
                 ns[e.name] = gl;
-                mod.export(e.name, gl);
                 break;
             }
         }
@@ -498,149 +461,6 @@ export function buildWasmModule(
     };
     Object.defineProperty(wrappedInst, Symbol.toStringTag, { value: 'WebAssembly.Instance' });
 
-    mod.export('default', ns);
-    mod.export('instance', wrappedInst);
-
     log.debug('wasm', () => `loaded: ${exp.length} exports`);
-    return { mod, instance: inst };
-}
-
-// WasmCompiler — cache + circular dependency handling
-
-type LoadFn = (info: ModuleInfo, meta: Record<string, unknown>) => CModuleEngine.Module;
-type ResolveFn = (spec: string, parent: string) => ModuleInfo;
-/** Supplied by the caller so evaluation is bracketed (ModuleCompiler.evalTracked);
- *  a bare `mod.eval()` here lets a JS dependency be require()d back mid-evaluation,
- *  .eval()ing a JS_MODULE_STATUS_EVALUATING module and aborting the process. */
-type EvalFn = (mod: CModuleEngine.Module) => unknown;
-
-interface PendingWasmModule {
-    module: CModuleEngine.Module;
-    values: Record<string, unknown>;
-}
-
-export class WasmCompiler {
-    private readonly wasmCache   = new Map<string, CModuleEngine.Module>();
-    private readonly wasmLoading = new Set<string>();
-    private readonly pendingWasm = new Map<string, PendingWasmModule>();
-
-    load(
-        info: ModuleInfo,
-        resolve: ResolveFn,
-        loadModule: LoadFn,
-        evalModule: EvalFn = (mod) => mod.eval(),
-    ): CModuleEngine.Module {
-        const hit = this.wasmCache.get(info.localPath);
-        if (hit) return hit;
-
-        if (this.wasmLoading.has(info.localPath)) {
-            log.debug('wasm', () => `cycle: ${info.specPath} -- returning placeholder`);
-            const values: Record<string, unknown> = {};
-            const placeholder = engine.Module.create(info.specPath);
-            placeholder.export('default', values);
-            assert(wasm, 'WASM support not available in this build');
-            const descriptors = mapWasmError(() => wasm.load(readBytes(info.localPath))).exports();
-            for (const descriptor of descriptors) {
-                if (descriptor.name === 'default' || descriptor.name === 'instance') continue;
-                placeholder.export(descriptor.name, pendingNamedExport(values, descriptor));
-            }
-            placeholder.export('instance', pendingObjectExport(values, 'instance'));
-            this.wasmCache.set(info.localPath, placeholder);
-            this.pendingWasm.set(info.localPath, { module: placeholder, values });
-            return placeholder;
-        }
-
-        this.wasmLoading.add(info.localPath);
-        let failError: Error | null = null;
-        let rootCause: Error | undefined;
-        try {
-            // A WASM module can have many import entries from one JS module.
-            // Resolve and evaluate each imported ESM namespace once.
-            const importedNamespaces = new Map<string, WasmImportExports>();
-            const importSource: WasmImportSource = {
-                require: (spec: string, parentPath: string) => {
-                    const resolved = resolve(spec, parentPath);
-                    const key = `${moduleRef(resolved)}\0${resolved.fileKind}`;
-                    const cached = importedNamespaces.get(key);
-                    if (cached) return cached;
-
-                    const loaded = loadModule(resolved, {});
-                    const evalResult = promiseResultHandled(
-                        evalModule(loaded) as ReturnType<CModuleEngine.Module['eval']>,
-                    );
-                    if (evalResult === null) {
-                        // Node: ERR_REQUIRE_ASYNC_MODULE (a WASM glue's async import).
-                        rootCause = err(ErrorKind.Generic,
-                            `Cannot require() async ESM module '${resolved.specPath}' as a WASM dependency`,
-                            undefined, 'ERR_REQUIRE_ASYNC_MODULE');
-                        throw rootCause;
-                    }
-                    const ns = loaded.namespace;
-                    importedNamespaces.set(key, ns);
-                    log.debug('wasm', () => `import "${spec}" resolved -> ${resolved.specPath} (${Object.keys(ns).length} exports)`);
-                    return ns;
-                },
-            };
-
-            const result = buildWasmModule(info, importSource);
-            if (!result) throw err(ErrorKind.Generic, `WASM load failed: ${info.localPath}`);
-            return this.finishLoad(info, result.mod);
-        } catch (e) {
-            if (e instanceof LinkError) {
-                // Unresolved imports are thrown as LinkError already; carry the code.
-                // Keep it linear: QuickJS rebuilds errors that cross a C boundary.
-                const coded = e as LinkError & { code?: string };
-                if (coded.code === undefined) setErrorCode(e, codeForKind(e.kind ?? ErrorKind.ModuleNotFound)!);
-                // Preserve the root failure: an async glue dependency must not read
-                // as a plain missing import. Non-enumerable, so the error stays linear.
-                if (e.cause === undefined) {
-                    Object.defineProperty(e, 'cause', {
-                        value: rootCause ?? e, writable: true, enumerable: false, configurable: true,
-                    });
-                }
-                // buildWasmModule reports "Unresolved import", which misdescribes a
-                // glue module that failed to evaluate. State the real reason when known:
-                // a QuickJS error rebuilt across this boundary keeps only its message.
-                if (rootCause && e.message.startsWith('Unresolved import')) e.message = rootCause.message;
-            } else if (e instanceof Error && isErrorKind(e.kind)) {
-                // Keep the WebAssembly-style LinkError identity, attach the coded cause.
-                const wrapped = Object.assign(new LinkError(e.message, e.kind), { cause: e });
-                failError = setErrorCode(wrapped, codeForKind(e.kind)!);
-                throw failError;
-            }
-            if (e instanceof Error) failError = e;
-            throw e;
-        } finally {
-            this.wasmLoading.delete(info.localPath);
-            if (failError) {
-                this.pendingWasm.delete(info.localPath);
-                this.wasmCache.delete(info.localPath);
-            }
-        }
-    }
-
-    /** Populate a placeholder created during circular resolution, else cache. */
-    private finishLoad(info: ModuleInfo, mod: CModuleEngine.Module): CModuleEngine.Module {
-        const pending = this.pendingWasm.get(info.localPath);
-        if (pending) {
-            const ns = mod.namespace;
-            Object.assign(pending.values, ns);
-
-            this.pendingWasm.delete(info.localPath);
-            log.debug('wasm', () =>
-                `populated placeholder: ${info.specPath} (${Object.keys(pending.values).length} exports)`);
-            return pending.module;
-        }
-
-        this.wasmCache.set(info.localPath, mod);
-        return mod;
-    }
-
-    clearCache(): void {
-        this.wasmCache.clear();
-    }
-
-    hasPendingLoads(): boolean {
-        return this.wasmLoading.size > 0;
-    }
+    return { exports: ns, wrappedInstance: wrappedInst, instance: inst };
 }

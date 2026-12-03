@@ -6,7 +6,7 @@ import type { OxcTranspiler } from '../oxc';
 import { decodeStringToken, extractImports } from '../scan';
 import { parse } from '../../deps/sucrase/src/parser';
 import { TokenType } from '../../deps/sucrase/src/parser/tokenizer/types';
-import { composeSourceMaps, traceSourceMap } from './source-map';
+import { composeSourceMaps, validateSourceMap, type SourceMapInput } from './source-map';
 
 const engine = import.meta.use('engine');
 const smap = import.meta.use('sourcemap');
@@ -32,6 +32,17 @@ export interface TransformerOptions {
     jsxFragmentPragma?: string;
 }
 
+function composeCaptureMap<Code extends string | Uint8Array>(
+    result: { code: Code; sourceMap?: SourceMapInput },
+    inputMap?: SourceMapInput,
+): { code: Code; sourceMap?: SourceMapInput } {
+    if (inputMap === undefined) return result;
+    if (result.sourceMap === undefined) {
+        throw new Error('Language transformation did not produce a source map.');
+    }
+    return { code: result.code, sourceMap: composeSourceMaps(result.sourceMap, inputMap) };
+}
+
 export class Transformer {
     private readonly sourceMaps: boolean;
     private readonly inlineSourceMaps: boolean;
@@ -40,8 +51,7 @@ export class Transformer {
     private oxc: OxcTranspiler | null = null;
     private oxcLoader: (() => OxcTranspiler | null) | null = null;
     private oxcLoaded = false;
-    /** Modules whose runtime source map was registered; consumed by the bytecode persist gate. */
-    private readonly runtimeMappedKeys = new Set<string>();
+    private readonly runtimeMappedKeys = new Map<string, SourceMapInput>();
 
     constructor(options: TransformerOptions = {}) {
         this.sourceMaps = options.sourceMaps ?? true;
@@ -50,15 +60,14 @@ export class Transformer {
         this.jsxFragmentPragma = options.jsxFragmentPragma ?? 'React.Fragment';
     }
 
-    /**
-     * Consume the runtime-map marker for a module. A persisted .jsc cannot be
-     * re-injected from (the map lives in the runtime, not the bytecode), so
-     * mapped modules must stay source-cached to keep stacks remapped.
-     *
-     * The method name is retained for the existing CJS bridge contract.
-     */
-    tookInlineSourceMap(moduleKey: string): boolean {
-        return this.runtimeMappedKeys.delete(moduleKey);
+    takeSourceMap(moduleKey: string): SourceMapInput | undefined {
+        const sourceMap = this.runtimeMappedKeys.get(moduleKey);
+        this.runtimeMappedKeys.delete(moduleKey);
+        return sourceMap;
+    }
+
+    restoreSourceMap(moduleKey: string, sourceMap: SourceMapInput): void {
+        this.registerSourceMap(moduleKey, sourceMap);
     }
 
     /** Install the native oxc transpiler. When set, it takes priority over Sucrase. */
@@ -80,14 +89,14 @@ export class Transformer {
         return this.oxc;
     }
 
-    transform(code: string, filename: string, lang?: string, mapKey?: string): string {
-        const result = this.transformCapture(code, filename, lang, mapKey);
-        if (result.sourceMap) this.registerSourceMap(mapKey ?? filename, result.sourceMap);
+    transform(code: string, filename: string, lang?: string, mapKey?: string, inputMap?: SourceMapInput): string {
+        const result = this.transformCapture(code, filename, lang, mapKey, inputMap);
+        if (result.sourceMap) this.registerSourceMap(mapKey ?? filename, result.sourceMap, inputMap !== undefined);
         return result.code;
     }
 
     /** Like transform(); return sourcemap for remote JSContext. */
-    transformCapture(code: string, filename: string, lang?: string, mapKey?: string): { code: string; sourceMap?: string | object } {
+    transformCapture(code: string, filename: string, lang?: string, mapKey?: string, inputMap?: SourceMapInput): { code: string; sourceMap?: SourceMapInput } {
         code = stripShebang(code);
         const kind = transformKind(code, filename, lang);
         switch (kind) {
@@ -98,35 +107,41 @@ export class Transformer {
             case KIND_JSX: {
                 const oxc = this.getOxc();
                 if (oxc) {
-                    const result = oxc.transpileCapture(code, filename, mapKey, oxcLang(kind), false);
+                    const result = oxc.transpileCapture(code, filename, mapKey, oxcLang(kind));
                     if (result !== null) {
                         log.debug('transformer', () => `oxc: ${filename}`);
-                        return this.sourceMaps ? result : { code: result.code };
+                        return composeCaptureMap(
+                            this.sourceMaps || inputMap !== undefined ? result : { code: result.code },
+                            inputMap,
+                        );
                     }
                     log.debug('transformer', () => `oxc fallback to sucrase: ${filename}`);
                 }
                 rejectBundleTransformFallback(code, filename, kind);
-                // .cts keeps TS strip + unused imports (CJS require/exports intact).
-                return this.runSucrase(
+                return composeCaptureMap(this.runSucrase(
                     code, filename,
                     kind !== KIND_JSX && kind !== KIND_JS_TRANSFORM,
                     kind === KIND_TSX || kind === KIND_JSX,
                     mapKey,
                     kind === KIND_CTS,
-                );
+                    inputMap !== undefined,
+                ), inputMap);
             }
-            case KIND_JSON: return { code: `export default ${code};` };
+            case KIND_JSON:
+                if (inputMap !== undefined) throw new Error('Source maps require JavaScript payloads.');
+                return { code: `export default ${code};` };
             default:
                 log.debug('transformer', () => `passthrough: ${filename}`);
                 // No inline-map load here: string inputs (stdin/eval entries)
                 // have no file to resolve an annotation against. TS-family
                 // shebang sources pre-load in transformBytes; passthrough
                 // shebang sources load via the bytes-tail path.
-                return { code };
+                if (inputMap !== undefined) validateSourceMap(inputMap);
+                return { code, sourceMap: inputMap };
         }
     }
 
-    transformCaptureBytes(bytes: Uint8Array, filename: string, lang?: string, mapKey?: string): { code: string | Uint8Array; sourceMap?: string | Uint8Array | object } | null {
+    transformCaptureBytes(bytes: Uint8Array, filename: string, lang?: string, mapKey?: string, inputMap?: SourceMapInput): { code: string | Uint8Array; sourceMap?: SourceMapInput } | null {
         const kind = transformKind(bytes, filename, lang);
         switch (kind) {
             case KIND_TS:
@@ -137,10 +152,13 @@ export class Transformer {
                 if (bytes.byteLength >= 2 && bytes[0] === 35 && bytes[1] === 33) return null;
                 const oxc = this.getOxc();
                 if (!oxc) return null;
-                const result = oxc.transpileBytes(bytes, filename, mapKey, oxcLang(kind), false);
+                const result = oxc.transpileBytes(bytes, filename, mapKey, oxcLang(kind));
                 if (result !== null) {
                     log.debug('transformer', () => `oxc bytes: ${filename}`);
-                    return this.sourceMaps ? result : { code: result.code };
+                    return composeCaptureMap(
+                        this.sourceMaps || inputMap !== undefined ? result : { code: result.code },
+                        inputMap,
+                    );
                 }
                 rejectNonUtf8(bytes, filename);
                 return null;
@@ -150,7 +168,7 @@ export class Transformer {
     }
 
     /** transform from file bytes; prefer no JS string. Sucrase/shebang fall back. */
-    transformBytes(bytes: Uint8Array, filename: string, lang?: string, mapKey?: string): string | Uint8Array {
+    transformBytes(bytes: Uint8Array, filename: string, lang?: string, mapKey?: string, inputMap?: SourceMapInput): string | Uint8Array {
         const kind = transformKind(bytes, filename, lang);
         switch (kind) {
             case KIND_TS:
@@ -160,19 +178,18 @@ export class Transformer {
             case KIND_JSX: {
                 if (bytes.byteLength >= 2 && bytes[0] === 35 && bytes[1] === 33) {
                     const decoded = engine.decodeString(bytes);
-                    // Pre-load before delegating: transform() must not load
-                    // (string path), but this module is file-backed and will
-                    // reach the bytecode persist gate.
-                    this.loadInlineSourceMap(mapKey ?? filename, filename, decoded);
-                    return this.transform(decoded, filename, lang, mapKey);
+                    // The string transform cannot resolve file-backed annotations.
+                    if (inputMap === undefined) this.loadInlineSourceMap(mapKey ?? filename, filename, decoded);
+                    return this.transform(decoded, filename, lang, mapKey, inputMap);
                 }
                 const oxc = this.getOxc();
                 if (oxc) {
-                    const result = oxc.transpileBytes(bytes, filename, mapKey, oxcLang(kind), false);
+                    const result = oxc.transpileBytes(bytes, filename, mapKey, oxcLang(kind));
                     if (result !== null) {
                         log.debug('transformer', () => `oxc bytes: ${filename}`);
-                        if (this.sourceMaps && result.sourceMap) {
-                            this.registerSourceMap(mapKey ?? filename, result.sourceMap);
+                        if (this.sourceMaps || inputMap !== undefined) {
+                            const mapped = composeCaptureMap<string | Uint8Array>(result, inputMap);
+                            if (mapped.sourceMap) this.registerSourceMap(mapKey ?? filename, mapped.sourceMap, inputMap !== undefined);
                         }
                         return result.code;
                     }
@@ -187,12 +204,19 @@ export class Transformer {
                     kind === KIND_TSX || kind === KIND_JSX,
                     mapKey,
                     kind === KIND_CTS,
+                    inputMap,
                 );
             }
-            case KIND_JSON: return `export default ${engine.decodeString(bytes)};`;
+            case KIND_JSON:
+                if (inputMap !== undefined) throw new Error('Source maps require JavaScript payloads.');
+                return `export default ${engine.decodeString(bytes)};`;
             default: {
                 log.debug('transformer', () => `passthrough bytes: ${filename}`);
-                this.loadInlineSourceMapBytes(mapKey ?? filename, filename, bytes);
+                if (inputMap === undefined) this.loadInlineSourceMapBytes(mapKey ?? filename, filename, bytes);
+                else {
+                    validateSourceMap(inputMap);
+                    this.registerSourceMap(mapKey ?? filename, inputMap, true);
+                }
                 if (bytes.byteLength >= 2 && bytes[0] === 35 && bytes[1] === 33) {
                     // QuickJS receives passthrough bytes directly, so the
                     // string transform's shebang handling is otherwise
@@ -204,25 +228,21 @@ export class Transformer {
         }
     }
 
-    private registerSourceMap(name: string, sourceMap: string | Uint8Array | object): void {
+    private registerSourceMap(name: string, sourceMap: string | Uint8Array | object, strict = false): void {
         try {
-            smap.load(name, sourceMap);
-            this.runtimeMappedKeys.add(name);
+            const loaded = smap.load(name, sourceMap);
+            if (strict && loaded === 0) throw new Error(`Source map registration failed: ${name}`);
+            this.runtimeMappedKeys.set(name, sourceMap);
         } catch (e) {
+            if (strict) throw e;
             log.debug('transformer', () => `smap: ${name}: ${errMsg(e)}`);
         }
     }
 
-    /**
-     * Load a passthrough module's embedded sourceMappingURL map into the
-     * native runtime. Transpiled sources do not need this: oxc/Sucrase inject
-     * their maps under the same key. Opt-in because it costs one stat + read
-     * + JSON parse per annotated file.
-     */
-    loadInlineSourceMap(moduleKey: string, localPath: string, code: string, track = true): void {
+    private loadInlineSourceMap(moduleKey: string, localPath: string, code: string): void {
         if (!this.inlineSourceMaps) return;
         const url = embeddedSourceMapUrl(code);
-        if (url !== undefined) this.loadResolvedInlineSourceMap(moduleKey, localPath, url, track);
+        if (url !== undefined) this.loadResolvedInlineSourceMap(moduleKey, localPath, url);
     }
 
     /** Byte variant: only the tail is decoded, so multi-MB bundles stay cheap. */
@@ -230,10 +250,10 @@ export class Transformer {
         if (!this.inlineSourceMaps || bytes.byteLength === 0) return;
         const windowStart = Math.max(0, bytes.byteLength - INLINE_SOURCEMAP_TAIL_BYTES);
         const url = embeddedSourceMapUrlFromTail(engine.decodeString(bytes.subarray(windowStart)));
-        if (url !== undefined) this.loadResolvedInlineSourceMap(moduleKey, localPath, url, true);
+        if (url !== undefined) this.loadResolvedInlineSourceMap(moduleKey, localPath, url);
     }
 
-    private loadResolvedInlineSourceMap(moduleKey: string, localPath: string, url: string, track: boolean): void {
+    private loadResolvedInlineSourceMap(moduleKey: string, localPath: string, url: string): void {
         if (hasSchemeId(url)) {
             log.debug('transformer', () => `smap: ${moduleKey}: data URI / URL maps are not loaded`);
             return;
@@ -241,59 +261,13 @@ export class Transformer {
         const posix = toPosixPath(url);
         const mapPath = isAbsolute(posix) ? normalizePath(posix) : joinPaths(dirname(localPath), posix);
         try {
-            smap.load(moduleKey, readText(mapPath));
-            if (track) this.runtimeMappedKeys.add(moduleKey);
+            const sourceMap = readText(mapPath);
+            smap.load(moduleKey, sourceMap);
+            this.runtimeMappedKeys.set(moduleKey, sourceMap);
             log.debug('transformer', () => `smap: inline map loaded for ${moduleKey}`);
         } catch (e) {
             log.debug('transformer', () => `smap: ${moduleKey}: ${errMsg(e)}`);
         }
-    }
-
-    /** Strip TS/JSX for CJS; does not rewrite ESM import/export. */
-    transformForCjs(code: string, filename: string, lang?: string, mapKey?: string): string {
-        code = stripShebang(code);
-        const kind = sourceKind(filename, lang);
-        const isTypeScript = kind === KIND_TS || kind === KIND_CTS || kind === KIND_TSX;
-        const isJSX = kind === KIND_JSX || kind === KIND_TSX;
-        const bundleFeature = hasBundleFeatureImport(code, isTypeScript);
-        const decorators = hasDecoratorSyntax(code, isTypeScript, isJSX);
-        if (bundleFeature || decorators) {
-            const oxc = this.getOxc();
-            if (oxc) {
-                const prepass = isTypeScript || isJSX
-                    ? this.runSucrase(code, filename, isTypeScript, isJSX, mapKey, isTypeScript, true)
-                    : { code };
-                let lowered;
-                try {
-                    lowered = oxc.transpileCapture(prepass.code, filename, mapKey, 'js', true);
-                } catch (error) {
-                    if (error instanceof TransformError && prepass.sourceMap) {
-                        const original = traceSourceMap(prepass.sourceMap, error.line - 1, error.column - 1);
-                        if (original) {
-                            throw new TransformError(error.message, filename, original.line + 1, original.column + 1);
-                        }
-                    }
-                    throw error;
-                }
-                if (lowered !== null) {
-                    if (this.sourceMaps && lowered.sourceMap) {
-                        const sourceMap = prepass.sourceMap
-                            ? composeSourceMaps(lowered.sourceMap, prepass.sourceMap)
-                            : lowered.sourceMap;
-                        this.registerSourceMap(mapKey ?? filename, sourceMap);
-                    }
-                    return lowered.code;
-                }
-            }
-            rejectBundleTransformFallback(code, filename, kind);
-            return this.run(code, filename, isTypeScript, isJSX, mapKey, isTypeScript);
-        }
-        if (isTypeScript || isJSX) {
-            return this.run(code, filename, isTypeScript, isJSX, mapKey, isTypeScript);
-        }
-        log.debug('transformer', () => `cjs passthrough: ${filename}`);
-        this.loadInlineSourceMap(mapKey ?? filename, filename, code);
-        return code;
     }
 
     private run(
@@ -303,13 +277,13 @@ export class Transformer {
         isJSXEnabled: boolean,
         mapKey?: string,
         keepUnusedImports = false,
-        preserveDecorators = false,
+        inputMap?: SourceMapInput,
     ): string {
-        const result = this.runSucrase(
+        const result = composeCaptureMap(this.runSucrase(
             code, filename, isTypeScriptEnabled, isJSXEnabled, mapKey,
-            keepUnusedImports, preserveDecorators,
-        );
-        if (result.sourceMap) this.registerSourceMap(mapKey ?? filename, result.sourceMap);
+            keepUnusedImports, inputMap !== undefined,
+        ), inputMap);
+        if (result.sourceMap) this.registerSourceMap(mapKey ?? filename, result.sourceMap, inputMap !== undefined);
         return result.code;
     }
 
@@ -320,16 +294,16 @@ export class Transformer {
         isJSXEnabled: boolean,
         mapKey?: string,
         keepUnusedImports = false,
-        preserveDecorators = false,
+        captureSourceMap = false,
     ): { code: string; sourceMap?: object } {
         try {
             const name = mapKey ?? filename;
-            if (preserveDecorators || this.sourceMaps &&
+            if (captureSourceMap || this.sourceMaps &&
                 hasDecoratorSyntax(code, isTypeScriptEnabled, isJSXEnabled)) {
                 return transformCnoCapture(
                     code, name, isTypeScriptEnabled, isJSXEnabled,
                     this.jsxPragma, this.jsxFragmentPragma, name,
-                    keepUnusedImports, preserveDecorators,
+                    keepUnusedImports,
                 );
             }
             return { code: transformCnoCode(
@@ -340,7 +314,6 @@ export class Transformer {
                 this.jsxPragma,
                 this.jsxFragmentPragma,
                 keepUnusedImports,
-                preserveDecorators,
             ) };
         } catch (e) {
             throw this.toTransformError(e, filename);
@@ -374,13 +347,6 @@ export class Transformer {
         }
         return err(ErrorKind.TransformError, `Transform failed (${filename}): ${clean}`);
     }
-}
-
-export function isPassthroughSource(filename: string): boolean {
-    const kind = sourceKind(filename);
-    // .cts needs TS strip (transformForCjs / transform); not plain JS passthrough.
-    return kind !== KIND_TS && kind !== KIND_CTS && kind !== KIND_TSX
-        && kind !== KIND_JSX && kind !== KIND_JSON;
 }
 
 /**
@@ -431,18 +397,6 @@ function matchSourceMapAnnotation(line: string, mayBeTruncatedHead: boolean): st
         if (endAnchored) return endAnchored[1];
     }
     return undefined;
-}
-
-/** Public gate for the bytecode caches: annotated passthrough modules must
- *  stay source-cached, because their map lives in the runtime, not in .jsc. */
-export function hasEmbeddedSourceMap(text: string): boolean {
-    return embeddedSourceMapUrl(text) !== undefined;
-}
-
-export function hasEmbeddedSourceMapBytes(bytes: Uint8Array): boolean {
-    if (bytes.byteLength === 0) return false;
-    const windowStart = Math.max(0, bytes.byteLength - INLINE_SOURCEMAP_TAIL_BYTES);
-    return embeddedSourceMapUrlFromTail(engine.decodeString(bytes.subarray(windowStart))) !== undefined;
 }
 
 function transformKind(source: string | Uint8Array, filename: string, lang?: string): number {

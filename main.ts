@@ -1,356 +1,168 @@
-// main.ts
-
-import { isParseWorker, runParseWorker } from './src/parse';
-import { createConfig, loadConfigFile, CLI_TPL } from './src/config';
-import { createRuntime } from './src/runtime/index';
-import { loadTasks } from './src/task';
-import { LockStore } from './src/lock';
-import { fatal, formatError } from './src/errors';
-import { dirname, normalizePath, isAbsolute, joinPaths, cwd as posixCwd, toPosixPath } from './src/utils/path';
-import type { ConfigOptions, RuntimeConfig } from './src/types';
-import { log } from './src/utils/log';
-import { stripJsonc } from './src/utils/misc';
+import { createConfig, loadConfigFile, parseSize } from './src/config';
+import { err, ErrorKind, fatal, formatError } from './src/errors';
+import { installEventReceiver, PRIORITY_FALLBACK } from './src/runtime/event-mux';
+import { resources } from './src/runtime/resources';
+import { createStandaloneLoader } from './src/runtime/standalone';
+import type { ConfigOptions } from './src/types';
+import { cwd, dirname, fileUrlToPath, joinPaths, resolvePath, schemeId, toPosixPath } from './src/utils/path';
 import { version } from './package.json';
 
-const os = import.meta.use('os');
 const console = import.meta.use('console');
 const engine = import.meta.use('engine');
+const os = import.meta.use('os');
 const worker = import.meta.use('worker');
-const fs = import.meta.use('fs');
 
-interface WorkerData { __cts_entry: string; name?: string }
-
-// ---------------------------------------------------------------------------
-// Colour helpers (always applied — isTTY is checked inside C)
-// ---------------------------------------------------------------------------
-
-const isTTY = os.guessHandle(os.STDIN_FILENO) == 'tty';
-const C = {
-    bold: (s: string) => isTTY ? `\x1b[1m${s}\x1b[0m` : s,
-    cyan: (s: string) => isTTY ? `\x1b[36m${s}\x1b[0m` : s,
-    dim:  (s: string) => isTTY ? `\x1b[2m${s}\x1b[0m`  : s,
-    green:(s: string) => isTTY ? `\x1b[32m${s}\x1b[0m` : s,
-    warn: (s: string) => isTTY ? `\x1b[33m${s}\x1b[0m` : s,
+const BOOLEAN_FLAGS: Record<string, Partial<ConfigOptions>> = {
+    '--no-lock': { disableLock: true },
+    '--frozen': { frozen: true },
+    '--cached-only': { cachedOnly: true },
+    '--disable-cache': { enableCache: false },
+    '--no-http': { enableHttp: false },
+    '--no-jsr': { enableJsr: false },
+    '--no-node': { enableNode: false },
+    '--no-oxc': { enableOxc: false },
+    '--silent': { silent: true },
 };
 
-// ---------------------------------------------------------------------------
-// Help & version
-// ---------------------------------------------------------------------------
+interface Invocation {
+    readonly action: 'run' | 'eval' | 'help' | 'version';
+    readonly config: Partial<ConfigOptions>;
+    readonly input?: string;
+}
 
-function showVersion(): void {
-    console.log(`cts/${version}`);
+function parseInvocation(argv: readonly string[]): Invocation {
+    const config: Partial<ConfigOptions> = {};
+    let action: Invocation['action'] = 'run';
+    let command = false;
+    for (let index = 0; index < argv.length; index++) {
+        const token = argv[index]!;
+        if (!command && (token === 'run' || token === 'eval')) {
+            action = token;
+            command = true;
+            continue;
+        }
+        if (token === '--help' || token === '-h' || !command && token === 'help') {
+            return { action: 'help', config };
+        }
+        if (token === '--version' || token === '-v' || !command && token === 'version') {
+            return { action: 'version', config };
+        }
+        if (token === '--') return { action, config, input: argv[index + 1] };
+        if (!token.startsWith('-')) return { action, config, input: token };
+        if (Object.hasOwn(BOOLEAN_FLAGS, token)) {
+            Object.assign(config, BOOLEAN_FLAGS[token]);
+            continue;
+        }
+        const equal = token.indexOf('=');
+        const name = equal === -1 ? token : token.slice(0, equal);
+        if (!['--cache-dir', '--lock-dir', '--memory-limit', '--max-stack-size', '--eval', '-e'].includes(name)) {
+            throw err(ErrorKind.InvalidSpecifier, `Unknown option '${token}'; use cts --help`);
+        }
+        const value = equal === -1 ? argv[++index] : token.slice(equal + 1);
+        if (value === undefined || equal === -1 && value.startsWith('--')) {
+            throw err(ErrorKind.InvalidSpecifier, `Option '${name}' requires a value`);
+        }
+        switch (name) {
+            case '--cache-dir': config.cacheDir = value; break;
+            case '--lock-dir': config.lockDir = value; break;
+            case '--memory-limit': config.memoryLimit = parseSize(value); break;
+            case '--max-stack-size': config.maxStackSize = parseSize(value); break;
+            default: return { action: 'eval', config, input: value };
+        }
+    }
+    return { action, config };
 }
 
 function showHelp(): void {
-    console.log(`
-${C.bold('cts2')} v${version} — TypeScript runner for circu.js
+    console.log(`cts/${version} — TypeScript module loader for circu.js
 
-${C.bold('USAGE')}
-  ${C.cyan('cts')} [options] ${C.cyan('<file.ts>')} [args…]
-  ${C.cyan('cts cache')}                    Cache deps from deno.json + package.json
-  ${C.cyan('cts cache')} ${C.cyan('<file.ts>')}       BFS from entry file + write lock
-  ${C.cyan('cts task')}                  List deno.json tasks
-  ${C.cyan('cts task')} ${C.cyan('<name>')} [args…]   Run a deno.json task
-  ${C.cyan('cts --eval')} ${C.cyan('<code>')}         Evaluate inline TypeScript code
+Usage:
+  cts [run] [options] <entry> [args...]
+  cts eval [options] <code> [args...]
+  cts --eval <code> [args...]
 
-${C.bold('OPTIONS')}
-  ${C.cyan('--cache-dir')} <path>      Cache directory ${C.dim('(default: ~/.cts)')}
-  ${C.cyan('--polyfill')} <file>       Load a polyfill before the entry file
-  ${C.cyan('--precache')}              Pre-download deps then run
-  ${C.cyan('--no-lock')}               Disable lock file entirely
-  ${C.cyan('--frozen')}                Fail if any import is missing from lock
-  ${C.cyan('--lock-dir')} <path>       Directory for cts.lock ${C.dim('(default: entry dir)')}
-  ${C.cyan('--no-http')}               Disable http/https imports
-  ${C.cyan('--no-jsr')}                Disable jsr: imports
-  ${C.cyan('--no-node')}               Disable Node.js compatibility
-  ${C.cyan('--silent')}                Suppress download progress
-  ${C.cyan('--disable-cache')}         Skip JSC bytecode cache
-  ${C.cyan('--memory-limit')} <size>   e.g. ${C.cyan('256MB')}, ${C.cyan('1GB')}
-  ${C.cyan('--max-stack-size')} <n>    e.g. ${C.cyan('4MB')}
-  ${C.cyan('--jsr-cache-ttl')} <days>  JSR metadata TTL ${C.dim('(default: 7)')}
-  ${C.cyan('--eval')} ${C.cyan('<code>')}           Evaluate inline TypeScript code
-  ${C.cyan('--version')}, ${C.cyan('-v')}           Print version
-  ${C.cyan('--help')}, ${C.cyan('-h')}              Print this message
+Options:
+  --cache-dir <path>       Source and compiled-artifact cache
+  --lock-dir <path>        Read an existing cts.lock from this directory
+  --no-lock               Use in-memory resolution state
+  --frozen                Require existing lock resolutions
+  --cached-only           Refuse dependency downloads
+  --disable-cache         Disable compiled-artifact caching
+  --no-http / --no-jsr     Disable the corresponding protocols
+  --no-node / --no-oxc     Disable Node resolution or OXC acceleration
+  --memory-limit <size>    Engine memory limit, such as 256MB
+  --max-stack-size <size>  Engine stack limit, such as 4MB
+  --silent                Suppress loader progress
+  --help, -h              Print help
+  --version, -v           Print version
 
-${C.bold('ENVIRONMENT')}
-  ${C.cyan('CTS_CACHE_DIR')}     Override cache directory
-  ${C.cyan('CTS_SILENT')}        Suppress output ${C.dim('(true/false)')}
-  ${C.cyan('CTS_POLYFILL')}      Specific polyfill to use. Especially useful with \`${C.cyan('cno task')}\`
-  ${C.cyan('CTS_MEMORY_LIMIT')}  Memory limit ${C.dim('(default: 1GB)')}
-  ${C.cyan('CTS_MAX_STACK_SIZE')}  Max stack size ${C.dim('(default: 0)')}
-  ${C.cyan('DEBUG')}             Debug categories: ${C.cyan('resolver')}, ${C.cyan('npm')}, ${C.cyan('jsr')}, ${C.cyan('lock')}, ${C.cyan('cjs')}, ${C.cyan('loader')}, ${C.cyan('config')}, ${C.cyan('stack')}, ${C.cyan('*')}
-    `.trim());
-
-    if (!isTTY)
-        console.warn('Note: You are running in a non-TTY environment. Some output may be suppressed.');
+Options stop at the entry or code. Native os.args remains unchanged.
+Cache installation, tasks, and compatibility APIs belong to the host application.`);
 }
 
-// ---------------------------------------------------------------------------
-// Helpers
-// ---------------------------------------------------------------------------
-
-function entryAndDir(raw: string): { entry: string; dir: string } {
-    const hasProto = /^[a-z][a-z0-9+\-.]*:/i.test(raw) && !raw.startsWith('/');
-    // Normalize the raw path: resolve relative to cwd, normalize separators
-    let entry: string;
-    if (hasProto || raw.startsWith('/') || isAbsolute(raw)) {
-        entry = toPosixPath(raw);
-    } else {
-        // Relative path: resolve against cwd, normalize to forward slashes
-        entry = normalizePath(joinPaths(posixCwd(), toPosixPath(raw)));
-    }
-    return { entry, dir: hasProto ? posixCwd() : dirname(entry) };
+function entryPath(raw: string): string {
+    return schemeId(raw) === null ? resolvePath(toPosixPath(raw)) : raw;
 }
 
-// Known flags from config — used to warn on typos
-const KNOWN_FLAGS = new Set(Object.keys(CLI_TPL));
-
-function warnUnknownFlags(parsed: Record<string, any>): void {
-    for (const k of Object.keys(parsed)) {
-        if (!k.startsWith('_') && !KNOWN_FLAGS.has(k))
-            console.error(`${C.warn('⚠')} Unknown flag ${C.cyan('--' + k)} — run ${C.cyan('cts --help')} for options`);
-    }
+function entryDirectory(entry: string): string {
+    const scheme = schemeId(entry);
+    return scheme === 'file' ? dirname(fileUrlToPath(entry)) : scheme === null ? dirname(entry) : cwd();
 }
 
-// ---------------------------------------------------------------------------
-// Subcommands
-// ---------------------------------------------------------------------------
-
-async function runCacheCmd(args: string[], baseCfg: Partial<ConfigOptions>): Promise<void> {
-    const raw = args[0];
-    if (!raw) {
-        await runCacheNoArgs(baseCfg);
-        return;
+async function run(invocation: Invocation): Promise<void> {
+    const { input, action } = invocation;
+    if (input === undefined || action === 'run' && input.length === 0) {
+        throw err(ErrorKind.InvalidSpecifier, `cts ${action} requires ${action === 'eval' ? 'code' : 'an entry'}; use cts --help`);
     }
-    const { entry, dir } = entryAndDir(raw);
-    const cfg            = { ...loadConfigFile(dir), ...baseCfg, silent: false, disableLock: false };
-    const runtime        = createRuntime(cfg, dir);
-    let info;
+    const entry = action === 'eval' ? joinPaths(cwd(), '<eval>.ts') : entryPath(input);
+    const config = createConfig({ ...loadConfigFile(entryDirectory(entry)), ...invocation.config });
+    const loader = createStandaloneLoader(config);
+    const stopEvents = installEventReceiver('cts-standalone', (name, data, context) => {
+        if (name === engine.EventType.EXIT) {
+            loader.dispose();
+            resources.release();
+            stopEvents();
+            return undefined;
+        }
+        if (context.handled) return undefined;
+        if (name !== engine.EventType.JOB_EXCEPTION && name !== engine.EventType.UNHANDLED_REJECTION) return undefined;
+        const rejection = name === engine.EventType.UNHANDLED_REJECTION;
+        const reason = rejection && Array.isArray(data) ? data[1] : data;
+        console.error(formatError(reason, rejection ? 'unhandled promise rejection' : 'unhandled job exception'));
+        os.setExitCode(1);
+        return !rejection;
+    }, PRIORITY_FALLBACK);
     try {
-        info = runtime.resolver.resolve(entry, `${os.cwd}/<cache-cmd>`);
-    } catch (e) {
-        console.error(`${C.warn('⚠')} Cannot resolve entry: ${entry}`);
-        console.error(`  ${(e instanceof Error ? e.message : String(e))}`);
-        os.exit(1);
-        return;
-    }
-    await runtime.precache(info.specPath, info.localPath);
-    const lockDir = cfg.lockDir ?? dir;
-    console.log(`${C.green('✔')} ${runtime.resolver.lockSize} modules cached`);
-    console.log(C.dim(`  Lock: ${lockDir}/cts.lock`));
-}
-
-async function runCacheNoArgs(baseCfg: Partial<ConfigOptions>): Promise<void> {
-    const dir = os.cwd;
-    const cfg = { ...loadConfigFile(dir), ...baseCfg, silent: false, disableLock: false };
-    const runtime = createRuntime(cfg, dir);
-    const specs = collectSpecifiers(dir);
-
-    if (specs.size === 0) {
-        console.error(`${C.warn('⚠')} No imports in deno.json or dependencies in package.json`);
-        os.exit(1); return;
-    }
-
-    await runtime.precacheFromSpecifiers([...specs], dir);
-
-    const lockDir = cfg.lockDir ?? dir;
-    console.log(`${C.green('✔')} ${runtime.resolver.lockSize} modules cached`);
-    console.log(C.dim(`  Lock: ${lockDir}/cts.lock`));
-}
-
-function collectSpecifiers(dir: string): Set<string> {
-    const specs = new Set<string>();
-
-    // deno.json / deno.jsonc imports
-    for (const name of ['deno.json', 'deno.jsonc']) {
-        const p = joinPaths(dir, name);
-        if (!fs.exists(p)) continue;
-        let dc: Record<string, any> | null = null;
-        try { dc = JSON.parse(stripJsonc(engine.decodeString(fs.readFile(p)))); } catch {}
-        if (dc?.imports && typeof dc.imports === 'object') {
-            for (const [, value] of Object.entries(dc.imports)) {
-                if (typeof value === 'string' && value.trim()) {
-                    specs.add(value);
-                }
-            }
+        if (action === 'eval') {
+            loader.resolver.entry = entry;
+            await loader.runtime.evaluateSourceEntry(input, entry, { lang: 'ts' });
+        } else {
+            const location = await loader.runtime.resolveAsync(entry, joinPaths(cwd(), '<entry>'));
+            loader.resolver.entry = location.specPath;
+            loader.runtime.setEntry(location);
+            await loader.runtime.evaluate(location);
         }
-        // Don't break — also check package.json
-    }
-
-    // package.json runtime deps only (devDeps can dominate no-arg cache).
-    const pkgP = joinPaths(dir, 'package.json');
-    if (fs.exists(pkgP)) {
-        let pkg: Record<string, any> | null = null;
-        try { pkg = JSON.parse(engine.decodeString(fs.readFile(pkgP))); } catch {}
-        if (pkg) {
-            for (const field of ['dependencies'] as const) {
-                const deps = pkg[field];
-                if (!deps || typeof deps !== 'object') continue;
-                for (const [name, version] of Object.entries(deps)) {
-                    if (typeof version === 'string') {
-                        specs.add(`npm:${name}@${version}`);
-                    }
-                }
-            }
-        }
-    }
-
-    return specs;
-}
-
-async function runTaskCmd(args: string[]): Promise<void> {
-    const lockStore = new LockStore(os.cwd, true);
-    try {
-        const result = loadTasks(os.cwd, lockStore);
-        if (!result) {
-            fatal(new Error(
-                'No deno.json with tasks found in current directory or any parent.\n' +
-                'Create a deno.json with a "tasks" field.'
-            ), 'cts task');
-        }
-        const { runner, configPath } = result;
-        if (!args.length || args[0] === '--list') {
-            console.log(C.dim(`Tasks from ${configPath}`));
-            runner.list();
-            return;
-        }
-        const [name, ...rest] = args;
-        const code = await runner.run(name!, rest);
-        if (code !== 0) os.exit(code);
-    } finally {
-        lockStore.close();
+    } catch (error) {
+        stopEvents();
+        loader.dispose();
+        resources.release();
+        throw error;
     }
 }
 
-// ---------------------------------------------------------------------------
-// Main run
-// ---------------------------------------------------------------------------
-
-async function run(
-    entry: string, dir: string,
-    cfg: Partial<ConfigOptions>,
-    extra: Record<string, any> = {},
-    precache = false,
-): Promise<void> {
-    const runtime = createRuntime(cfg, dir);
-
-    if (runtime.config.polyfill) {
-        try {
-            await runtime.loadPolyfill(runtime.config.polyfill);
-        }
-        catch (e) { fatal(e, `loading polyfill ${runtime.config.polyfill}`); }
-    }
-
-    if (precache) {
-        try {
-            const info = runtime.resolver.resolve(entry, `${os.cwd}/<precache>`);
-            await runtime.precache(info.specPath, info.localPath);
-        } catch (e) {
-            // Non-fatal: pre-cache failure just means slower startup, not broken program
-            console.error(formatError(e, 'pre-caching'));
-        }
-    }
-
-    try {
-        const mod = await runtime.loadEntry(entry, extra);
-        await mod.eval();
-    } catch (e) { fatal(e, entry); }
-
-    runtime.flushLock();
-}
-
-async function runEval(code: string, baseCfg: Partial<ConfigOptions>): Promise<void> {
-    const evalPath = joinPaths(posixCwd(), '<eval>.ts');
-    const fileCfg  = loadConfigFile(os.cwd);
-    const cfg      = { ...fileCfg, ...baseCfg };
-    const runtime  = createRuntime(cfg, os.cwd);
-
-    if (runtime.config.polyfill) {
-        try { await runtime.loadPolyfill(runtime.config.polyfill); }
-        catch (e) { fatal(e, `loading polyfill ${runtime.config.polyfill}`); }
-    }
-
-    const meta: Record<string, any> = { main: true };
-    try {
-        const mod = runtime.loadSourceEntry(code, evalPath, meta);
-        await mod.eval();
-    } catch (e) { fatal(e, '<eval>'); }
-
-    runtime.flushLock();
-}
-
-async function runMain(): Promise<void> {
-    const cli    = createConfig({}, os.args.slice(1)) as RuntimeConfig & Record<string, any>;
-
-    // --help, -h
-    if (cli['help'] || cli['h']) {
-        showHelp();
-        os.exit(0);
-    }
-
-    // --version, -v
-    if (cli['version'] || cli['v']) {
-        showVersion();
-        os.exit(0);
-    }
-
-    // --eval <code>
-    if (cli['eval']) {
-        const code = cli['eval'];
-        if (!code || typeof code !== 'string') {
-            console.error('Usage: cts -e "<code>"');
-            os.exit(1);
-        }
-        await runEval(code, {
-            disableLock: cli['no-lock'], lockDir: cli['lock-dir'],
-            cacheDir: cli.cacheDir, silent: cli.silent,
-            polyfill: cli.polyfill,
-        });
-        return;
-    }
-
-    // sub command
-    switch (cli._) {
-        case 'cache':
-            await runCacheCmd(cli._args ?? [], {
-                disableLock: cli['no-lock'], lockDir: cli['lock-dir'],
-                cacheDir: cli.cacheDir, silent: cli.silent,
-            });
-            return;
-        case 'task':
-            await runTaskCmd(cli._args ?? []);
-            return;
-        case undefined:
-            showHelp();
-            os.exit(1);
-    }
-
-    // Warn on unknown flags (use raw CLI args, not normalized config)
-    warnUnknownFlags(cli._cli ?? cli);
-
-    const { entry, dir } = entryAndDir(cli._!);
-    // Note: os.args modification removed to avoid affecting runtime behavior
-    const fileCfg = loadConfigFile(dir);
-
-    await run(entry, dir, {
-        ...fileCfg,
-        ...cli,
-    }, {}, !!cli.precache);
-}
-
-async function runWorker(): Promise<void> {
-    const data = worker.workerData as WorkerData;
-    const { entry, dir } = entryAndDir(data.__cts_entry);
-    await run(entry, dir, loadConfigFile(dir), { name: data.name });
-}
-
-{
+async function main(): Promise<void> {
     if (worker.isWorker) {
-        log.debug('worker', () => `worker start, userdata=`, worker.workerData);
+        const data = worker.workerData;
+        if (data === null || typeof data !== 'object' || !('__cts_entry' in data) || typeof data.__cts_entry !== 'string') {
+            throw err(ErrorKind.InvalidSpecifier, 'A standalone CTS worker requires a string __cts_entry');
+        }
+        await run({ action: 'run', input: data.__cts_entry, config: {} });
+        return;
     }
-    
-    const boot = worker.isWorker
-        ? (isParseWorker() ? runParseWorker() : runWorker())
-        : runMain();
-    boot.catch(e => fatal(e));
+    const invocation = parseInvocation(os.args.slice(1));
+    if (invocation.action === 'help' || os.args.length === 1) showHelp();
+    else if (invocation.action === 'version') console.log(`cts/${version}`);
+    else await run(invocation);
 }
+
+main().catch(error => fatal(error));

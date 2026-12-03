@@ -49,7 +49,6 @@ export class BlobHandler implements ProtocolHandler {
         const info: ModuleInfo = {
             specPath: spec,
             localPath,
-            format: 'esm',
             fileKind: mimeToKind(mime),
         };
         this.resolved.set(spec, info);

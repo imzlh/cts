@@ -1,198 +1,126 @@
 # cts
 
-`cts` is the TypeScript loader used by `cno-cli`. It resolves modules, reads and
-transforms source, compiles modules for `circu.js`, and maintains the resolution
-lock/cache used by `cno cache` and `cno run`.
+CTS is the module loader used by `cno-cli` and `circu.js`. It resolves module
+identities, transforms source, prepares QuickJS module graphs, and evaluates
+JavaScript, TypeScript, JSON, WASM, text, and byte payloads.
 
-It is not the Web/Deno/Node polyfill layer. Those APIs live in `../cno`.
+JavaScript and TypeScript share one module pipeline. File extensions and
+package conditions select resolution and language processing, not separate
+CJS and ESM execution modes. Every source module can use imports, exports,
+`require`, `module`, and `exports` through module-local host bindings.
 
-## Main Responsibilities
-
-- Resolve `file:`, `npm:`, `jsr:`, `http:`, `https:`, `node:`, and `data:`
-  specifiers.
-- Apply import maps, TypeScript path aliases, package exports/imports, and
-  Node builtin aliases.
-- Transform TypeScript, TSX, JSX, and CommonJS/ESM bridge code.
-- Load ESM, CJS, JSON, text, binary, and WASM modules.
-- Cache transformed bytecode under the CTS cache directory.
-- Maintain `cts.lock` as a resolution cache.
-- Pre-scan dependency graphs for `cno cache`.
+CTS does not install Web, Deno, Node, or Bun compatibility APIs. The host
+application owns those APIs, command workflows, dependency installation,
+lifecycle scripts, and persistent lock updates.
 
 ## Architecture
 
 ```text
-api/
-  public exports used by cno-cli
-
-runtime/
-  TypeScriptRuntime composition root
-  installs engine hooks and owns resolver/compiler/resources
-
-resolve/
-  ModuleResolver and protocol handlers
-  produces ModuleInfo records
-
-source/
-  source reading, transform, bytecode cache
-
-compile/
-  ESM compiler, CJS loader, CJS/ESM bridge, WASM loader
+model/        identities, payloads, requests, and numeric module states
+graph/        records, staged transactions, and the QuickJS module driver
+load/         source-provider contracts, resolver adapter, and inline sources
+extensions/   runtime-scoped protocols, transforms, and conditions
+resolve/      files, packages, registries, import maps, and recorded pack edges
+source/       OXC/Sucrase transforms and identity-keyed compiled artifacts
+compile/      one compiler for all source modules and payload adapters
+runtime/      V4Runtime composition and optional engine-hook installation
+api/          public loader exports
 ```
 
-The hot path for a normal run is:
+`V4Runtime` accepts a `SourceLoader`. It does not create a package resolver,
+install compatibility globals, or take over engine hooks automatically.
+`ResolverSourceLoader` adapts `ModuleResolver` to that contract;
+`LoaderExtensions` adds custom protocols and synchronous transform middleware.
+`installEngineHooksV4()` connects one runtime to the current QuickJS context.
 
-```text
-createRuntime()
-  -> ModuleResolver.resolve(entry)
-  -> ModuleCompiler.load(info)
-  -> engine.Module evaluation
+Static dependency graphs are compiled in staged native transactions and
+published only after validation. Dynamic imports and `require` use the same
+module identities and records. Synchronous loading rejects unresolved
+top-level-await evaluation instead of exposing an incomplete result.
+
+## Embedding
+
+The public entry is `src/api/index.ts`. The simplest resolver-backed setup is:
+
+```ts
+import { createConfig, createStandaloneLoader } from './src/api/index';
+
+const loader = createStandaloneLoader(createConfig({ cacheDir: '/tmp/cts-cache' }));
+try {
+    const exports = await loader.runtime.evaluateEntry('/work/app.ts', '/work/<entry>');
+    console.log(exports);
+} finally {
+    loader.dispose();
+}
 ```
 
-The hot path for cache preparation is:
+Dispose only when all work owned by the loaded application has finished.
+Entry evaluation can complete before timers, workers, or later dynamic imports.
+The factory installs engine hooks and owns its resolver, extensions, and
+runtime; disposal is idempotent and does not close another runtime's shared
+connection pools. It opens resolution locks read-only and never runs install
+scripts or persists lock updates.
 
-```text
-TypeScriptRuntime.runPrecache()
-  -> DepScanner
-  -> ModuleResolver.resolveAsync()
-  -> ParseDriver.scanFile() workers
-  -> optional node_modules materialization
-  -> optional npm lifecycle scripts
-  -> ParseDriver transform workers
-  -> main-thread QuickJS bytecode compile
-```
+For a custom source service, construct `V4Runtime` directly with a `SourceLoader`
+and install engine hooks only when the host needs native import dispatch.
+Provider and extension contracts, numeric payload/state enums, graph types,
+transformers, and compiled-artifact storage are exported alongside the runtime.
+There is no legacy `TypeScriptRuntime` or `ParseDriver` API.
 
-## Key Files
+## Standalone Entry
 
-| File | Purpose |
-| --- | --- |
-| `src/api/index.ts` | Public API barrel for the CLI |
-| `src/runtime/index.ts` | Runtime composition, lock target selection, precache lifecycle |
-| `src/runtime/hooks.ts` | `engine.onModule()` hook installation |
-| `src/resolve/index.ts` | Main resolver and three-level cache |
-| `src/resolve/protocols/npm.ts` | npm package download/cache handling |
-| `src/resolve/protocols/node.ts` | Node builtin polyfill resolution |
-| `src/resolve/linker.ts` | `--npm-mode` node_modules materialization |
-| `src/source/transform.ts` | OXC/Sucrase transform boundary and diagnostics |
-| `src/compile/index.ts` | ModuleCompiler facade |
-| `src/compile/esm.ts` | ESM loading and bytecode cache use |
-| `src/compile/cjs.ts` | CommonJS execution and `require()` |
-| `src/compile/bridge.ts` | CJS/ESM interop |
-| `src/deps.ts` | Dependency scanner used by precache |
-| `src/parse.ts` | Worker-backed scan/compile driver |
-| `src/config.ts` | Config, env, CLI, and cache directory setup |
-| `src/lock.ts` | SQLite-backed lock store |
-
-## Internal Bridge Discovery
-
-CTS and the Node compatibility layer use an internal bridge for operations
-such as `require()` and `node:module` interop. When available, the native
-[`evbus`](../circu.js/README.md#runtime-local-event-bus) registry lets contexts
-in the same QuickJS runtime discover the same bridge object. The current
-namespace/key are `cts.internal` / `bridge`; this is internal coordination,
-not a user-facing package API.
-
-Bridge discovery also checks the legacy `globalThis[Symbol.for('cts.internal')]`
-slot when the native registry or a valid shared bridge is unavailable. That
-fallback supports older runtimes and existing installations, but the property
-is local to a global object: it does not reproduce evbus sharing across
-sandbox contexts. Workers have separate runtimes and do not share either
-registry. See the [CTS registry](src/compile/internal-registry.ts) and
-[CNO bridge](../cno/src/node/_internal/cts-bridge.ts) for the implementation.
-
-## Resolution Cache
-
-`ModuleResolver` uses three resolution layers:
-
-```text
-L1: source key -> specPath
-L2: specPath -> ModuleInfo
-L3: protocol handler dispatch
-```
-
-The lock is a cache of resolution results, not a package manager lockfile. Only
-`cno cache` persists it by default. Runtime commands open it read-only when it
-exists.
-
-## Configuration Priority
-
-Runtime config is assembled from:
-
-```text
-defaults
-  -> environment variables
-  -> caller-provided config
-  -> CLI flags parsed from os.args
-```
-
-`loadConfigFile()` also reads nearby `tsconfig.json`, `deno.json`,
-`deno.jsonc`, and `package.json` for import maps, path aliases, and
-`cts.nodeModulesMode`.
-
-Useful environment variables:
-
-```text
-CTS_CACHE_DIR
-CTS_LOCK_DIR
-CTS_DISABLE_CACHE
-CTS_ENABLE_HTTP
-CTS_ENABLE_JSR
-CTS_ENABLE_NODE
-CTS_ENABLE_OXC
-CTS_NO_OXC
-CTS_SILENT
-CTS_MEMORY_LIMIT
-CTS_MAX_STACK_SIZE
-CTS_WORKERS
-NPM_CONFIG_REGISTRY
-NPM_TOKEN
-```
-
-## OXC And Sucrase
-
-When enabled, CTS tries to load the `oxc` native extension. OXC is used for
-fast import scanning and transform. Sucrase remains the fallback path.
-
-The transform boundary is `src/source/transform.ts`. Structured transform
-diagnostics should use `TransformError` from `src/errors.ts` when line and
-column data are available.
-
-## node_modules Materialization
-
-CTS normally resolves npm packages from a flat cache:
-
-```text
-<cacheDir>/npm/<name>@<version>/
-```
-
-**Install** owns store-internal soft links (`storePkg/node_modules/dep` → store).
-**Materialize never writes under the store** — only the project `node_modules`.
+The bundled `main.ts` is deliberately small:
 
 ```sh
-cno cache --npm-mode=soft
-cno cache --npm-mode=hard
+cts app.ts script-argument --script-option
+cts run --cache-dir /tmp/cts-cache app.ts
+cts eval 'export const answer: number = 42'
+cts --eval 'console.log("hello")'
+cts --help
+cts --version
 ```
 
-- `soft` — project-root symlinks into the flat store; nested resolution walks
-  install-owned store links.
-- `hard` — hard-link package bodies into the project tree (skip store
-  `node_modules`), expand package.json deps under project-side paths; cycles
-  soft-link back to the store.
+Only loader options before the entry or code are interpreted. `--` ends option
+parsing, and the native `os.args` array remains unchanged. Local entries read
+nearby import-map and TypeScript configuration; remote entries use the current
+directory as their configuration context.
+
+The default resolution lock is `<cacheDir>/cts.lock`; `--lock-dir` selects an
+existing lock directory. `--no-lock` uses in-memory state, and `--frozen`
+requires recorded resolutions. Source downloads and compiled artifacts may
+populate the cache, but the entry never writes the resolution lock. It keeps
+the loader alive until native exit so later imports remain available.
+
+There are no `cache`, `task`, project-script, setup, or compatibility commands.
+Use the host application's workflows, such as `cno cache` and `cno task`.
+Native workers launched through this entry require a string `__cts_entry`
+in their worker data; they do not parse the parent process's arguments.
+
+## Resolution And Caches
+
+Built-in resolution handles `file:`, `npm:`, `jsr:`, HTTP(S), `node:`, `data:`,
+and setup-managed Bun identities. Import maps, path aliases, package
+`exports`/`imports`, request conditions, and canonical identity are preserved.
+Node and Bun implementations remain host-provided sources, not CTS APIs.
+
+`cts.lock` records authoritative resolved state. `cno cache` owns persistent
+updates and optional `node_modules` materialization. Compiled artifacts include
+an identity/source/transform key and a native ABI fingerprint; unavailable or
+incompatible artifacts fall back to source preparation.
+
+JSPACK containers retain source payloads and typed graph edges under canonical
+`pack:` identities. They load lazily without extracting every module and never
+resolve a missing edge against the original filesystem or network. Node and
+Bun edges remain external to the container.
+
+OXC is the optional native transform and import scanner; Sucrase is the
+fallback. Both feed the same loader contracts. Parser and decorator conformance
+tests belong to their transformer projects, not to application CLI tests.
 
 ## Development
 
-In a `cno-cli` checkout, the sibling repositories are already present. For a
-standalone CTS checkout, prepare the same layout from its parent directory:
-
-```sh
-git clone --recurse-submodules https://github.com/imzlh/cts.git cts
-git clone --filter=blob:none --no-checkout https://github.com/imzlh/circu.js.git circu.js
-git -C circu.js sparse-checkout set types
-git -C circu.js checkout 8df0b515762350a1cb29731655c9ecca39edc098
-git clone https://github.com/imzlh/cno-stdhttp.git http
-git -C http checkout 219d3e077418e8d8135c03857611e5409b1a3354
-```
-
-Then, from `cts/`, use the pnpm version declared in `package.json`:
+CTS expects sibling `circu.js` declarations and the `http` package. A CNO
+polyfill checkout is not required to build the standalone bundles.
 
 ```sh
 pnpm install --frozen-lockfile
@@ -201,16 +129,7 @@ pnpm run build
 pnpm run min-build
 ```
 
-Type checking uses the sibling `circu.js/types` declarations and downloads the
-SHA-256-verified Deno 2.9.0 declarations on first use. The latter are cached under
-`node_modules/.cache/cno-types/`; no untracked `types/` directory is required.
-The HTTP sibling supplies `@cnojs/http/dns-cache`. CTS does not require a CNO
-polyfill checkout to build these bundles.
-
-CI runs those commands on pushes and pull requests, then checks the JavaScript
-syntax. Pushing a `v*` tag publishes `dist.js`, `dist.min.js`, and
-`SHA256SUMS.txt` as GitHub Release assets. The bundles contain the `main.ts` CLI
-and run on `circu.js`; they retain its `import.meta.use` native API calls.
-
-The root CMake build bundles CTS into the final `cno` binary; this package is
-also useful as the loader implementation boundary during development.
+Type checking prepares the pinned Deno declarations under
+`node_modules/.cache/cno-types/`. Bundles run on `circu.js` and retain its
+`import.meta.use()` primitives. The root CMake build separately integrates the
+loader into the final `cno` application.

@@ -3,12 +3,11 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createConfig } from '../src/config.ts';
-import { DepScanner } from '../src/deps.ts';
+import { DepScanner } from '../../src/loader/dependencies.ts';
 import { extractImports, isCompileTimeOnlyImport } from '../src/scan.ts';
 import { ImportScanner } from '../src/import-scanner.ts';
 import { LockStore } from '../src/lock.ts';
 import { OxcTranspiler } from '../src/oxc.ts';
-import { ParseDriver } from '../src/parse.ts';
 import { ModuleResolver } from '../src/resolve/index.ts';
 import { Transformer } from '../src/source/transform.ts';
 
@@ -63,10 +62,9 @@ Deno.test('bun:bundle is omitted from precache edges across scanner paths only',
         `if (feature('DISABLED')) throw new Error('disabled branch');`,
     ].join('\n');
     const paths = [
-        { name: 'oxc', oxc: testOxc(), worker: false },
-        { name: 'oxc-fallback', oxc: testOxc(true), worker: false },
-        { name: 'sucrase-main', oxc: null, worker: false },
-        { name: 'sucrase-worker', oxc: null, worker: true },
+        { name: 'oxc', oxc: testOxc() },
+        { name: 'oxc-fallback', oxc: testOxc(true) },
+        { name: 'sucrase', oxc: null },
     ] as const;
 
     try {
@@ -80,28 +78,27 @@ Deno.test('bun:bundle is omitted from precache edges across scanner paths only',
             });
             writeFileSync(entry, source);
             const resolver = new ModuleResolver(cfg, root, false);
-            const parseDriver = path.worker ? new ParseDriver(null, 1) : null;
             try {
                 const result = await new DepScanner(
                     resolver,
                     cfg,
                     null,
                     path.oxc,
-                    parseDriver ? parseDriver.scanFile.bind(parseDriver) : null,
                 ).scan(entry, entry);
 
                 deepStrictEqual(result.errors.map(item => item.spec), ['bun:not-a-real-module'], path.name);
                 ok(result.modules.some(module => module.localPath === dependency),
                     `${path.name} must retain ordinary dependency edges`);
                 deepStrictEqual(
-                    resolver.lockStore.getImports(entry),
+                    result.scannedRequests.find(item => item.parentSpecPath === entry)?.requests
+                        .filter(request => request.specifier === null || !isCompileTimeOnlyImport(request.specifier))
+                        .map(request => request.specifier),
                     ['./dependency.ts', 'bun:not-a-real-module'],
                     `${path.name} must cache the same normalized graph edges`,
                 );
                 strictEqual(isCompileTimeOnlyImport('bun:bundle'), true);
                 strictEqual(isCompileTimeOnlyImport('bun:not-a-real-module'), false);
             } finally {
-                await parseDriver?.terminate();
                 resolver.lockStore.close();
             }
         }

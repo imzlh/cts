@@ -46,5 +46,4 @@ export function createResourceManager(): ResourceManager {
     return mgr;
 }
 
-// Process-exit fallback when no TypeScriptRuntime owns cleanup.
 export const resources = createResourceManager();

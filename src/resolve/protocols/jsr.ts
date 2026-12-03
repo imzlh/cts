@@ -80,7 +80,7 @@ export class JsrHandler implements ProtocolHandler {
         const { path: filePath, checksum } = yield* this.resolveFilePath(parsed);
         const localPath = yield* this.download(parsed.scope, parsed.name, version, filePath, checksum, onProgress);
         const specPath = `jsr:@${parsed.scope}/${parsed.name}@${version}/${filePath}`;
-        return { specPath, localPath, format: 'esm', fileKind: guessFileKind(localPath) };
+        return { specPath, localPath, fileKind: guessFileKind(localPath) };
     }
 
     localPath(specPath: string): string {

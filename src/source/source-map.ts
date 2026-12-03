@@ -19,10 +19,10 @@ function readSourceMap(input: SourceMapInput): SourceMap {
         : input instanceof Uint8Array ? JSON.parse(engine.decodeString(input)) : input;
     if (value === null || typeof value !== 'object' || value.version !== 3 ||
         typeof value.mappings !== 'string' || value.sections !== undefined ||
-        !Array.isArray(value.sources) || value.sources.length !== 1 ||
-        typeof value.sources[0] !== 'string' || !Array.isArray(value.names) ||
+        !Array.isArray(value.sources) || value.sources.length === 0 ||
+        value.sources.some((source: unknown) => typeof source !== 'string') || !Array.isArray(value.names) ||
         value.names.some((name: unknown) => typeof name !== 'string')) {
-        throw new Error('Source-map composition requires a flat version 3 map with one source.');
+        throw new Error('Source-map composition requires a flat version 3 map with sources.');
     }
     return value;
 }
@@ -68,11 +68,11 @@ function decodeMappings(map: SourceMap): number[][][] {
                 sourceIndex += fields[1]!;
                 sourceLine += fields[2]!;
                 sourceColumn += fields[3]!;
-                if (sourceIndex !== 0 || sourceLine < 0 || sourceLine > MAX_COORDINATE ||
+                if (sourceIndex < 0 || sourceIndex >= map.sources.length || sourceLine < 0 || sourceLine > MAX_COORDINATE ||
                     sourceColumn < 0 || sourceColumn > MAX_COORDINATE) {
-                    throw new Error('Invalid single-source mapping coordinate.');
+                    throw new Error('Invalid source mapping coordinate.');
                 }
-                segment.push(0, sourceLine, sourceColumn);
+                segment.push(sourceIndex, sourceLine, sourceColumn);
                 if (fields.length === 5) {
                     nameIndex += fields[4]!;
                     if (nameIndex < 0 || nameIndex >= map.names.length) {
@@ -84,6 +84,10 @@ function decodeMappings(map: SourceMap): number[][][] {
             return segment;
         });
     });
+}
+
+export function validateSourceMap(input: SourceMapInput): void {
+    decodeMappings(readSourceMap(input));
 }
 
 function findSegment(line: number[][] | undefined, column: number): number[] | undefined {
@@ -111,6 +115,7 @@ function encodeValue(value: number): string {
 }
 
 function encodeMappings(lines: number[][][]): string {
+    let sourceIndex = 0;
     let sourceLine = 0;
     let sourceColumn = 0;
     let nameIndex = 0;
@@ -120,8 +125,9 @@ function encodeMappings(lines: number[][][]): string {
             let encoded = encodeValue(segment[0]! - generatedColumn);
             generatedColumn = segment[0]!;
             if (segment.length > 1) {
-                encoded += 'A' + encodeValue(segment[2]! - sourceLine) +
+                encoded += encodeValue(segment[1]! - sourceIndex) + encodeValue(segment[2]! - sourceLine) +
                     encodeValue(segment[3]! - sourceColumn);
+                sourceIndex = segment[1]!;
                 sourceLine = segment[2]!;
                 sourceColumn = segment[3]!;
                 if (segment.length === 5) {
@@ -149,13 +155,16 @@ export function traceSourceMap(
 export function composeSourceMaps(outerInput: SourceMapInput, innerInput: SourceMapInput): SourceMap {
     const outer = readSourceMap(outerInput);
     const inner = readSourceMap(innerInput);
+    if (outer.sources.length !== 1) {
+        throw new Error('Source-map composition requires one generated source.');
+    }
     const innerLines = decodeMappings(inner);
     const names: string[] = [];
     const nameIndices = new Map<string, number>();
     const lines = decodeMappings(outer).map(line => line.map(segment => {
         const original = segment.length > 1 ? findSegment(innerLines[segment[2]!], segment[3]!) : undefined;
         if (!original || original.length === 1) return [segment[0]!];
-        const result = [segment[0]!, 0, original[2]!, original[3]!];
+        const result = [segment[0]!, original[1]!, original[2]!, original[3]!];
         const name = original.length === 5 ? inner.names[original[4]!]
             : segment.length === 5 ? outer.names[segment[4]!] : undefined;
         if (name !== undefined) {

@@ -1,5 +1,5 @@
-import type { ModuleFormat, FileKind } from '../types';
-import { canonicalizePath } from '../utils/path';
+import { ModuleOperation } from '../types';
+import { PayloadKind } from '../model/module';
 import { errMsg, isRecord } from '../utils/misc';
 
 const engine = import.meta.use('engine');
@@ -7,34 +7,88 @@ const crypto = import.meta.use('crypto');
 
 // .jspack container layout: see cts/docs/pack-format.md
 const MAGIC = [0x4a, 0x53, 0x50, 0x4b]; // "JSPK"
-const VERSION = 4;
+const VERSION = 5;
 /** Format versions this reader refuses, with the reason, for a usable error. */
-const SUPERSEDED_VERSIONS = new Set([1, 2, 3]);
+const SUPERSEDED_VERSIONS = new Set([1, 2, 3, 4]);
 const MANIFEST_DIGEST_LEN = 32; // sha256
 const HEADER_LEN = 4 + 2 + 4 + MANIFEST_DIGEST_LEN;
 const MAX_MANIFEST_LEN = 64 * 1024 * 1024;
-const FORMATS = new Set<ModuleFormat>(['esm', 'cjs']);
-const FILE_KINDS = new Set<FileKind>(['source', 'json', 'wasm', 'binary', 'text']);
-
-export interface PackModuleEntry {
-    /** Synthetic pack: id, not a host filesystem path. */
-    localPath: string;
-    format: ModuleFormat;
-    fileKind: FileKind;
+export interface PackBlobRange {
     offset: number;
     length: number;
-    /** Fallback source bytes; mandatory for fileKind "source". */
-    sourceOffset?: number;
-    sourceLength?: number;
-    /** Recompile from bundled source even if bytecode is present. */
-    sourceOnly?: boolean;
-    /** Explicit source language; set only on source entries. */
-    lang?: string;
-    /** sha256 of the embedded bytes at offset+length. NOT the on-disk file hash
-     *  (sourceMappingURL is stripped first, see ./sourcemap.ts). */
     digest?: string;
-    /** sha256 of the embedded bytes at sourceOffset+sourceLength. Source entries only. */
-    sourceDigest?: string;
+}
+
+export interface PackCompilerArtifact extends PackBlobRange {
+    fingerprint: string;
+}
+
+export interface PackModuleEntry {
+    payloadKind: PayloadKind;
+    source: PackBlobRange;
+    artifact?: PackCompilerArtifact;
+    lang?: string;
+}
+
+export interface PackEdge {
+    occurrence: number;
+    operation: ModuleOperation;
+    specifier: string;
+    attributes: Readonly<Record<string, string>>;
+    conditions: readonly string[];
+    policyVersion: number;
+    target: string;
+    specifierStart?: number;
+    specifierEnd?: number;
+}
+
+export interface PackEdgeQuery {
+    specifier: string;
+    operation: ModuleOperation;
+    attributes: Readonly<Record<string, string>>;
+    conditions: readonly string[];
+    policyVersion: number;
+}
+
+function sameAttributes(
+    left: Readonly<Record<string, string>>,
+    right: Readonly<Record<string, string>>,
+): boolean {
+    const leftKeys = Object.keys(left);
+    const rightKeys = Object.keys(right);
+    if (leftKeys.length !== rightKeys.length) return false;
+    for (const key of leftKeys) {
+        if (!Object.prototype.hasOwnProperty.call(right, key) || left[key] !== right[key]) return false;
+    }
+    return true;
+}
+
+function sameConditions(left: readonly string[], right: readonly string[]): boolean {
+    if (left.length !== right.length) return false;
+    for (let i = 0; i < left.length; i++) {
+        if (left[i] !== right[i]) return false;
+    }
+    return true;
+}
+
+/** Resolve one typed occurrence without collapsing repeated specifiers. */
+export function findPackEdge(
+    manifest: PackManifest,
+    parent: string,
+    query: PackEdgeQuery,
+    occurrence?: number,
+): PackEdge | null {
+    const candidates = (manifest.edges[parent] ?? []).filter(edge =>
+        edge.specifier === query.specifier && edge.operation === query.operation &&
+        edge.policyVersion === query.policyVersion &&
+        sameAttributes(edge.attributes, query.attributes) &&
+        sameConditions(edge.conditions, query.conditions) &&
+        (occurrence === undefined || edge.occurrence === occurrence));
+    if (candidates.length > 1 &&
+        candidates.some(edge => edge.target !== candidates[0]!.target)) {
+        throw new Error(`Invalid .jspack file: ambiguous typed edge from "${parent}" for "${query.specifier}"`);
+    }
+    return candidates[0] ?? null;
 }
 
 function contentDigest(bytes: Uint8Array): string {
@@ -51,11 +105,7 @@ function digestEqual(a: string, b: string): boolean {
 export interface PackManifest {
     entry: string;
     modules: Record<string, PackModuleEntry>;
-    /** parent -> (raw import specifier -> child). */
-    edges: Record<string, Record<string, string>>;
-    /** QuickJS bytecode ABI. Selects recompile, never verification: the digests
-     *  are the integrity mechanism. */
-    bytecodeVersion: string;
+    edges: Record<string, PackEdge[]>;
     /** Declared blob length; without it trailing-data/truncation are undetectable. */
     blobLength?: number;
 }
@@ -105,29 +155,27 @@ export function blobSourceFromBytes(blob: Uint8Array): PackBlobSource {
 export function completePackManifest(manifest: PackManifest, source: PackBlobSource): PackManifest {
     const modules: Record<string, PackModuleEntry> = Object.create(null);
     for (const [id, entry] of Object.entries(manifest.modules)) {
-        const digest = contentDigest(source.range(entry.offset, entry.length));
-        if (entry.digest !== undefined && !digestEqual(entry.digest, digest)) {
-            throw new Error(
-                `Cannot encode .jspack file: supplied digest for "${id}" does not match its blob bytes ` +
-                `(declared ${entry.digest}, actual ${digest})`);
-        }
-        const out: PackModuleEntry = { ...entry, digest };
-        if (entry.fileKind === 'source') {
-            // Only reachable on an unvalidated draft; encodePackHeader validates first.
-            if (entry.sourceOffset === undefined || entry.sourceLength === undefined) {
-                throw new Error(`Cannot encode .jspack file: source module "${id}" is missing its source range`);
-            }
-            const sourceDigest = contentDigest(source.range(entry.sourceOffset, entry.sourceLength));
-            if (entry.sourceDigest !== undefined && !digestEqual(entry.sourceDigest, sourceDigest)) {
-                throw new Error(
-                    `Cannot encode .jspack file: supplied source digest for "${id}" does not match its blob bytes ` +
-                    `(declared ${entry.sourceDigest}, actual ${sourceDigest})`);
-            }
-            out.sourceDigest = sourceDigest;
-        }
+        const out: PackModuleEntry = {
+            ...entry,
+            source: completeRange(entry.source, source, id, 'source'),
+        };
+        if (entry.artifact) out.artifact = {
+            ...entry.artifact,
+            ...completeRange(entry.artifact, source, id, 'artifact'),
+        };
         modules[id] = out;
     }
     return { ...manifest, modules, blobLength: source.byteLength };
+}
+
+function completeRange(range: PackBlobRange, source: PackBlobSource, id: string, what: string): PackBlobRange {
+    const digest = contentDigest(source.range(range.offset, range.length));
+    if (range.digest !== undefined && !digestEqual(range.digest, digest)) {
+        throw new Error(
+            `Cannot encode .jspack file: supplied ${what} digest for "${id}" does not match its blob bytes ` +
+            `(declared ${range.digest}, actual ${digest})`);
+    }
+    return { offset: range.offset, length: range.length, digest };
 }
 
 /** Serialize the header and manifest (the bytes preceding the blob). */
@@ -163,8 +211,8 @@ export function decodePack(bytes: Uint8Array): PackContainer {
         // Never accept old versions: the attacker-controlled version must not
         // select a weaker verification mode. See cts/docs/pack-format.md.
         throw new Error(SUPERSEDED_VERSIONS.has(version)
-            ? `Unsupported .jspack version: ${version}. This file predates pack ` +
-              `integrity digests (current version ${VERSION}) and cannot be verified; ` +
+            ? `Unsupported .jspack version: ${version}. This pack predates the typed graph format ` +
+              `(current version ${VERSION}); ` +
               `rebuild it with \`cno pack\`.`
             : `Unsupported .jspack version: ${version}`);
     }
@@ -195,9 +243,7 @@ export function decodePack(bytes: Uint8Array): PackContainer {
         throw new Error(`Invalid .jspack file: malformed manifest: ${errMsg(e)}`);
     }
     const blob = bytes.subarray(manifestEnd);
-    // Fast path: no backslash in the text means nothing to canonicalize.
-    const parsedIds = manifestText.includes('\\') ? canonicalizeIds(parsed) : parsed;
-    const manifest = validateManifest(parsedIds, blob.byteLength, true);
+    const manifest = validateManifest(parsed, blob.byteLength, true);
     return { manifest, blob };
 }
 
@@ -303,20 +349,26 @@ function verifyRange(
     seen.add(key);
 }
 
-export function readBlob(container: PackContainer, entry: PackModuleEntry): Uint8Array {
-    // subarray clamps, so a bad range would look like a short valid module.
-    assertRange(container, entry.offset, entry.length, 'blob');
-    verifyRange(container, entry.localPath, entry.offset, entry.length, entry.digest, 'blob');
-    return container.blob.subarray(entry.offset, entry.offset + entry.length);
+export function readBlob(container: PackContainer, entry: PackModuleEntry, id = '<module>'): Uint8Array {
+    const artifact = entry.artifact;
+    if (!artifact) throw new Error(`Invalid .jspack file: module "${id}" has no compiler artifact`);
+    assertRange(container, artifact.offset, artifact.length, 'artifact');
+    verifyRange(container, id, artifact.offset, artifact.length, artifact.digest, 'artifact');
+    return container.blob.subarray(artifact.offset, artifact.offset + artifact.length);
 }
 
-export function readSourceBlob(container: PackContainer, entry: PackModuleEntry): Uint8Array {
-    if (entry.sourceOffset === undefined || entry.sourceLength === undefined) {
-        throw new Error('Invalid .jspack file: source module is missing fallback source bytes');
-    }
-    assertRange(container, entry.sourceOffset, entry.sourceLength, 'source');
-    verifyRange(container, entry.localPath, entry.sourceOffset, entry.sourceLength, entry.sourceDigest, 'source');
-    return container.blob.subarray(entry.sourceOffset, entry.sourceOffset + entry.sourceLength);
+export function payloadFileKind(kind: PayloadKind): 'source' | 'json' | 'wasm' | 'binary' | 'text' {
+    return kind === PayloadKind.JavaScript ? 'source'
+        : kind === PayloadKind.Json ? 'json'
+        : kind === PayloadKind.Wasm ? 'wasm'
+        : kind === PayloadKind.Text ? 'text' : 'binary';
+}
+
+export function readSourceBlob(container: PackContainer, entry: PackModuleEntry, id = '<module>'): Uint8Array {
+    const source = entry.source;
+    assertRange(container, source.offset, source.length, 'source');
+    verifyRange(container, id, source.offset, source.length, source.digest, 'source');
+    return container.blob.subarray(source.offset, source.offset + source.length);
 }
 
 /** subarray clamps, so an unchecked out-of-range entry would look valid. */
@@ -324,50 +376,6 @@ function assertRange(container: PackContainer, offset: number, length: number, w
     if (!validRange(offset, length, container.blob.byteLength)) {
         throw new Error(`Invalid .jspack file: ${what} range ${offset}+${length} is out of bounds`);
     }
-}
-
-/** Canonicalize module/edge-parent ids ('\' -> '/') before validation, because
- *  the resolver looks ids up in canonical form and '\' ids would be unreachable.
- *  Edge specifier keys are raw import strings and stay verbatim. */
-function canonicalizeIds(value: unknown): unknown {
-    if (!isRecord(value)) return value;
-    const { entry, modules, edges } = value;
-    if (!isRecord(modules) || !isRecord(edges)) return value;
-
-    const outModules: Record<string, unknown> = Object.create(null);
-    for (const [id, raw] of Object.entries(modules)) {
-        const key = canonicalizePath(id);
-        if (Object.prototype.hasOwnProperty.call(outModules, key)) {
-            throw new Error(`Invalid .jspack file: duplicate module id "${key}" after path canonicalization`);
-        }
-        outModules[key] = isRecord(raw) && typeof raw.localPath === 'string'
-            ? { ...raw, localPath: canonicalizePath(raw.localPath) }
-            : raw;
-    }
-
-    const outEdges: Record<string, unknown> = Object.create(null);
-    for (const [parent, bucket] of Object.entries(edges)) {
-        const key = canonicalizePath(parent);
-        if (Object.prototype.hasOwnProperty.call(outEdges, key)) {
-            throw new Error(`Invalid .jspack file: duplicate edge parent "${key}" after path canonicalization`);
-        }
-        if (!isRecord(bucket)) {
-            outEdges[key] = bucket;
-            continue;
-        }
-        const outBucket: Record<string, unknown> = Object.create(null);
-        for (const [specifier, target] of Object.entries(bucket)) {
-            outBucket[specifier] = typeof target === 'string' ? canonicalizePath(target) : target;
-        }
-        outEdges[key] = outBucket;
-    }
-
-    return {
-        ...value,
-        entry: typeof entry === 'string' ? canonicalizePath(entry) : entry,
-        modules: outModules,
-        edges: outEdges,
-    };
 }
 
 function validRange(offset: unknown, length: unknown, blobLength: number): offset is number {
@@ -382,50 +390,39 @@ function spanKey(start: number, end: number): string {
     return `${start}\0${end}`;
 }
 
-/** Ranges must be identical (dedup) or disjoint; source bytecode must be unique
- *  and never alias other bytecode or source. Aliasing would run foreign code
- *  under a clean id; bytecode is not self-describing enough to catch it later.
- *  Zero-length ranges are ignored. */
 function validateBlobLayout(modules: Record<string, unknown>): void {
     const spans: BlobSpan[] = [];
-    const bytecodeOwner = new Map<string, string>();
+    const artifactOwner = new Map<string, string>();
     const sourceSpans = new Set<string>();
 
     for (const [id, raw] of Object.entries(modules)) {
         if (!isRecord(raw)) continue;
-        const offset = raw.offset as number;
-        const length = raw.length as number;
-        const isSource = raw.fileKind === 'source';
-        if (length > 0) {
-            const key = spanKey(offset, offset + length);
-            spans.push({ start: offset, end: offset + length, id, what: isSource ? 'bytecode' : 'payload' });
-            if (isSource) {
-                const previous = bytecodeOwner.get(key);
-                if (previous !== undefined) {
-                    throw new Error(
-                        `Invalid .jspack file: modules "${previous}" and "${id}" declare the same bytecode ` +
-                        `range ${offset}+${length}; a module's bytecode is compiled under its own id and is never shared`);
-                }
-                bytecodeOwner.set(key, id);
-            }
+        const source = raw.source as PackBlobRange;
+        if (source.length > 0) {
+            const key = spanKey(source.offset, source.offset + source.length);
+            sourceSpans.add(key);
+            spans.push({ start: source.offset, end: source.offset + source.length, id, what: 'source' });
         }
-        if (isSource) {
-            const sourceOffset = raw.sourceOffset as number;
-            const sourceLength = raw.sourceLength as number;
-            if (sourceLength > 0) {
-                const key = spanKey(sourceOffset, sourceOffset + sourceLength);
-                sourceSpans.add(key);
-                spans.push({ start: sourceOffset, end: sourceOffset + sourceLength, id, what: 'source' });
+        const artifact = raw.artifact as PackCompilerArtifact | undefined;
+        if (artifact && artifact.length > 0) {
+            const key = spanKey(artifact.offset, artifact.offset + artifact.length);
+            const previous = artifactOwner.get(key);
+            if (previous !== undefined) {
+                throw new Error(
+                    `Invalid .jspack file: modules "${previous}" and "${id}" declare the same compiler artifact ` +
+                    `range ${artifact.offset}+${artifact.length}; artifacts are compiled under their own module id`);
             }
+            artifactOwner.set(key, id);
+            spans.push({ start: artifact.offset, end: artifact.offset + artifact.length, id, what: 'artifact' });
         }
     }
 
-    for (const [key, id] of bytecodeOwner) {
+    for (const [key, id] of artifactOwner) {
         if (sourceSpans.has(key)) {
             const sep = key.indexOf('\0');
             throw new Error(
-                `Invalid .jspack file: module "${id}" points its bytecode at embedded source bytes ` +
-                `(${key.slice(0, sep)}..${key.slice(sep + 1)}); bytecode and source are separate blob entries`);
+                `Invalid .jspack file: module "${id}" points its compiler artifact at embedded source bytes ` +
+                `(${key.slice(0, sep)}..${key.slice(sep + 1)})`);
         }
     }
 
@@ -464,22 +461,30 @@ function isHexDigest(value: unknown): value is string {
     return true;
 }
 
+function isInteger(value: unknown): value is number {
+    return typeof value === 'number' && Number.isInteger(value);
+}
+
+function isSafeInteger(value: unknown): value is number {
+    return typeof value === 'number' && Number.isSafeInteger(value);
+}
+
 /** @param requireDigests false only inside encodePackHeader, before digests exist. */
 function validateManifest(value: unknown, blobLength: number, requireDigests: boolean): PackManifest {
     if (!isRecord(value)) throw new Error('Invalid .jspack file: manifest must be an object');
-    const { entry, modules, edges, bytecodeVersion, blobLength: declaredBlobLength } = value;
-    if (typeof entry !== 'string' || !entry.startsWith('pack:') || entry.includes('\0')) {
-        throw new Error('Invalid .jspack file: invalid entry module id');
+    const { entry, modules, edges, blobLength: declaredBlobLength } = value;
+    if (Object.keys(value).some(key => !['entry', 'modules', 'edges', 'blobLength'].includes(key))) {
+        throw new Error('Invalid .jspack file: manifest contains unsupported fields');
     }
-    if (typeof bytecodeVersion !== 'string' || !bytecodeVersion) {
-        throw new Error('Invalid .jspack file: missing bytecode version');
+    if (typeof entry !== 'string' || !entry.startsWith('pack:') || entry.includes('\0') || entry.includes('\\')) {
+        throw new Error('Invalid .jspack file: invalid entry module id');
     }
     if (!isRecord(modules) || !isRecord(edges)) {
         throw new Error('Invalid .jspack file: modules and edges must be objects');
     }
     // Catches truncation and trailing data that per-range checks cannot see.
     if (requireDigests || declaredBlobLength !== undefined) {
-        if (!Number.isSafeInteger(declaredBlobLength) || Number(declaredBlobLength) < 0) {
+        if (!isSafeInteger(declaredBlobLength) || declaredBlobLength < 0) {
             throw new Error('Invalid .jspack file: missing or invalid blob length');
         }
         if (declaredBlobLength !== blobLength) {
@@ -490,52 +495,49 @@ function validateManifest(value: unknown, blobLength: number, requireDigests: bo
     }
 
     for (const [id, raw] of Object.entries(modules)) {
-        if (!id.startsWith('pack:') || id.includes('\0') || !isRecord(raw)) {
+        if (!id.startsWith('pack:') || id.includes('\0') || id.includes('\\') || !isRecord(raw)) {
             throw new Error(`Invalid .jspack file: invalid module entry "${id}"`);
         }
-        if (raw.localPath !== id || !FORMATS.has(raw.format as ModuleFormat) || !FILE_KINDS.has(raw.fileKind as FileKind)) {
-            throw new Error(`Invalid .jspack file: invalid module metadata for "${id}"`);
+        if (Object.keys(raw).some(key => !['payloadKind', 'source', 'artifact', 'lang'].includes(key))) {
+            throw new Error(`Invalid .jspack file: unsupported module metadata for "${id}"`);
         }
-        if (!validRange(raw.offset, raw.length, blobLength)) {
-            throw new Error(`Invalid .jspack file: blob range is out of bounds for "${id}"`);
+        if (!isInteger(raw.payloadKind) || raw.payloadKind < PayloadKind.JavaScript || raw.payloadKind > PayloadKind.Bytes) {
+            throw new Error(`Invalid .jspack file: invalid payload kind for "${id}"`);
         }
-        if (raw.fileKind === 'source') {
-            // Mandatory, not just bounds-checked: validRange passes on undefined.
-            if (raw.sourceOffset === undefined || raw.sourceLength === undefined) {
-                throw new Error(`Invalid .jspack file: source module "${id}" is missing its source range`);
-            }
-            if (!validRange(raw.sourceOffset, raw.sourceLength, blobLength)) {
-                throw new Error(`Invalid .jspack file: source range is out of bounds for "${id}"`);
-            }
+        const source = raw.source;
+        if (!isRecord(source) || !validRange(source.offset, source.length, blobLength)) {
+            throw new Error(`Invalid .jspack file: source range is out of bounds for "${id}"`);
         }
-        if (raw.fileKind !== 'source' &&
-            (raw.sourceOffset !== undefined || raw.sourceLength !== undefined || raw.sourceOnly !== undefined || raw.lang !== undefined)) {
-            throw new Error(`Invalid .jspack file: non-source module has source metadata for "${id}"`);
+        if (Object.keys(source).some(key => !['offset', 'length', 'digest'].includes(key))) {
+            throw new Error(`Invalid .jspack file: unsupported source range metadata for "${id}"`);
         }
-        if (raw.fileKind !== 'source' && raw.sourceDigest !== undefined) {
-            throw new Error(`Invalid .jspack file: non-source module has a source digest for "${id}"`);
+        if (requireDigests && !isHexDigest(source.digest)) {
+            throw new Error(`Invalid .jspack file: module "${id}" is missing its source digest`);
         }
-        if (raw.digest !== undefined && !isHexDigest(raw.digest)) {
-            throw new Error(`Invalid .jspack file: invalid blob digest for "${id}"`);
-        }
-        if (raw.sourceDigest !== undefined && !isHexDigest(raw.sourceDigest)) {
+        if (source.digest !== undefined && !isHexDigest(source.digest)) {
             throw new Error(`Invalid .jspack file: invalid source digest for "${id}"`);
         }
-        if (requireDigests) {
-            if (raw.digest === undefined) {
-                throw new Error(`Invalid .jspack file: module "${id}" is missing its blob digest`);
+        const artifact = raw.artifact;
+        if (artifact !== undefined) {
+            if (raw.payloadKind !== PayloadKind.JavaScript) {
+                throw new Error(`Invalid .jspack file: compiler artifact is only valid for JavaScript module "${id}"`);
             }
-            if (raw.fileKind === 'source' && raw.sourceDigest === undefined) {
-                throw new Error(`Invalid .jspack file: source module "${id}" is missing its source digest`);
+            if (!isRecord(artifact) || typeof artifact.fingerprint !== 'string' || !artifact.fingerprint ||
+                !validRange(artifact.offset, artifact.length, blobLength) || artifact.length === 0) {
+                throw new Error(`Invalid .jspack file: invalid compiler artifact for "${id}"`);
+            }
+            if (Object.keys(artifact).some(key => !['offset', 'length', 'digest', 'fingerprint'].includes(key))) {
+                throw new Error(`Invalid .jspack file: unsupported compiler artifact metadata for "${id}"`);
+            }
+            if (requireDigests && !isHexDigest(artifact.digest)) {
+                throw new Error(`Invalid .jspack file: compiler artifact "${id}" is missing its digest`);
+            }
+            if (artifact.digest !== undefined && !isHexDigest(artifact.digest)) {
+                throw new Error(`Invalid .jspack file: invalid compiler artifact digest for "${id}"`);
             }
         }
-        if (raw.sourceOnly !== undefined && typeof raw.sourceOnly !== 'boolean') {
-            throw new Error(`Invalid .jspack file: invalid sourceOnly flag for "${id}"`);
-        }
-        if (raw.sourceOnly === true && raw.fileKind !== 'source') {
-            throw new Error(`Invalid .jspack file: sourceOnly requires fileKind source for "${id}"`);
-        }
-        if (raw.lang !== undefined && (typeof raw.lang !== 'string' || !raw.lang)) {
+        if (raw.lang !== undefined && (raw.payloadKind !== PayloadKind.JavaScript ||
+            typeof raw.lang !== 'string' || !raw.lang)) {
             throw new Error(`Invalid .jspack file: invalid source language for "${id}"`);
         }
     }
@@ -545,14 +547,52 @@ function validateManifest(value: unknown, blobLength: number, requireDigests: bo
     validateBlobLayout(modules);
 
     for (const [parent, rawBucket] of Object.entries(edges)) {
-        if (!Object.prototype.hasOwnProperty.call(modules, parent) || !isRecord(rawBucket)) {
+        if (!Object.prototype.hasOwnProperty.call(modules, parent)) {
             throw new Error(`Invalid .jspack file: invalid edge parent "${parent}"`);
         }
-        for (const [specifier, target] of Object.entries(rawBucket)) {
-            if (!specifier || specifier.includes('\0') || typeof target !== 'string' ||
-                !Object.prototype.hasOwnProperty.call(modules, target)) {
-                throw new Error(`Invalid .jspack file: invalid edge from "${parent}"`);
+        if (!Array.isArray(rawBucket)) throw new Error(`Invalid .jspack file: invalid edge list for "${parent}"`);
+        let previousOccurrence = -1;
+        for (const rawEdge of rawBucket) {
+            if (!isRecord(rawEdge) || !isSafeInteger(rawEdge.occurrence) || rawEdge.occurrence < 0 ||
+                rawEdge.occurrence <= previousOccurrence || !isInteger(rawEdge.operation) ||
+                rawEdge.operation < ModuleOperation.StaticImport || rawEdge.operation > ModuleOperation.Require ||
+                typeof rawEdge.specifier !== 'string' || !rawEdge.specifier || rawEdge.specifier.includes('\0') ||
+                !isRecord(rawEdge.attributes) || !Object.values(rawEdge.attributes).every((v: unknown) => typeof v === 'string') ||
+                !Array.isArray(rawEdge.conditions) ||
+                !rawEdge.conditions.every((c: unknown) => typeof c === 'string') ||
+                !isSafeInteger(rawEdge.policyVersion) || rawEdge.policyVersion < 0 ||
+                typeof rawEdge.target !== 'string' || rawEdge.target.includes('\0')) {
+                throw new Error(`Invalid .jspack file: invalid typed edge from "${parent}"`);
             }
+            if (Object.keys(rawEdge).some(key => ![
+                'occurrence', 'operation', 'specifier', 'attributes', 'conditions', 'policyVersion', 'target',
+                'specifierStart', 'specifierEnd',
+            ].includes(key))) {
+                throw new Error(`Invalid .jspack file: unsupported typed-edge metadata from "${parent}"`);
+            }
+            const attributeKeys = Object.keys(rawEdge.attributes);
+            if (attributeKeys.some((key, index) => index > 0 && key <= attributeKeys[index - 1]!)) {
+                throw new Error(`Invalid .jspack file: edge attributes are not canonical from "${parent}"`);
+            }
+            for (let i = 1; i < rawEdge.conditions.length; i++) {
+                if (rawEdge.conditions[i - 1]! >= rawEdge.conditions[i]!) {
+                    throw new Error(`Invalid .jspack file: edge conditions are not canonical from "${parent}"`);
+                }
+            }
+            if (rawEdge.target.includes('\\') || (!Object.prototype.hasOwnProperty.call(modules, rawEdge.target) &&
+                !(rawEdge.target.startsWith('node:') && rawEdge.target.length > 5) && rawEdge.target !== 'bun' &&
+                !(rawEdge.target.startsWith('bun:') && rawEdge.target.length > 4))) {
+                throw new Error(`Invalid .jspack file: edge target is not packed from "${parent}"`);
+            }
+            const edgeStart = rawEdge.specifierStart;
+            const edgeEnd = rawEdge.specifierEnd;
+            if ((edgeStart === undefined) !== (edgeEnd === undefined) ||
+                (edgeStart !== undefined && (!isSafeInteger(edgeStart) || edgeStart < 0)) ||
+                (edgeEnd !== undefined && (!isSafeInteger(edgeEnd) ||
+                    !isSafeInteger(edgeStart) || edgeEnd <= edgeStart))) {
+                throw new Error(`Invalid .jspack file: invalid source range on edge from "${parent}"`);
+            }
+            previousOccurrence = rawEdge.occurrence;
         }
     }
 

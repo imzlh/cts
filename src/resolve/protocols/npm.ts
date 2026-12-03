@@ -1,11 +1,11 @@
-import type { RuntimeConfig, ModuleInfo, ModuleFormat, LifecycleScriptEntry } from '../../types';
+import { ModuleOperation, requestOperation, effectiveConditions, type RuntimeConfig, type ModuleInfo, type LifecycleScriptEntry } from '../../types';
 import type { ProtocolHandler } from './base';
 import { guessFileKind } from './base';
 import { expectFetch, expectTarFiles, expectText, StepType, type Flow, type TarFile, type ProgressCallback } from '../../flow';
-import { fileUrlToPath, hasLeadingSlashDrive, joinPaths, dirname, basename, extname, normalizePath, toPosixPath, pathRoot, cwd, schemeId, isPathWithin, relativePath } from '../../utils/path';
+import { fileUrlToPath, hasLeadingSlashDrive, joinPaths, dirname, basename, normalizePath, toPosixPath, pathRoot, cwd, schemeId, isPathWithin, relativePath } from '../../utils/path';
 import { readText, resolveFile, clearNegativeCache, ensureDir } from '../../utils/io';
 import { matchLatestVersion, latestVersion, latestRecordVersion, matchLatestRecordVersion, safeParse, fmtBytes, hashString, matchesIntegrity, hasSupportedIntegrity, isValidNpmPackageName, npmDepTarget, parseNpmAliasDep, errMsg, isDigitCode, hasSemverPrefix, isNpmUrlStoreVersion } from '../../utils/misc';
-import { detectFormat, detectPackageJsonFormat, readPkg, createCtx, resolveSubpath, resolveImports, getBinMap, resolvePackageBinPath, isPackageSubpathBlockedByExports, isRootExportRuntimeless, packagePathNotExportedError, packageImportNotDefinedError, type ResolvedPath } from '../pkg';
+import { readPkg, createCtx, resolveSubpath, resolveImports, getBinMap, resolvePackageBinPath, isPackageSubpathBlockedByExports, isRootExportRuntimeless, packagePathNotExportedError, packageImportNotDefinedError, type ResolvedPath } from '../pkg';
 import { collectDeclaredDeps } from '../dependencies';
 import { err, ErrorKind } from '../../errors';
 import { log } from '../../utils/log';
@@ -520,7 +520,6 @@ export class NpmHandler implements ProtocolHandler {
     /** Cache findOwningPackageDir results per parent — same parent is looked up
      *  more than once per resolve() call (self-reference check, then local lookup). */
     private readonly ownerDirCache = new Map<string, string | null>();
-    private readonly specFormat = new Map<string, ModuleFormat>();
     private readonly specLocalPath = new Map<string, string>();
     private readonly dependenciesChecked = new Set<string>();
     /** name@version already had bins/optional/lifecycle prepared this process. */
@@ -573,7 +572,6 @@ export class NpmHandler implements ProtocolHandler {
         this.verCache.clear();
         this.localCache.clear();
         this.ownerDirCache.clear();
-        this.specFormat.clear();
         this.specLocalPath.clear();
         this.dependenciesChecked.clear();
         this.packagesPrepared.clear();
@@ -738,22 +736,25 @@ export class NpmHandler implements ProtocolHandler {
         return { dir: pkgDir, resolvedVer: exactVer };
     }
 
-    private ctxOptions(forceCjs?: boolean, attr?: Record<string, unknown>): { forceCjs?: boolean; conditions?: string[] } {
-        return { forceCjs, conditions: attr?.bunConditions === true ? [...(this.cfg.conditions ?? []), 'bun'] : this.cfg.conditions };
+    private ctxOptions(attr?: Record<string, unknown>): { operation: ModuleOperation; conditions: readonly string[] } {
+        return {
+            operation: requestOperation(attr),
+            conditions: effectiveConditions(this.cfg.conditions, attr),
+        };
     }
 
     *resolve(spec: string, parent: string, attr?: Record<string, unknown>, onProgress?: ProgressCallback): Flow<ModuleInfo> {
-        const forceCjs = attr?.cjs === true;
+        const operation = requestOperation(attr);
         if ((spec === '.' || spec.startsWith('./') || spec.startsWith('../')) && parent.startsWith('npm:')) {
-            return yield* this.resolveRelative(spec, parent, forceCjs, onProgress);
+            return yield* this.resolveRelative(spec, parent, operation, attr, onProgress);
         }
         if (spec.startsWith('#') && parent.startsWith('npm:')) {
-            return yield* this.resolveSubpathImport(spec, parent, forceCjs, attr, onProgress);
+            return yield* this.resolveSubpathImport(spec, parent, operation, attr, onProgress);
         }
         // # imports from local node_modules files — resolve via owning package's "imports"
         if (spec.startsWith('#')) {
             const pkgDir = this.findOwningPackageDir(parent);
-            const ctx = pkgDir ? createCtx(pkgDir, this.ctxOptions(forceCjs, attr)) : null;
+            const ctx = pkgDir ? createCtx(pkgDir, this.ctxOptions(attr)) : null;
             const resolved = ctx ? resolveImports(ctx, spec) : null;
             if (resolved && pkgDir) {
                 const pkg = readPkg(pkgDir);
@@ -763,7 +764,7 @@ export class NpmHandler implements ProtocolHandler {
             throw packageImportNotDefinedError(spec, pkgDir ?? '', parent);
         }
         const { name: specName, version: parsedRange, subpath } = parseNpmSpec(spec);
-        const selfRef = this.resolveSelfReference(parent, specName, subpath, forceCjs, attr);
+        const selfRef = this.resolveSelfReference(parent, specName, subpath, operation, attr);
         if (selfRef) return selfRef;
         // A `latest` request defers to the parent's declared range. When that
         // declaration is npm alias syntax the real package name comes from it too,
@@ -774,12 +775,12 @@ export class NpmHandler implements ProtocolHandler {
         const name = declared?.name ?? specName;
         const range = declared?.range ?? parsedRange;
         const pkg = yield* this.ensureInstalled(name, range, parent, onProgress);
-        return this.resolvePkg(pkg.dir, pkg.resolvedVer, name, subpath, forceCjs, attr);
+        return this.resolvePkg(pkg.dir, pkg.resolvedVer, name, subpath, operation, attr);
     }
 
     tryResolveLocal(spec: string, parent: string, attr?: Record<string, unknown>): ModuleInfo | null {
         if (!spec || spec.startsWith('.') || spec.startsWith('/') || spec.startsWith('#')) return null;
-        const forceCjs = attr?.cjs === true;
+        const operation = requestOperation(attr);
         let parsed: ParsedNpmSpec;
         try {
             parsed = parseNpmSpec(spec);
@@ -788,7 +789,7 @@ export class NpmHandler implements ProtocolHandler {
         }
         if (!canUseLocalPackageForRange(parsed.version)) return null;
 
-        const selfRef = this.resolveSelfReference(parent, parsed.name, parsed.subpath, forceCjs, attr);
+        const selfRef = this.resolveSelfReference(parent, parsed.name, parsed.subpath, operation, attr);
         if (selfRef) return selfRef;
 
         const origin = this.parentOrigin(parent);
@@ -798,19 +799,19 @@ export class NpmHandler implements ProtocolHandler {
         if (!local) return null;
         const pkg = readPkg(local);
         const resolvedVer = pkg?.version ?? parsed.version;
-        return this.resolvePkg(local, resolvedVer, parsed.name, parsed.subpath, forceCjs, attr);
+        return this.resolvePkg(local, resolvedVer, parsed.name, parsed.subpath, operation, attr);
     }
 
-    tryResolveLocalFile(localPath: string, attr?: Record<string, unknown>): ModuleInfo | null {
+    tryResolveLocalFile(localPath: string): ModuleInfo | null {
         const normalized = normalizePath(localPath);
         if (!normalized.includes('/node_modules/')) return null;
         const pkgDir = this.findOwningPackageDir(normalized);
         if (!pkgDir) return null;
         const pkg = readPkg(pkgDir);
         if (!pkg?.name) return null;
-        const kind = attr?.cjs === true ? 'require' : 'import';
-        const format = detectPackageJsonFormat(normalized) ?? detectFormat(normalized, kind);
-        return this.toPackageModuleInfo(pkg.name, pkg.version ?? '0.0.0', pkgDir, { path: normalized, format });
+        return this.toPackageModuleInfo(pkg.name, pkg.version ?? '0.0.0', pkgDir, {
+            path: normalized,
+        });
     }
 
     /** Bin path: node_modules/.bin then lock index. */
@@ -892,10 +893,10 @@ export class NpmHandler implements ProtocolHandler {
         return null;
     }
 
-    private *resolveRelative(spec: string, parent: string, forceCjs: boolean, onProgress?: ProgressCallback): Flow<ModuleInfo> {
+    private *resolveRelative(spec: string, parent: string, operation: ModuleOperation, attr?: Record<string, unknown>, onProgress?: ProgressCallback): Flow<ModuleInfo> {
         const { name, version, subpath } = parseNpmSpec(parent);
         const pkg = yield* this.ensureInstalled(name, version, parent, onProgress);
-        const ctx = createCtx(pkg.dir, this.ctxOptions(forceCjs));
+        const ctx = createCtx(pkg.dir, this.ctxOptions({ ...attr, operation }));
         if (!ctx) throw err(ErrorKind.ModuleNotFound, `package.json not found in ${pkg.dir}`);
 
         /* Root parent: resolve relative from pkg.dir, not main entry dir. */
@@ -925,20 +926,19 @@ export class NpmHandler implements ProtocolHandler {
         if (!resolvedLocal) throw err(ErrorKind.FileNotFound, `Cannot resolve "${spec}" from "${parent}": file not found at ${targetLocal}`);
         return this.toPackageModuleInfo(name, pkg.resolvedVer, pkg.dir, {
             path: resolvedLocal,
-            format: this.relativeFormat(parent, resolvedLocal, forceCjs),
         });
     }
 
     private *resolveSubpathImport(
         spec: string,
         parent: string,
-        forceCjs: boolean,
+        operation: ModuleOperation,
         attr?: Record<string, unknown>,
         onProgress?: ProgressCallback,
     ): Flow<ModuleInfo> {
         const { name, version } = parseNpmSpec(parent);
         const pkg = yield* this.ensureInstalled(name, version, parent, onProgress);
-        const ctx = createCtx(pkg.dir, this.ctxOptions(forceCjs, attr));
+        const ctx = createCtx(pkg.dir, this.ctxOptions({ ...attr, operation }));
         if (!ctx) throw err(ErrorKind.ModuleNotFound, `package.json not found in ${pkg.dir}`);
         const resolved = resolveImports(ctx, spec);
         if (!resolved) throw packageImportNotDefinedError(spec, pkg.dir, parent);
@@ -946,11 +946,10 @@ export class NpmHandler implements ProtocolHandler {
             name, pkg.resolvedVer, pkg.dir, resolved, parent, attr, onProgress);
     }
 
-    private resolvePkg(dir: string, ver: string, name: string, subpath: string, forceCjs: boolean, attr?: Record<string, unknown>): ModuleInfo {
-        const ctx = createCtx(dir, this.ctxOptions(forceCjs, attr));
+    private resolvePkg(dir: string, ver: string, name: string, subpath: string, operation: ModuleOperation, attr?: Record<string, unknown>): ModuleInfo {
+        const ctx = createCtx(dir, this.ctxOptions({ ...attr, operation }));
         if (!ctx) throw err(ErrorKind.ModuleNotFound, `package.json not found in ${dir}`);
-        // types-only "." exports (e.g. @types/react 19.x) fall through to the marker below;
-        // a real format mismatch (e.g. cjs-only package required via import) still throws.
+        // Types-only "." exports (e.g. @types/react 19.x) fall through to the marker below.
         const blockedByExports = isPackageSubpathBlockedByExports(ctx, subpath);
         if (blockedByExports && (subpath || !isRootExportRuntimeless(ctx))) {
             throw packagePathNotExportedError(NpmHandler.specPath(name, ver, subpath));
@@ -964,7 +963,6 @@ export class NpmHandler implements ProtocolHandler {
                 return {
                     specPath: NpmHandler.specPath(name, ver, subpath),
                     localPath: pkgJson,
-                    format: 'esm',
                     fileKind: 'json',
                 };
             }
@@ -1015,7 +1013,7 @@ export class NpmHandler implements ProtocolHandler {
         return results[0] ?? null;
     }
 
-    private resolveSelfReference(parent: string, name: string, subpath: string, forceCjs: boolean, attr?: Record<string, unknown>): ModuleInfo | null {
+    private resolveSelfReference(parent: string, name: string, subpath: string, operation: ModuleOperation, attr?: Record<string, unknown>): ModuleInfo | null {
         if (!parent) return null;
         // Node allows self-reference from any package that declares "exports";
         // store parents keep the pre-exports behaviour (legacy main/index too).
@@ -1025,7 +1023,7 @@ export class NpmHandler implements ProtocolHandler {
         const parentPkg = readPkg(parentPkgDir);
         if (!parentPkg?.name || parentPkg.name !== name || !parentPkg.version) return null;
         if (!fromStore && parentPkg.exports === undefined) return null;
-        return this.resolvePkg(parentPkgDir, parentPkg.version, name, subpath, forceCjs, attr);
+        return this.resolvePkg(parentPkgDir, parentPkg.version, name, subpath, operation, attr);
     }
 
     private toPackageModuleInfo(name: string, version: string, pkgDir: string, resolved: ResolvedPath): ModuleInfo {
@@ -1054,12 +1052,10 @@ export class NpmHandler implements ProtocolHandler {
 
     private finishModuleInfo(name: string, version: string, subpath: string, resolved: ResolvedPath): ModuleInfo {
         const specPath = NpmHandler.specPath(name, version, subpath) + (resolved.specifierSuffix ?? '');
-        this.specFormat.set(specPath, resolved.format);
         this.specLocalPath.set(specPath, resolved.path);
         return {
             specPath,
             localPath: resolved.path,
-            format: resolved.format,
             fileKind: resolved.fileKind ?? guessFileKind(resolved.path),
         };
     }
@@ -1080,35 +1076,6 @@ export class NpmHandler implements ProtocolHandler {
             return yield* this.packageImportResolver(resolved.path, parent, attr, onProgress);
         }
         return this.toPackageModuleInfo(name, version, pkgDir, resolved);
-    }
-
-    private relativeFormat(parent: string, localPath: string, forceCjs: boolean): ModuleFormat {
-        const ext = extname(localPath);
-        if (ext === '.cjs' || ext === '.cts' || ext === '.node') return 'cjs';
-        if (ext === '.mjs' || ext === '.mts') return 'esm';
-        if (forceCjs) return detectPackageJsonFormat(localPath) ?? detectFormat(localPath);
-        const parentFormat = this.specFormat.get(parent);
-        if (parentFormat === 'esm' && this.shouldInheritEsmFormat(parent, localPath)) return 'esm';
-        const parentInfo = this.cfg.lockStore?.getModule(parent);
-        if (parentInfo?.format === 'esm' && this.shouldInheritEsmFormat(parent, localPath)) return 'esm';
-        return detectFormat(localPath);
-    }
-
-    private parentLocalPath(parent: string): string | null {
-        return this.specLocalPath.get(parent)
-            ?? this.cfg.lockStore?.getModule(parent)?.localPath
-            ?? null;
-    }
-
-    private shouldInheritEsmFormat(parent: string, localPath: string): boolean {
-        const parentLocal = this.parentLocalPath(parent);
-        if (!parentLocal) return true;
-        const parentExt = extname(parentLocal);
-        if (parentExt === '.mjs' || parentExt === '.mts') return false;
-        const parentScope = this.findOwningPackageDir(parentLocal);
-        const targetScope = this.findOwningPackageDir(localPath);
-        if (!parentScope || !targetScope) return true;
-        return normalizePath(parentScope) === normalizePath(targetScope);
     }
 
     private localCacheKey(name: string, parent?: string): string {

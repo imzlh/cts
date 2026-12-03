@@ -69,7 +69,7 @@ export class DataHandler implements ProtocolHandler {
         const bytes = decodeDataPayload(parsed);
         const localPath = yield* materializePayload(this.cfg.cacheDir, 'data', spec, mimeToExt(parsed.mime, IMAGE_EXT), bytes);
 
-        const info: ModuleInfo = { specPath: spec, localPath, format: 'esm', fileKind: mimeToKind(parsed.mime) };
+        const info: ModuleInfo = { specPath: spec, localPath, fileKind: mimeToKind(parsed.mime) };
         this.resolved.set(key, info);
         return info;
     }

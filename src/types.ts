@@ -1,4 +1,3 @@
-export type ModuleFormat = 'esm' | 'cjs';
 export type FileKind     = 'source' | 'json' | 'wasm' | 'binary' | 'text';
 export type LifecycleScriptName = 'install' | 'postinstall';
 
@@ -8,11 +7,123 @@ export enum ModuleOperation {
     Require = 2,
 }
 
-export interface ImportRequest {
-    readonly specifier: string;
+export const MODULE_CONDITIONS_ATTRIBUTE = '__ctsConditions';
+
+interface ImportRequestBase {
     readonly operation: ModuleOperation;
+    readonly attributes?: Readonly<Record<string, string>>;
+    readonly attributesKnown?: boolean;
+    readonly specifierStart?: number;
+    readonly specifierEnd?: number;
+}
+
+export interface StaticImportRequest extends ImportRequestBase {
+    readonly specifier: string;
+    readonly runtimeUnknown?: false;
+}
+
+export interface UnknownRuntimeImportRequest extends ImportRequestBase {
+    readonly specifier: null;
+    readonly runtimeUnknown: true;
+}
+
+export type ImportRequest = StaticImportRequest | UnknownRuntimeImportRequest;
+
+export type SourceImportRequest = StaticImportRequest & {
     readonly specifierStart: number;
     readonly specifierEnd: number;
+};
+
+export type SourceUnknownRuntimeImportRequest = UnknownRuntimeImportRequest & {
+    readonly specifierStart: number;
+    readonly specifierEnd: number;
+};
+
+export type SourceRequest = SourceImportRequest | SourceUnknownRuntimeImportRequest;
+
+export interface ResolvedImportEdgeQuery {
+    readonly parentSpecPath: string;
+    readonly specifier: string;
+    readonly operation: ModuleOperation;
+    readonly conditions: readonly string[];
+    readonly attributes: Readonly<Record<string, string>>;
+    readonly policyVersion: number;
+}
+
+export interface ResolvedImportEdgeKey extends ResolvedImportEdgeQuery {
+    readonly occurrence: number;
+}
+
+export interface ResolvedImportEdge extends ResolvedImportEdgeKey {
+    readonly childSpecPath: string;
+    readonly specifierStart?: number;
+    readonly specifierEnd?: number;
+}
+
+export function requestOperation(options?: Record<string, unknown>): ModuleOperation {
+    return options?.operation === ModuleOperation.Require ? ModuleOperation.Require
+        : options?.operation === ModuleOperation.DynamicImport ? ModuleOperation.DynamicImport
+        : ModuleOperation.StaticImport;
+}
+
+export function effectiveConditions(configured: readonly string[] = [], attr?: Record<string, unknown>): readonly string[] {
+    const conditions = new Set(configured);
+    const requested = attr?.[MODULE_CONDITIONS_ATTRIBUTE];
+    if (Array.isArray(requested)) {
+        for (const condition of requested) {
+            if (typeof condition === 'string') conditions.add(condition);
+        }
+    }
+    conditions.add(requestOperation(attr) === ModuleOperation.Require ? 'require' : 'import');
+    conditions.add('node');
+    conditions.add('node-addons');
+    conditions.add('module-sync');
+    conditions.add('default');
+    if (attr?.bunConditions === true) conditions.add('bun');
+    return Object.freeze([...conditions].sort());
+}
+
+export function freezeImportRequest(request: ImportRequest): ImportRequest {
+    const runtimeUnknown = request.runtimeUnknown === true && request.specifier === null;
+    if ((request.runtimeUnknown === true ? request.specifier !== null : typeof request.specifier !== 'string') ||
+        (request.operation !== ModuleOperation.StaticImport &&
+         request.operation !== ModuleOperation.DynamicImport &&
+         request.operation !== ModuleOperation.Require) ||
+        (request.attributesKnown !== undefined && typeof request.attributesKnown !== 'boolean')) {
+        throw new TypeError('Invalid import request');
+    }
+    if (runtimeUnknown && request.specifierStart === undefined) {
+        throw new TypeError('Unknown runtime import request requires a source range');
+    }
+    const hasStart = request.specifierStart !== undefined;
+    const hasEnd = request.specifierEnd !== undefined;
+    if (hasStart !== hasEnd || (hasStart && (!Number.isSafeInteger(request.specifierStart) ||
+        !Number.isSafeInteger(request.specifierEnd) || request.specifierStart! < 0 ||
+        request.specifierEnd! <= request.specifierStart!))) {
+        throw new TypeError('Invalid import request source range');
+    }
+    const attributes = request.attributes;
+    if (attributes === undefined && request.attributesKnown === undefined) {
+        return Object.freeze({ ...request });
+    }
+    if (attributes !== undefined && (typeof attributes !== 'object' || attributes === null || Array.isArray(attributes))) {
+        throw new TypeError('Invalid import attributes');
+    }
+    const frozenAttributes: Record<string, string> = Object.create(null);
+    if (attributes !== undefined) {
+        for (const key of Object.keys(attributes).sort()) {
+            const value = attributes[key];
+            if (typeof value !== 'string') throw new TypeError(`Invalid import attribute value for "${key}"`);
+            frozenAttributes[key] = value;
+        }
+    }
+    if (request.attributesKnown === false && Object.keys(frozenAttributes).length !== 0) {
+        throw new TypeError('Unknown import attributes cannot contain partial values');
+    }
+    return Object.freeze({
+        ...request,
+        attributes: Object.freeze(frozenAttributes),
+    });
 }
 
 // normal: flat store only; soft: dir symlinks/junctions; hard: hardlink (copy cross-volume).
@@ -21,12 +132,9 @@ export type NodeModulesMode = 'normal' | 'soft' | 'hard';
 export interface ModuleInfo {
     specPath:  string;
     localPath: string;
-    format:    ModuleFormat;
     fileKind:  FileKind;
     /** QuickJS-facing runtime identity when a request needs a non-canonical module view. */
     moduleId?: string;
-    /** Some source modules cannot safely round-trip through serialized bytecode. */
-    cacheBytecode?: boolean;
     /** Explicit language when localPath has no useful extension (pack entry --ext). */
     lang?: string;
 }

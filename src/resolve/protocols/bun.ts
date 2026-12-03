@@ -53,7 +53,7 @@ export class BunHandler implements ProtocolHandler {
         if (!name) throw unknownBunBuiltin(spec);
         const localPath = yield* this.findSourcePath(name);
         this.resolvedSources.set(name, localPath);
-        return { specPath: name, localPath, format: 'esm', fileKind: 'source' };
+        return { specPath: name, localPath, fileKind: 'source' };
     }
 
     localPath(specPath: string): string {
@@ -128,7 +128,6 @@ export class BunHandler implements ProtocolHandler {
             return {
                 specPath,
                 localPath,
-                format: 'esm',
                 fileKind: 'source',
             };
         }

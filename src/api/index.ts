@@ -1,51 +1,45 @@
-export { createRuntime, TypeScriptRuntime } from '../runtime/index';
-export { createConfig, loadConfigFile, importMapFromFile, CLI_TPL, parseSize } from '../config';
+export { V4Runtime, createV4Runtime } from '../runtime/v4';
+export type { V4RuntimeOptions, InlineSourceOptions } from '../runtime/v4';
+export { createStandaloneLoader } from '../runtime/standalone';
+export type { StandaloneLoader } from '../runtime/standalone';
+export { installEngineHooksV4 } from '../runtime/hooks-v4';
+export type { EngineHookV4Callbacks, EngineHooksV4 } from '../runtime/hooks-v4';
+export { LoaderExtensions, ExtensionError, ExtensionErrorCode } from '../extensions/registry';
+export type { LoaderExtension, Disposable } from '../extensions/registry';
+export { ResolverSourceLoader } from '../load/adapter';
+export { InlineSourceLoader } from '../load/inline';
+export { SourceCacheMode } from '../load/providers';
+export type {
+    SourceLocation, SourceLoader, SourceProvider, SourceRequest, SourceResolveOptions,
+    SourceSnapshot, TransformHook, TransformInput, ModuleHostOptions, ModuleRequire,
+} from '../load/providers';
+export { PayloadKind, ModuleRecordState, ModuleGraphError } from '../model/module';
+export type {
+    ModuleIdentity, ModuleDescriptor, ModuleSource, ModuleRequest, ModuleEdge, ModuleEvaluationResult,
+} from '../model/module';
+export { NativeModuleState } from '../model/native';
+export type {
+    NativeModuleDriver, NativeModuleHandle, NativeModuleRequest, NativeModuleTransaction,
+} from '../model/native';
+export { ModuleGraph, ModuleRecord, EngineModuleDriver } from '../graph';
+export type { ModuleGraphTransaction, PrepareOptions } from '../graph';
+export { UnifiedCompiler, UnifiedCompilerError } from '../compile/unified';
+export type { UnifiedCompilerOptions } from '../compile/unified';
+export { ModuleResolver } from '../resolve/index';
+export { createConfig, loadConfigFile, importMapFromFile, parseSize } from '../config';
 export { Transformer } from '../source/transform';
-export { loadTasks, BinResolver } from '../task';
-export { LockStore } from '../lock';
-export {
-    ParseDriver,
-    parseTaskTimeoutMs,
-    isParseWorker,
-    runParseWorker,
-} from '../parse';
+export type { TransformerOptions } from '../source/transform';
 export { ImportScanner } from '../import-scanner';
-export { extractImportRequests } from '../scan';
+export { ArtifactCache } from '../source/artifact';
+export type { CompiledArtifact } from '../source/artifact';
+export { registerModuleHooks } from '../module-hooks';
+export type {
+    SynchronousModuleHooks, ModuleResolveHook, ModuleLoadHook,
+    ModuleResolveContext, ModuleResolveResult, ModuleLoadContext, ModuleLoadResult,
+} from '../module-hooks';
 export { ModuleOperation } from '../types';
-export { fatal, formatError, err, ErrorKind, TransformError, isErrorKind, isResolutionMiss, codeForKind, setErrorCode } from '../errors';
-export {
-    log, errMsg, fmtBytes, uname, isWindows, stripJsonc,
-    dirname, normalizePath, isAbsolute, joinPaths, cwd, toPosixPath, fileUrlToPath, toFileUrl, hasSchemeId, schemeId,
-    resolvePath, resolveFile, isRelative, extname, canonicalizePath, basename,
-    relativePath, isPathWithin, toHostPath, toHostPaths, pathRoot, parentDirKey,
-} from '../utils';
-export { createResourceManager, ResourceManager } from '../runtime/resources';
-export { writePack } from '../pack/writer';
-export type { WritePackOptions } from '../pack/writer';
+export type { ModuleInfo, FileKind, ImportRequest, ConfigOptions, RuntimeConfig } from '../types';
+export { formatError, err, ErrorKind, TransformError, isErrorKind, isResolutionMiss } from '../errors';
 export { loadPack, PackSession, PackBlobStore } from '../pack/reader';
 export type { LoadedPack, PackLoadStats } from '../pack/reader';
-export {
-    encodePack,
-    encodePackHeader,
-    completePackManifest,
-    blobSourceFromBytes,
-    decodePack,
-    readBlob,
-    readSourceBlob,
-} from '../pack/format';
 export type { PackManifest, PackModuleEntry, PackContainer, PackBlobSource } from '../pack/format';
-export { sizeBucketForModule, summarizePackSizes } from '../pack/size';
-export type { PackSizeRow, PackSizeSummary } from '../pack/size';
-// Integrity primitives used by pack write and unit tests (full-byte verify).
-export { bytesEqual, hasExpectedContent, safeExtractBaseName } from '../pack/integrity';
-export {
-    MemoryFileStore, setActiveFileStore, getActiveFileStore, hasActiveFileStore,
-    hasMemoryFile, getMemoryFile, getMemoryBytecode,
-} from '../utils';
-export type { VirtualFileStore } from '../utils';
-export { isFileBackedPath } from '../source/cache';
-export type {
-    ModuleInfo, ModuleFormat, FileKind, ImportRequest,
-    ConfigOptions, RuntimeConfig, PackageJson,
-    NodeBuiltinResolver, NodeModulesMode,
-} from '../types';

@@ -25,7 +25,7 @@ export class NodeHandler implements ProtocolHandler {
 
         const specPath  = `node:${bare}`;
         const localPath = yield* this.findPolyfill(bare);
-        return { specPath, localPath, format: 'esm', fileKind: 'source' };
+        return { specPath, localPath, fileKind: 'source' };
     }
 
     localPath(specPath: string): string {
@@ -69,7 +69,7 @@ export class NodeHandler implements ProtocolHandler {
             const specPath = root === utilsRoot
                 ? `node:utils/${candidate.replace(/\.ts$/, '')}`
                 : `node:${candidate.replace(/\.ts$/, '')}`;
-            return { specPath, localPath, format: 'esm', fileKind: 'source' };
+            return { specPath, localPath, fileKind: 'source' };
         }
         throw err(ErrorKind.ModuleNotFound,
             `Cannot resolve "${bare}" from "${parent}" within the polyfill source trees`);

@@ -1,6 +1,7 @@
 import { log, errMsg } from './utils';
 import { readEnv } from './utils/env';
 import { err, ErrorKind, TransformError } from './errors';
+import type { SourceImportRequest, SourceRequest, SourceUnknownRuntimeImportRequest } from './types';
 
 const os = import.meta.use('os');
 const fs = import.meta.use('fs');
@@ -16,7 +17,10 @@ export interface OxcModule {
     transpileSharedBytes?: (source: Uint8Array, kind: OxcKind, filename: string, isCjs?: boolean) => OxcSharedBytesResult;
     scanImportsFast?: (source: string, kind: OxcKind) => string[];
     scanImportsBytes?: (source: Uint8Array, kind: OxcKind) => string[];
+    scanRequests?: (source: string, kind: OxcKind) => readonly NativeSourceRequest[];
+    scanRequestsBytes?: (source: Uint8Array, kind: OxcKind) => readonly NativeSourceRequest[];
     version: string;
+    cacheKey?: string;
 }
 
 interface OxcTransformResult {
@@ -30,6 +34,10 @@ interface OxcSharedBytesResult {
 }
 
 type OxcKind = 0 | 1 | 2 | 3;
+type NativeSourceRequest = Omit<SourceRequest, 'specifier' | 'runtimeUnknown'> & {
+    specifier: string | null;
+    runtimeUnknown: boolean;
+};
 type OxcOptionKind = 'js' | 'jsx' | 'ts' | 'tsx';
 
 interface OxcOptions {
@@ -60,6 +68,7 @@ export function isOxcModule(value: unknown): value is OxcModule {
 // ── OxcTranspiler — wraps the native oxc extension ───────────────────────────
 
 export class OxcTranspiler {
+    readonly cacheKey: string | undefined;
     private mod: OxcModule;
     private transpileOptions: OxcOptions = { kind: 'js', filename: '' };
     private transpileFast: OxcModule['transpileFast'] | null = null;
@@ -67,10 +76,13 @@ export class OxcTranspiler {
     private transpileSharedBytesFn: OxcModule['transpileSharedBytes'] | null = null;
     private scanImportsFast: ((source: string, kind: OxcKind) => string[]) | null = null;
     private scanImportsBytesFn: ((source: Uint8Array, kind: OxcKind) => string[]) | null = null;
+    private scanRequestsFn: OxcModule['scanRequests'] | null = null;
+    private scanRequestsBytesFn: OxcModule['scanRequestsBytes'] | null = null;
     private scanLogged = false;
 
     constructor(mod: OxcModule) {
         this.mod = mod;
+        this.cacheKey = typeof mod.cacheKey === 'string' && mod.cacheKey.length > 0 ? mod.cacheKey : undefined;
         const transpileFast = Reflect.get(mod, 'transpileFast');
         if (typeof transpileFast === 'function') {
             this.transpileFast = transpileFast;
@@ -91,12 +103,20 @@ export class OxcTranspiler {
         if (typeof scanImportsBytes === 'function') {
             this.scanImportsBytesFn = scanImportsBytes;
         }
+        const scanRequests = Reflect.get(mod, 'scanRequests');
+        if (typeof scanRequests === 'function') {
+            this.scanRequestsFn = scanRequests;
+        }
+        const scanRequestsBytes = Reflect.get(mod, 'scanRequestsBytes');
+        if (typeof scanRequestsBytes === 'function') {
+            this.scanRequestsBytesFn = scanRequestsBytes;
+        }
         log.debug('oxc', () => `loaded ${mod.version}`);
     }
 
     /** Transpile to JS. mapKey = runtime id (sourcemap + Module name), not disk path. */
-    transpile(source: string, filename: string, mapKey?: string, lang?: string, isCjs = false): string | null {
-        const result = this.transpileCapture(source, filename, mapKey, lang, isCjs);
+    transpile(source: string, filename: string, mapKey?: string, lang?: string): string | null {
+        const result = this.transpileCapture(source, filename, mapKey, lang);
         if (!result) return null;
         if (result.sourceMap) {
             try { smap.load(mapKey ?? filename, result.sourceMap); }
@@ -106,27 +126,27 @@ export class OxcTranspiler {
     }
 
     /** Like transpile(); return sourcemap for remote JSContext to register. */
-    transpileCapture(source: string, filename: string, mapKey?: string, lang?: string, isCjs = false): { code: string; sourceMap?: string } | null {
+    transpileCapture(source: string, filename: string, mapKey?: string, lang?: string): { code: string; sourceMap?: string } | null {
         try {
             const kind = kindFromFilename(filename, lang);
             const name = mapKey ?? filename;
             const { code, sourceMap } = this.transpileFast
-                ? this.transpileFast(source, kind, name, isCjs)
-                : this.transpileCompat(source, kind, name, isCjs);
+                ? this.transpileFast(source, kind, name)
+                : this.transpileCompat(source, kind, name);
             return { code, sourceMap };
         } catch (e) {
             return oxcFailure(e, filename, 'transpile');
         }
     }
 
-    transpileBytes(source: Uint8Array, filename: string, mapKey?: string, lang?: string, isCjs = false): OxcTransformResult | OxcSharedBytesResult | null {
+    transpileBytes(source: Uint8Array, filename: string, mapKey?: string, lang?: string): OxcTransformResult | OxcSharedBytesResult | null {
         if (!this.transpileSharedBytesFn && !this.transpileBytesFn) return null;
         try {
             const kind = kindFromFilename(filename, lang);
             const name = mapKey ?? filename;
             return this.transpileSharedBytesFn
-                ? this.transpileSharedBytesFn(source, kind, name, isCjs)
-                : this.transpileBytesFn!(source, kind, name, isCjs);
+                ? this.transpileSharedBytesFn(source, kind, name)
+                : this.transpileBytesFn!(source, kind, name);
         } catch (e) {
             return oxcFailure(e, filename, 'transpileBytes');
         }
@@ -163,13 +183,43 @@ export class OxcTranspiler {
         }
     }
 
-    private transpileCompat(source: string, kind: OxcKind, filename: string, isCjs: boolean): OxcTransformResult {
+    /** Extract ordered, occurrence-preserving module requests when supported by OXC. */
+    scanRequests(source: string, filename: string, lang?: string): SourceRequest[] | null {
+        if (!this.scanRequestsFn) return null;
+        try {
+            return normalizeNativeRequests(this.scanRequestsFn(source, kindFromFilename(filename, lang)));
+        } catch (e) {
+            return oxcFailure(e, filename, 'scanRequests');
+        }
+    }
+
+    scanRequestsBytes(source: Uint8Array, filename: string, lang?: string): SourceRequest[] | null {
+        if (!this.scanRequestsBytesFn) return null;
+        try {
+            return normalizeNativeRequests(this.scanRequestsBytesFn(source, kindFromFilename(filename, lang)));
+        } catch (e) {
+            return oxcFailure(e, filename, 'scanRequestsBytes');
+        }
+    }
+
+    private transpileCompat(source: string, kind: OxcKind, filename: string): OxcTransformResult {
         const opts = this.transpileOptions;
         opts.kind = optionKindForKind(kind);
         opts.filename = filename;
-        opts.isCjs = isCjs;
         return this.mod.transpile(source, opts);
     }
+}
+
+function normalizeNativeRequests(requests: readonly NativeSourceRequest[]): SourceRequest[] {
+    return requests.map(request => {
+        if (request.runtimeUnknown) {
+            if (request.specifier !== null) throw new TypeError('Invalid OXC runtime-unknown import request');
+            return request as SourceUnknownRuntimeImportRequest;
+        }
+        if (typeof request.specifier !== 'string') throw new TypeError('Invalid OXC static import request');
+        const { runtimeUnknown: _runtimeUnknown, ...staticRequest } = request;
+        return staticRequest as SourceImportRequest;
+    });
 }
 
 function oxcFailure(error: unknown, filename: string, operation: string): null {
