@@ -84,6 +84,7 @@ interface PreparedSource {
 }
 
 interface PrefetchedModule {
+    readonly location: SourceLocation;
     readonly snapshot: SourceSnapshot;
     readonly source?: PreparedSource;
     readonly artifact?: CompiledArtifact;
@@ -91,6 +92,7 @@ interface PrefetchedModule {
     readonly requests: readonly ImportRequest[];
     readonly children: ReadonlyMap<number, SourceLocation>;
     readonly deferred: ReadonlySet<number>;
+    readonly staticError?: { readonly reason: unknown };
 }
 
 interface DeferredResolution {
@@ -181,6 +183,7 @@ export class UnifiedCompiler {
                 throw new ArtifactRestoreError(`Cannot restore '${location.specPath}'`, { cause: error });
             }
             try {
+                if (artifact) this.validateArtifactRequestMetadata(requests);
                 this.validateNativeRequests(record, requests);
             } catch (error) {
                 if (!artifact) throw error;
@@ -311,6 +314,26 @@ export class UnifiedCompiler {
         this.assertActive();
         const committed = this.options.graph.get(location.specPath);
         if (committed) return committed;
+        let staticError: unknown;
+        let hasStaticError = false;
+        for (const module of prepared.values()) {
+            if (!module.staticError) continue;
+            if (this.options.graph.get(module.location.specPath)) continue;
+            if (module.artifact) {
+                this.validateArtifactRequests(
+                    module.location,
+                    module.snapshot,
+                    module.artifact,
+                    module.requests,
+                    module.cacheKey!,
+                );
+            }
+            if (!hasStaticError) {
+                staticError = module.staticError.reason;
+                hasStaticError = true;
+            }
+        }
+        if (hasStaticError) throw staticError;
         const context = this.newBuildContext(prepared, useArtifacts);
         let root: ModuleRecord;
         let published: readonly ModuleRecord[];
@@ -370,6 +393,7 @@ export class UnifiedCompiler {
             const requests = artifact?.requests ?? this.scanRequests(location, source!);
             const children = new Map<number, SourceLocation>();
             const deferred = new Set<number>();
+            let staticError: { readonly reason: unknown } | undefined;
             const resolutions = await Promise.allSettled(requests.map(request =>
                 this.isUnknownRequest(request)
                     ? Promise.resolve(null)
@@ -385,10 +409,15 @@ export class UnifiedCompiler {
             this.assertActive();
 
             for (let ordinal = 0; ordinal < resolutions.length; ordinal++) {
+                if (staticError) break;
                 const resolution = resolutions[ordinal]!;
                 const request = requests[ordinal]!;
                 if (resolution.status === 'rejected') {
-                    if (request.operation === ModuleOperation.StaticImport) throw resolution.reason;
+                    if (request.operation === ModuleOperation.StaticImport) {
+                        if (!artifact) throw resolution.reason;
+                        staticError ??= { reason: resolution.reason };
+                        break;
+                    }
                     deferred.add(ordinal);
                     continue;
                 }
@@ -401,7 +430,11 @@ export class UnifiedCompiler {
                     queue.push(child);
                 }
             }
-            prepared.set(location.specPath, { snapshot, source, artifact, cacheKey, requests, children, deferred });
+            prepared.set(location.specPath, {
+                location, snapshot, source, artifact, cacheKey, requests, children, deferred,
+                ...(staticError === undefined ? {} : { staticError }),
+            });
+            if (staticError) break;
         }
         return prepared;
     }
@@ -464,6 +497,15 @@ export class UnifiedCompiler {
             if (!artifact) throw error;
             this.options.artifactCache?.invalidate(cacheKey!);
             throw new ArtifactRestoreError(`Cannot restore '${location.specPath}'`, { cause: error });
+        }
+        if (artifact) {
+            try {
+                this.validateArtifactRequestMetadata(requests);
+                this.validateNativeRequests(record, requests);
+            } catch (error) {
+                this.options.artifactCache?.invalidate(cacheKey!);
+                throw new ArtifactRestoreError(`Cannot restore '${location.specPath}'`, { cause: error });
+            }
         }
         context.records.set(location.specPath, record);
 
@@ -535,6 +577,50 @@ export class UnifiedCompiler {
             context.transaction.connect(record, moduleRequest, child, nativeIndex);
         }
         return record;
+    }
+
+    private validateArtifactRequests(
+        location: SourceLocation,
+        snapshot: SourceSnapshot,
+        artifact: CompiledArtifact,
+        requests: readonly ImportRequest[],
+        cacheKey: string,
+    ): void {
+        const transaction = this.options.graph.begin();
+        try {
+            let record: ModuleRecord;
+            try {
+                record = transaction.prepare(
+                    { specPath: location.specPath },
+                    { source: snapshot.source, descriptor: snapshot.descriptor },
+                    { hostNames: HOST_NAMES, bytecode: artifact.bytecode },
+                );
+            } catch (error) {
+                this.options.artifactCache?.invalidate(cacheKey);
+                throw new ArtifactRestoreError(`Cannot restore '${location.specPath}'`, { cause: error });
+            }
+            try {
+                this.validateArtifactRequestMetadata(requests);
+                this.validateNativeRequests(record, requests);
+            } catch (error) {
+                this.options.artifactCache?.invalidate(cacheKey);
+                throw new ArtifactRestoreError(`Cannot restore '${location.specPath}'`, { cause: error });
+            }
+        } finally {
+            transaction.rollback();
+        }
+    }
+
+    private validateArtifactRequestMetadata(requests: readonly ImportRequest[]): void {
+        for (const request of requests) {
+            if (request.operation === ModuleOperation.StaticImport &&
+                (request.runtimeUnknown === true || request.attributesKnown === false)) {
+                throw new UnifiedCompilerError(
+                    'ERR_ARTIFACT_REQUEST_METADATA',
+                    'Cached static import metadata is not a valid source request',
+                );
+            }
+        }
     }
 
     private resolveRequest(parent: SourceLocation, request: ImportRequest): SourceLocation {
