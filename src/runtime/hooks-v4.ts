@@ -2,7 +2,7 @@ import { MODULE_CONDITIONS_ATTRIBUTE, ModuleOperation } from '../types';
 import type { SourceLocation, SourceResolveOptions } from '../load/providers';
 import type { V4Runtime } from './v4';
 import { err, ErrorKind, isErrorKind, setErrorCode } from '../errors';
-import { dirname, errMsg, isAbsolute, isRelative, joinPaths, log, schemeId, toFileUrl } from '../utils';
+import { dirname, errMsg, isAbsolute, isRelative, joinPaths, log, normalizePath, schemeId, toFileUrl } from '../utils';
 import { URL } from '../utils/url';
 
 const engine = import.meta.use('engine');
@@ -89,9 +89,14 @@ function importUrlFor(specifier: string, parent: string): string | undefined {
             try { return new URL(specifier, parent).toString(); } catch { return undefined; }
         }
         if (!parent) return undefined;
-        return toFileUrl(joinPaths(dirname(parent), specifier));
+        const query = specifier.indexOf('?');
+        const hash = specifier.indexOf('#');
+        const suffix = query === -1 ? hash : hash === -1 ? query : Math.min(query, hash);
+        const path = suffix === -1 ? specifier : specifier.slice(0, suffix);
+        return toFileUrl(normalizePath(joinPaths(dirname(parent), path))) +
+            (suffix === -1 ? '' : specifier.slice(suffix));
     }
-    if (isAbsolute(specifier) || /^[A-Za-z]:[/\\]/.test(specifier)) return toFileUrl(specifier);
+    if (isAbsolute(specifier) || /^[A-Za-z]:[/\\]/.test(specifier)) return toFileUrl(normalizePath(specifier));
     return undefined;
 }
 
