@@ -170,8 +170,7 @@ export class V4Runtime {
         specifier: string,
         options: InlineSourceOptions = {},
     ): Promise<Record<string, unknown>> {
-        const location = this.remember(this.inlineLocation(specifier, options));
-        const unregister = this.inline.register(location, source);
+        const { location, unregister } = this.registerInlineSource(source, specifier, options);
         try {
             return await this.evaluate(location);
         } finally {
@@ -184,8 +183,13 @@ export class V4Runtime {
         specifier: string,
         options: InlineSourceOptions = {},
     ): Promise<Record<string, unknown>> {
-        this.setEntry(this.inlineLocation(specifier, options));
-        return this.evaluateSource(source, specifier, options);
+        const { location, unregister } = this.registerInlineSource(source, specifier, options);
+        try {
+            this.entryRef = location.specPath;
+            return await this.evaluate(location);
+        } finally {
+            unregister();
+        }
     }
 
     require(specifier: string, parent: string): unknown {
@@ -210,10 +214,8 @@ export class V4Runtime {
         specifier: string,
         options: InlineSourceOptions = {},
     ): unknown {
-        const location = this.remember(this.inlineLocation(specifier, options));
-        const unregister = this.inline.register(location, source);
+        const { location, unregister } = this.registerInlineSource(source, specifier, options);
         try {
-            assertSupported(location);
             return this.compiler.requireLocation(location);
         } finally {
             unregister();
@@ -310,6 +312,23 @@ export class V4Runtime {
             payloadKind: options.payloadKind ?? PayloadKind.JavaScript,
             ...(options.lang === undefined ? {} : { lang: options.lang }),
         };
+    }
+
+    private registerInlineSource(
+        source: string | Uint8Array | ArrayBuffer,
+        specifier: string,
+        options: InlineSourceOptions,
+    ): { location: SourceLocation; unregister: () => void } {
+        this.assertOpen();
+        const location = this.inlineLocation(specifier, options);
+        assertSupported(location);
+        const unregister = this.inline.register(location, source);
+        try {
+            return { location: this.remember(location), unregister };
+        } catch (error) {
+            unregister();
+            throw error;
+        }
     }
 
     private remember(location: SourceLocation): SourceLocation {

@@ -6,6 +6,7 @@ import {
     type SourceSnapshot,
     type TransformInput,
 } from './providers';
+import { descriptorConflict, ModuleGraphError } from '../model/module';
 
 const engine = import.meta.use('engine');
 const crypto = import.meta.use('crypto');
@@ -15,6 +16,7 @@ type InlineSource = string | Uint8Array | ArrayBuffer;
 interface InlineEntry {
     readonly source: string | Uint8Array;
     readonly descriptor: SourceSnapshot['descriptor'];
+    registrations: number;
 }
 
 function copySource(source: InlineSource): string | Uint8Array {
@@ -47,12 +49,34 @@ export class InlineSourceLoader implements SourceLoader {
             descriptor: Object.freeze({
                 payloadKind: location.payloadKind,
                 sourceDigest: crypto.hexEncode(crypto.sha256(bytes)),
+                ...(location.lang === undefined ? {} : { lang: location.lang }),
             }),
+            registrations: 1,
         };
+        const unregister = (registered: InlineEntry): (() => void) => {
+            let active = true;
+            return () => {
+                if (!active) return;
+                active = false;
+                if (--registered.registrations === 0 && this.entries.get(location.specPath) === registered) {
+                    this.entries.delete(location.specPath);
+                }
+            };
+        };
+        const existing = this.entries.get(location.specPath);
+        if (existing) {
+            const conflict = descriptorConflict(existing.descriptor, entry.descriptor);
+            if (conflict) {
+                throw new ModuleGraphError(
+                    'ERR_MODULE_IDENTITY_CONFLICT',
+                    `Inline source '${location.specPath}' conflicts: ${conflict}`,
+                );
+            }
+            existing.registrations++;
+            return unregister(existing);
+        }
         this.entries.set(location.specPath, entry);
-        return () => {
-            if (this.entries.get(location.specPath) === entry) this.entries.delete(location.specPath);
-        };
+        return unregister(entry);
     }
 
     resolve(specifier: string, parent: string, options?: SourceResolveOptions): SourceLocation {
