@@ -59,6 +59,7 @@ function requestAttributes(request: SourceRequest): Record<string, unknown> {
     return {
         ...request.attributes,
         operation: request.operation,
+        ...(request.occurrence === undefined ? {} : { occurrence: request.occurrence }),
         [MODULE_CONDITIONS_ATTRIBUTE]: [...request.conditions],
     };
 }
@@ -83,7 +84,7 @@ function requestOf(
         [MODULE_CONDITIONS_ATTRIBUTE]: requestConditions(options, extensions),
     };
     const conditions = resolver.profileForRequest(attributes).conditions;
-    return sourceRequest(specifier, parent, operation, options?.attributes ?? {}, conditions);
+    return sourceRequest(specifier, parent, operation, options?.attributes ?? {}, conditions, options?.occurrence);
 }
 
 function locationOf(info: ModuleInfo): SourceLocation {
@@ -188,6 +189,7 @@ export class ResolverSourceLoader implements SourceLoader {
         const parent = this.views.get(request.parent);
         return parent === undefined ? request : sourceRequest(
             request.specifier, parent.specPath, request.operation, request.attributes, request.conditions,
+            request.occurrence,
         );
     }
 
@@ -215,6 +217,7 @@ export class ResolverSourceLoader implements SourceLoader {
                 request.operation,
                 attributes,
                 nextContext.conditions ?? request.conditions,
+                request.occurrence,
             );
             const location = this.resolveBase(current, inspect);
             const terminal: ModuleResolveResult = {
@@ -261,6 +264,7 @@ export class ResolverSourceLoader implements SourceLoader {
         }
         const location = this.resolveBase(sourceRequest(
             result.url, request.parent, request.operation, request.attributes, request.conditions,
+            request.occurrence,
         ), inspect);
         const resolved = this.withPayloadHint(location, result.format);
         return inspect ? resolved : this.remember(resolved, request);

@@ -11,6 +11,7 @@ export const MODULE_CONDITIONS_ATTRIBUTE = '__ctsConditions';
 
 interface ImportRequestBase {
     readonly operation: ModuleOperation;
+    readonly sourceOccurrence?: number | null;
     readonly attributes?: Readonly<Record<string, string>>;
     readonly attributesKnown?: boolean;
     readonly specifierStart?: number;
@@ -89,6 +90,8 @@ export function freezeImportRequest(request: ImportRequest): ImportRequest {
         (request.operation !== ModuleOperation.StaticImport &&
          request.operation !== ModuleOperation.DynamicImport &&
          request.operation !== ModuleOperation.Require) ||
+        (request.sourceOccurrence !== undefined && request.sourceOccurrence !== null &&
+            (!Number.isSafeInteger(request.sourceOccurrence) || request.sourceOccurrence < 0)) ||
         (request.attributesKnown !== undefined && typeof request.attributesKnown !== 'boolean')) {
         throw new TypeError('Invalid import request');
     }

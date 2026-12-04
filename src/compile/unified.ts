@@ -36,6 +36,10 @@ const HOST_NAMES = Object.freeze([
     '__dirname',
 ]);
 
+function sourceOccurrence(request: ImportRequest, ordinal: number): number | undefined {
+    return request.sourceOccurrence === null ? undefined : request.sourceOccurrence ?? ordinal;
+}
+
 export interface UnifiedCompilerOptions extends ModuleHostOptions {
     readonly loader: SourceLoader;
     readonly graph: ModuleGraph;
@@ -74,13 +78,19 @@ enum BuildStepKind {
 
 type BuildStep =
     | { readonly kind: BuildStepKind.Load; readonly location: SourceLocation }
-    | { readonly kind: BuildStepKind.Resolve; readonly parent: SourceLocation; readonly request: ImportRequest };
+    | {
+        readonly kind: BuildStepKind.Resolve;
+        readonly parent: SourceLocation;
+        readonly request: ImportRequest;
+        readonly occurrence?: number;
+    };
 
 type BuildResponse = SourceSnapshot | SourceLocation | DeferredResolution;
 
 interface PreparedSource {
     readonly source: string | Uint8Array;
     readonly bindings?: Readonly<Record<string, unknown>>;
+    readonly requests?: readonly ImportRequest[];
 }
 
 interface PrefetchedModule {
@@ -406,7 +416,7 @@ export class UnifiedCompiler {
             prepared.set(location.specPath, {
                 location, snapshot, source, artifact, cacheKey, requests, children, deferred,
             });
-            const resolutions = await Promise.allSettled(requests.map(request =>
+            const resolutions = await Promise.allSettled(requests.map((request, ordinal) =>
                 this.isUnknownRequest(request)
                     ? Promise.resolve(null)
                     : Promise.resolve().then(() => this.options.loader.resolveAsync(
@@ -414,6 +424,7 @@ export class UnifiedCompiler {
                             location.specPath,
                             {
                                 operation: request.operation,
+                                occurrence: sourceOccurrence(request, ordinal),
                                 attributes: request.attributes,
                                 conditions: this.conditions,
                             },
@@ -584,7 +595,12 @@ export class UnifiedCompiler {
             }
 
             const childLocation = prefetched?.children.get(ordinal) ??
-                (yield { kind: BuildStepKind.Resolve, parent: location, request }) as
+                (yield {
+                    kind: BuildStepKind.Resolve,
+                    parent: location,
+                    request,
+                    occurrence: sourceOccurrence(request, ordinal),
+                }) as
                     SourceLocation | DeferredResolution;
             if (isDeferredResolution(childLocation)) {
                 context.transaction.connectDeferred(record, moduleRequest);
@@ -651,9 +667,10 @@ export class UnifiedCompiler {
         }
     }
 
-    private resolveRequest(parent: SourceLocation, request: ImportRequest): SourceLocation {
+    private resolveRequest(parent: SourceLocation, request: ImportRequest, occurrence?: number): SourceLocation {
         return this.options.loader.resolve(this.requestSpecifier(parent, request), parent.specPath, {
             operation: request.operation,
+            occurrence,
             attributes: request.attributes,
             conditions: this.conditions,
         });
@@ -670,7 +687,7 @@ export class UnifiedCompiler {
                 response = this.options.loader.loadSync(step.location);
             } else {
                 try {
-                    response = this.resolveRequest(step.parent, step.request);
+                    response = this.resolveRequest(step.parent, step.request, step.occurrence);
                 } catch (error) {
                     if (step.request.operation === ModuleOperation.StaticImport) throw error;
                     response = DEFERRED_RESOLUTION;
@@ -702,8 +719,9 @@ export class UnifiedCompiler {
     }
 
     private moduleRequest(request: ImportRequest, ordinal: number): ModuleRequest {
+        const { sourceOccurrence: _sourceOccurrence, ...nativeRequest } = request;
         return Object.freeze({
-            ...request,
+            ...nativeRequest,
             ordinal,
             ...(request.attributes === undefined
                 ? {}
@@ -747,6 +765,7 @@ export class UnifiedCompiler {
     }
 
     private scanRequests(location: SourceLocation, prepared: PreparedSource): ImportRequest[] {
+        if (prepared.requests !== undefined) return [...prepared.requests];
         const filename = location.localPath ?? location.specPath;
         return typeof prepared.source === 'string'
             ? this.importScanner.scanRequests(prepared.source, filename, 'js', true)
@@ -764,10 +783,45 @@ export class UnifiedCompiler {
 
         switch (location.payloadKind) {
             case PayloadKind.JavaScript: {
-                const code = typeof transformed.source === 'string'
-                    ? this.transformer.transform(transformed.source, filename, lang, location.specPath, transformed.sourceMap)
-                    : this.transformer.transformBytes(transformed.source, filename, lang, location.specPath, transformed.sourceMap);
-                return { source: code };
+                const rawInput = sourceInput(snapshot.source);
+                let code: string | Uint8Array;
+                if (typeof transformed.source === 'string') {
+                    const captured = this.transformer.transformCapture(
+                        transformed.source, filename, lang, location.specPath, transformed.sourceMap,
+                    );
+                    code = captured.code;
+                    if (captured.sourceMap !== undefined) {
+                        this.transformer.restoreSourceMap(location.specPath, captured.sourceMap);
+                    }
+                } else {
+                    const captured = this.transformer.transformCaptureBytes(
+                        transformed.source, filename, lang, location.specPath, transformed.sourceMap,
+                    );
+                    if (captured === null) {
+                        code = this.transformer.transformBytes(
+                            transformed.source, filename, lang, location.specPath, transformed.sourceMap,
+                        );
+                    } else {
+                        code = captured.code;
+                        if (captured.sourceMap !== undefined) {
+                            this.transformer.restoreSourceMap(location.specPath, captured.sourceMap);
+                        }
+                    }
+                }
+                const generated = typeof code === 'string'
+                    ? this.importScanner.scanRequests(code, filename, 'js', true)
+                    : this.importScanner.scanRequestsBytes(code, filename, 'js', true);
+                const requests = !sameSource(rawInput, transformed.source)
+                    ? generated.map(request => Object.freeze({ ...request, sourceOccurrence: null }))
+                    : sameSource(code, transformed.source)
+                    ? generated.map((request, sourceOccurrence) => Object.freeze({ ...request, sourceOccurrence }))
+                    : this.withSourceOccurrences(
+                        typeof rawInput === 'string'
+                            ? this.importScanner.scanRequests(rawInput, filename, lang, true)
+                            : this.importScanner.scanRequestsBytes(rawInput, filename, lang, true),
+                        generated,
+                    );
+                return { source: code, requests };
             }
             case PayloadKind.Json: {
                 const code = `export default ${typeof transformed.source === 'string'
@@ -794,6 +848,42 @@ export class UnifiedCompiler {
             default:
                 throw new UnifiedCompilerError('ERR_UNIFIED_PAYLOAD', `Unsupported payload for '${location.specPath}'`);
         }
+    }
+
+    private withSourceOccurrences(
+        original: readonly ImportRequest[],
+        generated: readonly ImportRequest[],
+    ): ImportRequest[] {
+        const signatures = (request: ImportRequest): string => JSON.stringify([
+            request.specifier, request.operation, request.runtimeUnknown === true,
+            request.attributesKnown !== false,
+            Object.keys(request.attributes ?? {}).sort().map(key => [key, request.attributes![key]]),
+        ]);
+        const rawSignatures = original.map(signatures);
+        const generatedSignatures = generated.map(signatures);
+        const counts = (values: readonly string[]): Map<string, number> => {
+            const result = new Map<string, number>();
+            for (const value of values) result.set(value, (result.get(value) ?? 0) + 1);
+            return result;
+        };
+        const rawCounts = counts(rawSignatures);
+        const generatedCounts = counts(generatedSignatures);
+        const rawIndices = new Map<string, number>();
+        for (let index = 0; index < rawSignatures.length; index++) {
+            rawIndices.set(rawSignatures[index]!, index);
+        }
+        const exactOrder = rawSignatures.length === generatedSignatures.length &&
+            rawSignatures.every((value, index) => value === generatedSignatures[index]);
+        const unique = (value: string): boolean => rawCounts.get(value) === 1 && generatedCounts.get(value) === 1;
+        const mapped = exactOrder
+            ? generated.map((_, index) => index)
+            : generatedSignatures.map((signature) => unique(signature)
+                ? rawIndices.get(signature)!
+                : null);
+        return generated.map((request, index) => Object.freeze({
+            ...request,
+            sourceOccurrence: mapped[index] ?? null,
+        }));
     }
 
     private artifactKey(location: SourceLocation, snapshot: SourceSnapshot): string | undefined {
@@ -826,6 +916,16 @@ export class UnifiedCompiler {
 function sourceInput(source: string | Uint8Array | ArrayBuffer): string | Uint8Array {
     if (typeof source === 'string' || source instanceof Uint8Array) return source;
     return new Uint8Array(source);
+}
+
+function sameSource(left: string | Uint8Array, right: string | Uint8Array): boolean {
+    if (typeof left !== typeof right) return false;
+    if (typeof left === 'string' || typeof right === 'string') return left === right;
+    if (left.byteLength !== right.byteLength) return false;
+    for (let index = 0; index < left.byteLength; index++) {
+        if (left[index] !== right[index]) return false;
+    }
+    return true;
 }
 
 function isDeferredResolution(value: SourceLocation | DeferredResolution): value is DeferredResolution {

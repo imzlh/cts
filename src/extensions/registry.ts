@@ -262,11 +262,13 @@ export function sourceRequest(
     operation: ModuleOperation,
     attributes: Readonly<Record<string, string>> = {},
     conditions: readonly string[] = [],
+    occurrence?: number,
 ): SourceRequest {
     return Object.freeze({
         specifier,
         parent,
         operation,
+        ...(occurrence === undefined ? {} : { occurrence }),
         attributes: Object.freeze({ ...attributes }),
         conditions: Object.freeze([...conditions]),
     });

@@ -30,12 +30,14 @@ export interface SourceRequest {
     readonly specifier: string;
     readonly parent: string;
     readonly operation: ModuleOperation;
+    readonly occurrence?: number;
     readonly attributes: Readonly<Record<string, string>>;
     readonly conditions: readonly string[];
 }
 
 export interface SourceResolveOptions {
     readonly operation?: ModuleOperation;
+    readonly occurrence?: number;
     readonly attributes?: Readonly<Record<string, string>>;
     readonly conditions?: readonly string[];
 }
