@@ -3,7 +3,7 @@ import { PayloadKind, sameAttributes } from '../model/module';
 import { ModuleResolver } from '../resolve/index';
 import { readBytes } from '../utils/io';
 import { getMemoryFile } from '../utils/memfs';
-import { fileUrlToPath, isAbsolute, schemeId, toFileUrl } from '../utils/path';
+import { canonicalizePath, fileUrlToPath, isAbsolute, schemeId, toFileUrl } from '../utils/path';
 import { URL } from '../utils/url';
 import { LoaderExtensions, sourceRequest } from '../extensions/registry';
 import { sourceLocationUrl as locationUrl } from './location';
@@ -152,19 +152,19 @@ export class ResolverSourceLoader implements SourceLoader {
     resolve(specifier: string, parent: string, options?: SourceResolveOptions): SourceLocation {
         const request = requestOf(specifier, parent, options, this.resolver, this.extensions);
         return hasModuleResolveHooks() && !this.isPacked(parent)
-            ? this.resolveWithHooks(request)
+            ? this.resolveWithHooks(request, false, options?.parentURL)
             : this.remember(this.resolveBase(request), request);
     }
 
     resolveForInspection(specifier: string, parent: string, options?: SourceResolveOptions): SourceLocation {
         const request = requestOf(specifier, parent, options, this.resolver, this.extensions);
         return hasModuleResolveHooks() && !this.isPacked(parent)
-            ? this.resolveWithHooks(request, true) : this.resolveBase(request, true);
+            ? this.resolveWithHooks(request, true, options?.parentURL) : this.resolveBase(request, true);
     }
 
     async resolveAsync(specifier: string, parent: string, options?: SourceResolveOptions): Promise<SourceLocation> {
         const request = requestOf(specifier, parent, options, this.resolver, this.extensions);
-        if (hasModuleResolveHooks() && !this.isPacked(parent)) return this.resolveWithHooks(request);
+        if (hasModuleResolveHooks() && !this.isPacked(parent)) return this.resolveWithHooks(request, false, options?.parentURL);
         const baseRequest = this.baseRequest(request);
         const location = await this.extensions.resolveAsync(baseRequest, current => this.resolver.resolveAsync(
             current.specifier, current.parent, requestAttributes(current),
@@ -209,10 +209,10 @@ export class ResolverSourceLoader implements SourceLoader {
         return ref.startsWith('pack:') || location?.localPath?.startsWith('pack:') === true;
     }
 
-    private resolveWithHooks(request: SourceRequest, inspect = false): SourceLocation {
-        const parent = this.views.get(request.parent) ?? this.locations.get(request.parent) ??
+    private resolveWithHooks(request: SourceRequest, inspect = false, publishedParentURL?: string): SourceLocation {
+        const parent = this.locations.get(request.parent) ?? this.views.get(request.parent) ??
             locationOf(this.resolver.getInfo(request.parent));
-        const parentURL = locationUrl(parent);
+        const parentURL = publishedParentURL ?? locationUrl(parent);
         const context: ModuleResolveContext = {
             parentURL,
             conditions: [...request.conditions],
@@ -263,10 +263,11 @@ export class ResolverSourceLoader implements SourceLoader {
         }
         const scheme = schemeId(result.url);
         if (result.shortCircuit === true && scheme !== null && !RESOLVER_SCHEMES.has(scheme) && URL.canParse(result.url)) {
-            const localPath = scheme === 'file' ? fileUrlToPath(result.url) : undefined;
+            const localPath = scheme === 'file' ? canonicalizePath(fileUrlToPath(result.url)) : undefined;
             const base: SourceLocation = Object.freeze({
-                specPath: localPath === undefined ? result.url : localPath + urlSuffix(result.url),
+                specPath: localPath === undefined ? result.url : toFileUrl(localPath) + urlSuffix(result.url),
                 payloadKind: PayloadKind.JavaScript,
+                url: result.url,
                 ...(localPath === undefined ? {} : { localPath }),
             });
             const location = this.withPayloadHint(base, result.format, !inspect);
@@ -290,7 +291,7 @@ export class ResolverSourceLoader implements SourceLoader {
         }
         const specPath = moduleViewRef(location.specPath, fileKind(kind));
         if (remember && !this.views.has(specPath)) this.views.set(specPath, location);
-        return Object.freeze({ ...location, specPath, payloadKind: kind,
+        return Object.freeze({ ...location, specPath, payloadKind: kind, url: locationUrl(location),
             ...(lang === undefined ? {} : { lang }) });
     }
 
@@ -341,7 +342,7 @@ export class ResolverSourceLoader implements SourceLoader {
     }
 
     private loadWithHooks(location: SourceLocation): SourceSnapshot {
-        const url = locationUrl(this.views.get(location.specPath) ?? location);
+        const url = locationUrl(location);
         const savedContext = this.loadContexts.get(location.specPath);
         const context: ModuleLoadContext = {
             ...(savedContext?.conditions === undefined ? {} : { conditions: [...savedContext.conditions] }),

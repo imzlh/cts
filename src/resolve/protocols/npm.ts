@@ -805,6 +805,10 @@ export class NpmHandler implements ProtocolHandler {
 
     tryResolveLocalFile(localPath: string): ModuleInfo | null {
         const normalized = normalizePath(localPath);
+        const owner = this.storeOwnerOf(normalized);
+        if (owner) {
+            return this.toPackageModuleInfo(owner.name, owner.version, owner.dir, { path: normalized });
+        }
         if (!normalized.includes('/node_modules/')) return null;
         const pkgDir = this.findOwningPackageDir(normalized);
         if (!pkgDir) return null;

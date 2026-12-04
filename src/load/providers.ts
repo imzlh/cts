@@ -10,6 +10,7 @@ export enum SourceCacheMode {
 export interface SourceLocation {
     readonly specPath: string;
     readonly payloadKind: PayloadKind;
+    readonly url?: string;
     readonly localPath?: string;
     readonly lang?: string;
 }
@@ -36,6 +37,7 @@ export interface SourceRequest {
 }
 
 export interface SourceResolveOptions {
+    readonly parentURL?: string;
     readonly operation?: ModuleOperation;
     readonly occurrence?: number;
     readonly attributes?: Readonly<Record<string, string>>;

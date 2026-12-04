@@ -2,6 +2,7 @@ import { isAbsolute, schemeId, toFileUrl } from '../utils/path';
 import type { SourceLocation } from './providers';
 
 export function sourceLocationUrl(location: SourceLocation): string {
+    if (location.url !== undefined) return location.url;
     const { specPath } = location;
     const localPath = location.localPath ?? specPath;
     if (schemeId(specPath) !== null) {

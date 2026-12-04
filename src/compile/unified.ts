@@ -19,6 +19,7 @@ import type {
     ModuleHostOptions,
 } from '../load/providers';
 import { SourceCacheMode } from '../load/providers';
+import { sourceLocationUrl } from '../load/location';
 import { createModuleHosts, type ModuleHosts } from './hosts';
 import { prepareWasmPayload } from './wasm-payload';
 import { Transformer } from '../source/transform';
@@ -57,7 +58,7 @@ export interface UnifiedCompilerOptions extends ModuleHostOptions {
     readonly conditions?: readonly string[];
     readonly assertActive?: () => void;
     readonly initializeMeta: (location: SourceLocation, meta: Record<string, unknown>) => void;
-    readonly onLinked?: (location: SourceLocation) => void;
+    readonly onLinked?: (locations: readonly SourceLocation[]) => void;
     readonly artifactCache?: ArtifactCache;
     readonly transformKey?: string;
     readonly hiddenNamespaceExports?: (location: SourceLocation) => readonly string[];
@@ -237,8 +238,9 @@ export class UnifiedCompiler {
         return this.options.graph.evaluate(record);
     }
 
-    require(specifier: string, parent: string): unknown {
+    require(specifier: string, parent: string, parentURL?: string): unknown {
         const location = this.options.loader.resolve(specifier, parent, {
+            parentURL,
             operation: ModuleOperation.Require,
             conditions: this.conditions,
         });
@@ -432,6 +434,7 @@ export class UnifiedCompiler {
                             this.requestSpecifier(location, request),
                             location.specPath,
                             {
+                                parentURL: sourceLocationUrl(location),
                                 operation: request.operation,
                                 occurrence: sourceOccurrence(request, ordinal),
                                 attributes: request.attributes,
@@ -494,10 +497,8 @@ export class UnifiedCompiler {
 
     private notifyLinked(context: BuildContext, records: readonly ModuleRecord[]): void {
         if (!this.options.onLinked) return;
-        for (const record of records) {
-            const location = context.locations.get(record.id)!;
-            try { this.options.onLinked(location); } catch { /* Observers cannot undo publication. */ }
-        }
+        const locations = Object.freeze(records.map(record => context.locations.get(record.id)!));
+        try { this.options.onLinked(locations); } catch { /* Observers cannot undo publication. */ }
     }
 
     private ensure(location: SourceLocation): ModuleRecord {
@@ -569,8 +570,9 @@ export class UnifiedCompiler {
         const result = context.transaction.result(record);
         result.enableOpenExports();
         const hosts = createModuleHosts(location, record, result,
-            specifier => this.require(specifier, location.specPath),
+            specifier => this.require(specifier, location.specPath, sourceLocationUrl(location)),
             specifier => this.options.loader.resolve(specifier, location.specPath, {
+                parentURL: sourceLocationUrl(location),
                 operation: ModuleOperation.Require,
                 conditions: this.conditions,
             }).specPath,
@@ -677,6 +679,7 @@ export class UnifiedCompiler {
 
     private resolveRequest(parent: SourceLocation, request: ImportRequest, occurrence?: number): SourceLocation {
         return this.options.loader.resolve(this.requestSpecifier(parent, request), parent.specPath, {
+            parentURL: sourceLocationUrl(parent),
             operation: request.operation,
             occurrence,
             attributes: request.attributes,

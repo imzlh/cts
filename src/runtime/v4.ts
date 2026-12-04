@@ -42,6 +42,7 @@ type LocationRef = SourceLocation | string;
 export interface InlineSourceOptions {
     readonly lang?: string;
     readonly payloadKind?: PayloadKind;
+    readonly localPath?: string;
 }
 
 class LocationLoader implements SourceLoader {
@@ -55,12 +56,12 @@ class LocationLoader implements SourceLoader {
 
     resolve(specifier: string, parent: string, options?: SourceResolveOptions): SourceLocation {
         this.owner.assertOpen();
-        return this.remember(this.inner.resolve(specifier, parent, options));
+        return this.remember(this.inner.resolve(specifier, parent, this.parentOptions(parent, options)));
     }
 
     async resolveAsync(specifier: string, parent: string, options?: SourceResolveOptions): Promise<SourceLocation> {
         this.owner.assertOpen();
-        return this.remember(await this.inner.resolveAsync(specifier, parent, options));
+        return this.remember(await this.inner.resolveAsync(specifier, parent, this.parentOptions(parent, options)));
     }
 
     loadSync(location: SourceLocation): SourceSnapshot {
@@ -84,8 +85,17 @@ class LocationLoader implements SourceLoader {
         return transformed;
     }
 
+    private parentOptions(parent: string, options?: SourceResolveOptions): SourceResolveOptions | undefined {
+        const location = this.locations.get(parent);
+        return options?.parentURL !== undefined || location === undefined ? options
+            : { ...options, parentURL: sourceLocationUrl(location) };
+    }
+
     private remember(location: SourceLocation): SourceLocation {
         this.owner.assertOpen();
+        assertSupported(location);
+        const existing = this.locations.get(location.specPath);
+        if (existing && this.owner.graph.get(location.specPath)) return existing;
         const frozen = Object.freeze({ ...location });
         this.locations.set(frozen.specPath, frozen);
         return frozen;
@@ -129,7 +139,12 @@ export class V4Runtime {
             hiddenNamespaceExports: options.hiddenNamespaceExports,
             assertActive: () => this.assertOpen(),
             initializeMeta: (location, meta) => this.initializeMeta(location, meta),
-            onLinked: location => this.linkedObserver?.(location),
+            onLinked: locations => {
+                for (const location of locations) this.locations.set(location.specPath, location);
+                for (const location of locations) {
+                    try { this.linkedObserver?.(location); } catch {}
+                }
+            },
         });
     }
 
@@ -308,7 +323,7 @@ export class V4Runtime {
     private inlineLocation(specifier: string, options: InlineSourceOptions): SourceLocation {
         return {
             specPath: specifier,
-            localPath: specifier,
+            localPath: options.localPath ?? specifier,
             payloadKind: options.payloadKind ?? PayloadKind.JavaScript,
             ...(options.lang === undefined ? {} : { lang: options.lang }),
         };
@@ -333,6 +348,9 @@ export class V4Runtime {
 
     private remember(location: SourceLocation): SourceLocation {
         this.assertOpen();
+        assertSupported(location);
+        const existing = this.locations.get(location.specPath);
+        if (existing && this.graph.get(location.specPath)) return existing;
         const frozen = Object.freeze({ ...location });
         this.locations.set(frozen.specPath, frozen);
         return frozen;

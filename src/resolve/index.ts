@@ -15,7 +15,7 @@ import { PackHandler } from './protocols/pack';
 import { LockStore }    from '../lock';
 import { isBuiltinSpecifier } from './builtins';
 import { runAsync, runSync } from '../flow';
-import { fileUrlToPath, normalizePath, joinPaths, isAbsolute, dirname, resolvePath, isRelative, canonicalizePath, resolveFile, clearNegativeCache, assert, LRU, log, schemeId } from '../utils';
+import { fileUrlToPath, normalizePath, joinPaths, isAbsolute, dirname, resolvePath, isRelative, canonicalizePath, resolveFile, clearNegativeCache, assert, LRU, log, schemeId, toFileUrl } from '../utils';
 import { getActiveFileStore, setActiveFileStore, type VirtualFileStore } from '../utils/memfs';
 import { clearPkgCache } from './pkg';
 import { guessFileKind, applyAttrType, validateAttrType } from './protocols/base';
@@ -178,12 +178,13 @@ function buildImportMapMappingsIndex(map: Record<string, string> | undefined): I
 }
 
 function normalizeImportMapScopeRef(ref: string): string {
-    let normalized = ref;
-    if (schemeId(ref) === 'file') normalized = fileUrlToPath(ref);
+    const fileUrl = schemeId(ref) === 'file';
+    let normalized = fileUrl ? fileUrlToPath(ref) : ref;
     if (!isFilesystemLocalPath(normalized)) return normalized;
     const keepTrailingSlash = normalized.endsWith('/');
     normalized = canonicalizePath(normalizePath(normalized));
-    return keepTrailingSlash && !normalized.endsWith('/') ? normalized + '/' : normalized;
+    if (keepTrailingSlash && !normalized.endsWith('/')) normalized += '/';
+    return toFileUrl(normalized) + (fileUrl ? splitLocalSpecifier(ref, true).suffix : '');
 }
 
 function buildImportMapIndex(
@@ -275,7 +276,7 @@ export class ModuleResolver {
         this.aliasIndex  = cfg.pathAliases  ? buildAliasIndex(cfg.pathAliases, cfg.baseUrl) : [];
         this.lock.load();
 
-        this.reg(new FileHandler(cfg));
+        this.reg(new FileHandler(cfg, path => this.canonicalizeLocalNpmFile(path)));
         this.reg(new DataHandler(cfg));
         this.reg(new BlobHandler(cfg));
         this.reg(new NpmHandler(cfg, (spec, parent, attr, onProgress) =>
@@ -477,7 +478,8 @@ export class ModuleResolver {
         if (exactHit) return exactHit;
 
         const mapped = (isRelative(spec) || isAbsolute(spec)) ? spec : this.applyImportMap(spec, parent);
-        const known = this.resolveKnown(requestSpec, mapped, parent, attr);
+        const splitAbsoluteSuffix = mapped !== spec && isAbsolute(mapped);
+        const known = this.resolveKnown(requestSpec, mapped, parent, attr, splitAbsoluteSuffix);
         if (known) return known;
 
         if (this.cfg.frozen) {
@@ -490,7 +492,7 @@ export class ModuleResolver {
             parent,
             attr,
             onProgress,
-            mapped !== spec && isAbsolute(mapped),
+            splitAbsoluteSuffix,
         );
         return this.publishResolved(requestSpec, mapped, parent, info, attr, {
             persistModule: true,
@@ -532,7 +534,7 @@ export class ModuleResolver {
         const alias = this.resolveAliasCandidates(spec);
         if (alias) {
             const { localPath } = alias;
-            return { specPath: localPath, localPath, fileKind: guessFileKind(localPath) };
+            return { specPath: toFileUrl(localPath), localPath, fileKind: guessFileKind(localPath) };
         }
         const npm = this.handlers.get('npm');
         if (npm) {
@@ -621,7 +623,8 @@ export class ModuleResolver {
         // Uses isAbsolute/isRelative from utils/path to handle Windows drive letters.
         const mapped = (isRelative(spec) || isAbsolute(spec)) ? spec : this.applyImportMap(spec, parent);
         if (mapped !== spec) log.debug('resolver', () => `importmap: "${spec}" → "${mapped}"`);
-        const known = this.resolveKnown(requestSpec, mapped, parent, attr);
+        const splitAbsoluteSuffix = mapped !== spec && isAbsolute(mapped);
+        const known = this.resolveKnown(requestSpec, mapped, parent, attr, splitAbsoluteSuffix);
         if (known) return known;
 
         // L3 — full dispatch (downloads, package.json reads, etc.)
@@ -632,7 +635,7 @@ export class ModuleResolver {
                 `  Run \x1b[36mcts cache <entry>\x1b[0m to update the lock, then retry with --frozen.`
             );
         }
-        const info = this.dispatch(mapped, parent, attr, mapped !== spec && isAbsolute(mapped));
+        const info = this.dispatch(mapped, parent, attr, splitAbsoluteSuffix);
         return this.publishResolved(requestSpec, mapped, parent, info, attr, {
             persistModule: true,
             persistSource: true,
@@ -644,6 +647,7 @@ export class ModuleResolver {
         mapped: string,
         parent: string,
         attr?: Record<string, unknown>,
+        splitAbsoluteSuffix = false,
     ): ModuleInfo | undefined {
         const sourceKey = this.sourceCacheKey(requestSpec, parent, attr);
         const sourceHit = this.sourceInfoCache.get(sourceKey);
@@ -673,8 +677,15 @@ export class ModuleResolver {
 
         // L2 — module index: for canonical specifiers, check without dispatching
         const proto = protoOf(mapped);
-        if (this.canReadSourceIndex(attr) && (isAbsolute(mapped) || (proto && proto !== 'file'))) {
-            const lockHit = this.lock.getModule(mapped);
+        if (this.canReadSourceIndex(attr) && (isAbsolute(mapped) || proto)) {
+            let key = mapped;
+            if (proto === 'file') {
+                key = toFileUrl(canonicalizePath(fileUrlToPath(mapped))) + splitLocalSpecifier(mapped, true).suffix;
+            } else if (isAbsolute(mapped)) {
+                const { path, suffix } = splitLocalSpecifier(mapped, splitAbsoluteSuffix);
+                key = toFileUrl(normalizePath(path)) + suffix;
+            }
+            const lockHit = this.lock.getModule(key);
             if (lockHit && this.canUseCachedInfo(lockHit)) {
                 log.debug('resolver', () => `L2 hit: "${mapped}"`);
                 return this.publishResolved(requestSpec, mapped, parent, lockHit, attr, {
@@ -908,7 +919,7 @@ export class ModuleResolver {
         const specParts = splitLocalSpecifier(spec);
         const joined = joinPaths(base, specParts.path);
         const localPath = resolveLocalFile(normalizePath(joined));
-        const specPath = localPath + specParts.suffix;
+        const specPath = toFileUrl(localPath) + specParts.suffix;
         const localNpm = this.canonicalizeLocalNpmFile(localPath);
         if (localNpm && !specParts.suffix) return localNpm;
         return { specPath, localPath, fileKind: guessFileKind(localPath) };
@@ -932,8 +943,8 @@ export class ModuleResolver {
     ): ModuleInfo {
         const specParts = splitLocalSpecifier(spec, splitAbsoluteSuffix);
         const alias     = this.resolveAliasCandidates(specParts.path);
-        const localPath = alias ? alias.localPath : resolveLocalFile(specParts.path);
-        const specPath  = localPath + specParts.suffix;
+        const localPath = alias ? alias.localPath : resolveLocalFile(normalizePath(specParts.path));
+        const specPath  = toFileUrl(localPath) + specParts.suffix;
         const localNpm = this.canonicalizeLocalNpmFile(localPath);
         if (localNpm && !specParts.suffix) return localNpm;
         return { specPath, localPath, fileKind: guessFileKind(localPath) };
@@ -949,7 +960,7 @@ export class ModuleResolver {
         const alias = this.resolveAliasCandidates(spec);
         if (alias) {
             const { localPath } = alias;
-            return { specPath: localPath, localPath, fileKind: guessFileKind(localPath) };
+            return { specPath: toFileUrl(localPath), localPath, fileKind: guessFileKind(localPath) };
         }
         const npm = this.handlers.get('npm');
         if (npm) return runSync(npm.resolve(spec, parent, attr));
@@ -963,11 +974,7 @@ export class ModuleResolver {
         if (!idx) return spec;
         // No scopes: skip the per-resolve parent normalization entirely.
         if (idx.scopes.length === 0) return matchImportMap(spec, idx.imports) ?? spec;
-        const localPath = isFilesystemLocalPath(parent) ? this.parentLocalPath(parent) : undefined;
-        const physicalParent = localPath === undefined ? undefined : canonicalizePath(localPath);
-        const suffix = physicalParent !== undefined && parent.startsWith(physicalParent) ? parent.slice(physicalParent.length) : '';
-        const scopeParent = physicalParent !== undefined && (suffix.startsWith('?') || suffix.startsWith('#'))
-            ? normalizeImportMapScopeRef(physicalParent) + suffix : normalizeImportMapScopeRef(parent);
+        const scopeParent = normalizeImportMapScopeRef(parent);
         for (const [scope, mappings] of idx.scopes) {
             if (!scopeParent.startsWith(scope)) continue;
             const scoped = matchImportMap(spec, mappings);
@@ -1001,7 +1008,7 @@ export class ModuleResolver {
         let lastError: unknown;
         for (const aliased of candidates) {
             try {
-                return { aliased, localPath: resolveFile(aliased) };
+                return { aliased, localPath: resolveFile(normalizePath(aliased)) };
             } catch (e) {
                 lastError = e;
             }

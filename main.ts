@@ -4,7 +4,7 @@ import { installEventReceiver, PRIORITY_FALLBACK } from './src/runtime/event-mux
 import { resources } from './src/runtime/resources';
 import { createStandaloneLoader } from './src/runtime/standalone';
 import type { ConfigOptions } from './src/types';
-import { cwd, dirname, fileUrlToPath, joinPaths, resolvePath, schemeId, toPosixPath } from './src/utils/path';
+import { cwd, dirname, fileUrlToPath, joinPaths, resolvePath, schemeId, toFileUrl, toPosixPath } from './src/utils/path';
 import { version } from './package.json';
 
 const console = import.meta.use('console');
@@ -134,8 +134,8 @@ async function run(invocation: Invocation): Promise<void> {
     }, PRIORITY_FALLBACK);
     try {
         if (action === 'eval') {
-            loader.resolver.entry = entry;
-            await loader.runtime.evaluateSourceEntry(input, entry, { lang: 'ts' });
+            loader.resolver.entry = toFileUrl(entry);
+            await loader.runtime.evaluateSourceEntry(input, toFileUrl(entry), { lang: 'ts', localPath: entry });
         } else {
             const location = await loader.runtime.resolveAsync(entry, joinPaths(cwd(), '<entry>'));
             loader.resolver.entry = location.specPath;

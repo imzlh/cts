@@ -5,7 +5,7 @@ const sqlite3 = import.meta.use('sqlite3');
 const fs = import.meta.use('fs');
 
 const DB_FILENAME = 'cts.lock';
-const LOCK_SCHEMA_VERSION = 5;
+const LOCK_SCHEMA_VERSION = 6;
 type LockRow = CModuleSQLite3.SqliteRow;
 
 function freezeResolvedImportEdge(edge: ResolvedImportEdge): ResolvedImportEdge {

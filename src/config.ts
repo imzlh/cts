@@ -1,5 +1,6 @@
 import type { RuntimeConfig, ConfigOptions } from './types';
-import { dirname, joinPaths, normalizePath, resolvePath, toPosixPath, readText, writeText, ensureDir, stripJsonc, safeParse, parseArgs, log, isWindows, getMemoryTier, isRelative, isAbsolute, isRecord, type MemoryTier } from './utils';
+import { dirname, joinPaths, normalizePath, resolvePath, toFileUrl, toPosixPath, readText, writeText, ensureDir, stripJsonc, safeParse, parseArgs, log, isWindows, getMemoryTier, isRelative, isAbsolute, isRecord, type MemoryTier } from './utils';
+import { URL } from './utils/url';
 import { err, ErrorKind } from './errors';
 import { readEnv } from './utils/env';
 
@@ -88,7 +89,12 @@ function filterImportMapScopes(raw: unknown, baseDir: string): Record<string, Re
     for (const [scope, mappings] of Object.entries(raw)) {
         const filtered = filterImports(mappings, baseDir);
         if (Object.keys(filtered).length === 0) continue;
-        out[resolveImportMapTarget(scope, baseDir)] = filtered;
+        const baseURL = toFileUrl(baseDir.endsWith('/') ? baseDir : `${baseDir}/`);
+        const suffixStart = scope.search(/[?#]/);
+        const scopePath = suffixStart === -1 ? scope : scope.slice(0, suffixStart);
+        const suffix = suffixStart === -1 ? '' : scope.slice(suffixStart);
+        const scopeRef = isRelative(scope) ? new URL(toPosixPath(scopePath), baseURL).href + suffix : scope;
+        out[scopeRef] = filtered;
     }
     return out;
 }

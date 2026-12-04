@@ -111,6 +111,16 @@ Deno.test('cts rejects conflicting inline metadata without replacing the active 
         strictEqual(runtime.entry, undefined);
         strictEqual(runtime.location('inline:metadata').payloadKind, PayloadKind.JavaScript);
         strictEqual((await first).value, 'first');
+        const published = runtime.location('inline:metadata');
+        const invalid = { ...published, payloadKind: PayloadKind.Bytes + 1 };
+        throws(() => runtime.requireLocation(invalid), TypeError);
+        await rejects(runtime.evaluate(invalid), TypeError);
+        strictEqual(runtime.location('inline:metadata'), published);
+        for (const specifier of ['embedder identity', '/embedded/./entry.ts']) {
+            const namespace = await runtime.evaluateSource('export const id = module.id;', specifier);
+            strictEqual(namespace.id, specifier);
+            strictEqual(runtime.location(specifier).specPath, specifier);
+        }
     } finally {
         runtime.dispose();
     }

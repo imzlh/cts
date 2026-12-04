@@ -60,6 +60,7 @@ function freezeLocation(scheme: string, location: SourceLocation): SourceLocatio
     return Object.freeze({
         specPath: location.specPath,
         payloadKind: location.payloadKind,
+        ...(location.url === undefined ? {} : { url: location.url }),
         ...(location.localPath === undefined ? {} : { localPath: location.localPath }),
         ...(location.lang === undefined ? {} : { lang: location.lang }),
     });
