@@ -92,7 +92,7 @@ function remove<T>(items: T[], item: T): void {
 /** Runtime-scoped protocol and transform registrations. */
 export class LoaderExtensions {
     private readonly protocols = new Map<string, LoaderExtension>();
-    private readonly transforms: TransformHook[] = [];
+    private readonly transforms: { readonly hook: TransformHook }[] = [];
     private readonly conditions = new Set<string>();
     private epoch = 0;
     private closed = false;
@@ -134,9 +134,10 @@ export class LoaderExtensions {
 
     registerTransformer(hook: TransformHook): Disposable {
         this.assertOpen();
-        this.transforms.unshift(hook);
+        const registration = { hook };
+        this.transforms.unshift(registration);
         this.epoch++;
-        return this.disposable(() => remove(this.transforms, hook));
+        return this.disposable(() => remove(this.transforms, registration));
     }
 
     registerCondition(condition: string): Disposable {
@@ -222,10 +223,11 @@ export class LoaderExtensions {
         this.assertOpen();
         const scheme = schemeOf(location.specPath);
         if (scheme !== null && PACK_SCHEMES.has(scheme)) return fallback(input);
-        let index = this.transforms.length - 1;
+        const transforms = [...this.transforms];
+        let index = transforms.length - 1;
         const dispatch = (current: TransformInput): TransformInput => {
             if (index < 0) return fallback(current);
-            const hook = this.transforms[index--]!;
+            const { hook } = transforms[index--]!;
             return hook(current, location, next => dispatch(next ?? current));
         };
         return dispatch(input);

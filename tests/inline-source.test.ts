@@ -1,5 +1,6 @@
 import { deepStrictEqual, rejects, strictEqual, throws } from 'node:assert';
-import { SourceCacheMode, type SourceLoader, type SourceLocation } from '../src/load/providers.ts';
+import { ExtensionErrorCode, LoaderExtensions } from '../src/extensions/registry.ts';
+import { SourceCacheMode, type SourceLoader, type SourceLocation, type TransformHook } from '../src/load/providers.ts';
 import { PayloadKind } from '../src/model/module.ts';
 import { V4Runtime } from '../src/runtime/v4.ts';
 import type { ArtifactCache, CompiledArtifact } from '../src/source/artifact.ts';
@@ -46,6 +47,56 @@ Deno.test('cts inline registration keeps identity reserved until each disposer r
         unregisterReplacement();
     } finally {
         runtime.dispose();
+    }
+});
+
+Deno.test('cts transformers preserve registration ownership and dispatch snapshots', () => {
+    const location: SourceLocation = { specPath: 'inline:transformers', payloadKind: PayloadKind.JavaScript };
+    const append = (marker: string): TransformHook => (input, _location, next) =>
+        next({ ...input, source: `${input.source}${marker}` });
+    const transform = (extensions: LoaderExtensions) =>
+        extensions.transform({ source: '' }, location, input => input).source;
+    const appendFirst = append('A');
+    for (const [removed, expected] of [[0, 'BA'], [2, 'AB']] as const) {
+        const extensions = new LoaderExtensions();
+        const registrations = [
+            extensions.registerTransformer(appendFirst),
+            extensions.registerTransformer(append('B')),
+            extensions.registerTransformer(appendFirst),
+        ];
+        try {
+            strictEqual(transform(extensions), 'ABA');
+            registrations[removed]!.dispose();
+            strictEqual(transform(extensions), expected);
+            const epoch = extensions.cacheEpoch;
+            registrations[removed]!.dispose();
+            strictEqual(extensions.cacheEpoch, epoch);
+            strictEqual(transform(extensions), expected);
+        } finally {
+            extensions.dispose();
+        }
+    }
+
+    const extensions = new LoaderExtensions();
+    let changed = false;
+    extensions.registerTransformer((input, location, next) => {
+        if (!changed) {
+            changed = true;
+            second.dispose();
+            extensions.registerTransformer(append('D'));
+        } else {
+            extensions.dispose();
+        }
+        return appendFirst(input, location, next);
+    });
+    const second = extensions.registerTransformer(append('B'));
+    extensions.registerTransformer(append('C'));
+    try {
+        strictEqual(transform(extensions), 'ABC');
+        strictEqual(transform(extensions), 'ACD');
+        throws(() => transform(extensions), { code: ExtensionErrorCode.Closed });
+    } finally {
+        extensions.dispose();
     }
 });
 
