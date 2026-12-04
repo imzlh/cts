@@ -1,5 +1,6 @@
 import { MODULE_CONDITIONS_ATTRIBUTE, ModuleOperation } from '../types';
 import type { SourceLocation, SourceResolveOptions } from '../load/providers';
+import { sourceLocationUrl } from '../load/location';
 import type { V4Runtime } from './v4';
 import { err, ErrorKind, isErrorKind, setErrorCode } from '../errors';
 import { dirname, errMsg, isAbsolute, isRelative, joinPaths, log, normalizePath, schemeId, toFileUrl } from '../utils';
@@ -82,9 +83,12 @@ function dynamicOptionsOf(attr: Record<string, unknown> | undefined): SourceReso
     };
 }
 
-function importUrlFor(specifier: string, parent: string): string | undefined {
+function importUrlFor(specifier: string, parent: string, runtime: V4Runtime): string | undefined {
     if (specifier.includes('://') || schemeId(specifier) !== null) return specifier;
     if (isRelative(specifier)) {
+        let location: SourceLocation | undefined;
+        try { location = runtime.location(parent); } catch {}
+        if (location !== undefined) parent = sourceLocationUrl(location);
         if (parent.includes('://') || schemeId(parent) !== null) {
             try { return new URL(specifier, parent).toString(); } catch { return undefined; }
         }
@@ -100,7 +104,7 @@ function importUrlFor(specifier: string, parent: string): string | undefined {
     return undefined;
 }
 
-function resolveError(specifier: string, parent: string, cause: unknown, kind: ErrorKind): Error {
+function resolveError(specifier: string, parent: string, cause: unknown, kind: ErrorKind, runtime: V4Runtime): Error {
     const inner = cause instanceof Error ? Reflect.get(cause, 'code') : undefined;
     const specific = typeof inner === 'string' && inner.startsWith('ERR_') ? inner : undefined;
     const isMiss = kind === ErrorKind.ModuleNotFound || kind === ErrorKind.FileNotFound;
@@ -108,7 +112,7 @@ function resolveError(specifier: string, parent: string, cause: unknown, kind: E
     if (specific) setErrorCode(error, specific);
     else if (isMiss) setErrorCode(error, 'ERR_MODULE_NOT_FOUND');
     if (isMiss && !specific) {
-        const url = importUrlFor(specifier, parent);
+        const url = importUrlFor(specifier, parent, runtime);
         if (url !== undefined) Object.defineProperty(error, 'url', {
             value: url, writable: true, enumerable: true, configurable: true,
         });
@@ -144,7 +148,7 @@ export function installEngineHooksV4(
                 const kind = error instanceof Error && isErrorKind(error.kind)
                     ? error.kind
                     : ErrorKind.Generic;
-                throw resolveError(specifier, parent, error, kind);
+                throw resolveError(specifier, parent, error, kind, runtime);
             }
         },
 
@@ -185,7 +189,7 @@ export function installEngineHooksV4(
                 const kind = error instanceof Error && isErrorKind(error.kind)
                     ? error.kind
                     : ErrorKind.Generic;
-                throw resolveError(specifier, referrer, error, kind);
+                throw resolveError(specifier, referrer, error, kind, runtime);
             }
             runtime.assertOpen();
             return runtime.evaluate(location);

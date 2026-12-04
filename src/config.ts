@@ -57,10 +57,13 @@ export function parseSize(s: string | undefined): number | undefined {
 
 function resolveImportMapTarget(target: string, baseDir?: string): string {
     if (!baseDir || !isRelative(target)) return target;
-    const keepTrailingSlash = target.endsWith('/') || target.endsWith('\\');
-    let resolved = normalizePath(joinPaths(baseDir, toPosixPath(target)));
+    const suffixStart = target.search(/[?#]/);
+    const path = suffixStart === -1 ? target : target.slice(0, suffixStart);
+    const suffix = suffixStart === -1 ? '' : target.slice(suffixStart);
+    const keepTrailingSlash = path.endsWith('/') || path.endsWith('\\');
+    let resolved = normalizePath(joinPaths(baseDir, toPosixPath(path)));
     if (keepTrailingSlash && !resolved.endsWith('/')) resolved += '/';
-    return resolved;
+    return resolved + suffix;
 }
 
 /** tsconfig `baseUrl` may already be absolute (`/opt/src`, `C:/proj/src`). */

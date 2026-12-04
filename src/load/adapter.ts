@@ -48,6 +48,16 @@ function payloadKind(fileKind: FileKind): PayloadKind {
     }
 }
 
+function fileKind(kind: PayloadKind): FileKind {
+    switch (kind) {
+        case PayloadKind.JavaScript: return 'source';
+        case PayloadKind.Json: return 'json';
+        case PayloadKind.Wasm: return 'wasm';
+        case PayloadKind.Text: return 'text';
+        default: return 'binary';
+    }
+}
+
 function digest(source: string | Uint8Array | ArrayBuffer): string {
     const bytes = typeof source === 'string'
         ? engine.encodeString(source)
@@ -248,7 +258,7 @@ export class ResolverSourceLoader implements SourceLoader {
             }
         }
         if (terminal) {
-            const location = this.withPayloadHint(terminal.location, result.format);
+            const location = this.withPayloadHint(terminal.location, result.format, !inspect);
             return inspect ? location : this.remember(location, terminal.request);
         }
         const scheme = schemeId(result.url);
@@ -259,18 +269,18 @@ export class ResolverSourceLoader implements SourceLoader {
                 payloadKind: PayloadKind.JavaScript,
                 ...(localPath === undefined ? {} : { localPath }),
             });
-            const location = this.withPayloadHint(base, result.format);
+            const location = this.withPayloadHint(base, result.format, !inspect);
             return inspect ? location : this.remember(location, request);
         }
         const location = this.resolveBase(sourceRequest(
             result.url, request.parent, request.operation, request.attributes, request.conditions,
             request.occurrence,
         ), inspect);
-        const resolved = this.withPayloadHint(location, result.format);
+        const resolved = this.withPayloadHint(location, result.format, !inspect);
         return inspect ? resolved : this.remember(resolved, request);
     }
 
-    private withPayloadHint(location: SourceLocation, format: string | null | undefined): SourceLocation {
+    private withPayloadHint(location: SourceLocation, format: string | null | undefined, remember: boolean): SourceLocation {
         const kind = payloadHint(format);
         if (kind === undefined) return location;
         const lang = format === 'module-typescript' || format === 'commonjs-typescript' ? 'ts'
@@ -278,17 +288,26 @@ export class ResolverSourceLoader implements SourceLoader {
         if (kind === location.payloadKind) {
             return lang === location.lang ? location : Object.freeze({ ...location, lang });
         }
-        const fileKind: FileKind = kind === PayloadKind.JavaScript ? 'source'
-            : kind === PayloadKind.Json ? 'json'
-            : kind === PayloadKind.Wasm ? 'wasm'
-            : kind === PayloadKind.Text ? 'text' : 'binary';
-        const specPath = moduleViewRef(location.specPath, fileKind);
-        this.views.set(specPath, location);
+        const specPath = moduleViewRef(location.specPath, fileKind(kind));
+        if (remember && !this.views.has(specPath)) this.views.set(specPath, location);
         return Object.freeze({ ...location, specPath, payloadKind: kind,
             ...(lang === undefined ? {} : { lang }) });
     }
 
     private remember(location: SourceLocation, request: SourceRequest): SourceLocation {
+        const source = this.views.get(location.specPath) ?? location;
+        if (source.localPath !== undefined) {
+            const info: ModuleInfo = {
+                specPath: source.specPath, localPath: source.localPath,
+                fileKind: fileKind(source.payloadKind),
+                ...(source.lang === undefined ? {} : { lang: source.lang }),
+            };
+            this.resolver.registerRuntimeModule(info);
+            if (location.specPath !== source.specPath) this.resolver.registerRuntimeModule({
+                ...info, moduleId: location.specPath, fileKind: fileKind(location.payloadKind),
+                ...(location.lang === undefined ? {} : { lang: location.lang }),
+            });
+        }
         this.locations.set(location.specPath, location);
         if (!this.loadContexts.has(location.specPath)) {
             this.loadContexts.set(location.specPath, {

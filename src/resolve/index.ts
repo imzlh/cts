@@ -279,7 +279,8 @@ export class ModuleResolver {
         this.reg(new DataHandler(cfg));
         this.reg(new BlobHandler(cfg));
         this.reg(new NpmHandler(cfg, (spec, parent, attr, onProgress) =>
-            this.resolvePackageImportTarget(spec, parent, attr, onProgress)));
+            this.resolvePackageImportTarget(spec, parent, attr, onProgress),
+            parent => this.parentLocalPath(parent)));
         this.bun = new BunHandler(cfg);
         this.reg(this.bun);
 
@@ -379,6 +380,15 @@ export class ModuleResolver {
 
     moduleRef(info: Pick<ModuleInfo, 'specPath' | 'moduleId'>): string {
         return moduleRef(info);
+    }
+
+    registerRuntimeModule(info: ModuleInfo): void {
+        const source = this.runtimeModules.get(info.specPath);
+        if (source) info = { ...info, specPath: source.specPath, moduleId: info.moduleId ?? source.moduleId };
+        const canonical = this.toCanonicalInfo(info);
+        const key = this.moduleMetadataKey(canonical.specPath);
+        if (!this.resolvedModules.has(key)) this.resolvedModules.set(key, canonical);
+        this.rememberRuntimeInfo(info);
     }
 
     profileForRequest(attr?: Record<string, unknown>): RequestProfile {
@@ -721,13 +731,14 @@ export class ModuleResolver {
         if (isBunInternalSpecifier(specPath) && !this.bun.isIssuedInternal(specPath)) {
             throw err(ErrorKind.ModuleNotFound, `Untrusted Bun internal module "${specPath}"`);
         }
+        const key = this.moduleMetadataKey(specPath);
         const runtime = this.runtimeModules.get(specPath);
         if (runtime) return runtime;
-        const cached = this.resolvedModules.get(specPath);
+        const cached = this.resolvedModules.get(key);
         if (cached) return cached;
         const hit = this.lock.getModule(specPath);
         if (hit) {
-            this.resolvedModules.set(hit.specPath, hit);
+            this.resolvedModules.set(this.moduleMetadataKey(hit.specPath), hit);
             return hit;
         }
         const proto = protoOf(specPath);
@@ -890,12 +901,8 @@ export class ModuleResolver {
             const handler = this.handlers.get(pp);
             if (handler) return runSync(handler.resolve(spec, parent, attr));
         }
-        let base = parent;
-        if (schemeId(parent) === 'file') {
-            base = fileUrlToPath(parent);
-        } else {
-            base = splitLocalSpecifier(base).path;
-        }
+        let base = this.parentLocalPath(parent) ?? (pp === 'file'
+            ? fileUrlToPath(parent) : splitLocalSpecifier(parent).path);
         // Ensure base is an absolute path for correct relative resolution
         if (!isAbsolute(base)) base = resolvePath(base);
         base = dirname(base);
@@ -957,7 +964,11 @@ export class ModuleResolver {
         if (!idx) return spec;
         // No scopes: skip the per-resolve parent normalization entirely.
         if (idx.scopes.length === 0) return matchImportMap(spec, idx.imports) ?? spec;
-        const scopeParent = normalizeImportMapScopeRef(parent);
+        const localPath = isFilesystemLocalPath(parent) ? this.parentLocalPath(parent) : undefined;
+        const physicalParent = localPath === undefined ? undefined : canonicalizePath(localPath);
+        const suffix = physicalParent !== undefined && parent.startsWith(physicalParent) ? parent.slice(physicalParent.length) : '';
+        const scopeParent = physicalParent !== undefined && (suffix.startsWith('?') || suffix.startsWith('#'))
+            ? normalizeImportMapScopeRef(physicalParent) + suffix : normalizeImportMapScopeRef(parent);
         for (const [scope, mappings] of idx.scopes) {
             if (!scopeParent.startsWith(scope)) continue;
             const scoped = matchImportMap(spec, mappings);
@@ -1050,7 +1061,7 @@ export class ModuleResolver {
 
         // Keep request conditions in the cache key; module identity is canonical.
         if (!transient) this.sourceInfoCache.set(sourceKey, resolved);
-        this.rememberRuntimeInfo(resolved);
+        if (!transient) this.rememberRuntimeInfo(resolved);
 
         // Node and Bun builtins are setup-managed sources, not lock entries.
         const cacheLockEntry = !isBunSpecifier(canonical.specPath)
@@ -1058,8 +1069,9 @@ export class ModuleResolver {
             && protoOf(canonical.specPath) !== 'node';
         // Inspection-only conditions must not become a later execution's answer.
         if (attr?.inspect !== true) {
-            if (!this.resolvedModules.has(canonical.specPath)) {
-                this.resolvedModules.set(canonical.specPath, canonical);
+            const key = this.moduleMetadataKey(canonical.specPath);
+            if (!this.resolvedModules.has(key)) {
+                this.resolvedModules.set(key, canonical);
             }
         }
         if (!transient) {
@@ -1135,8 +1147,17 @@ export class ModuleResolver {
         const runtime = this.runtimeModules.get(parent);
         // Hidden Bun implementation refs must reach BunHandler intact so its
         // relative imports use the setup source path, not the public `bun` id.
-        if (runtime) return isBunSpecifier(runtime.specPath) ? parent : runtime.specPath;
+        if (runtime) return isBunSpecifier(runtime.specPath) ? parent : this.moduleMetadataKey(runtime.specPath);
         return canonicalizePath(parent);
+    }
+
+    private moduleMetadataKey(ref: string): string {
+        return isFilesystemLocalPath(ref) ? canonicalizePath(ref) : ref;
+    }
+
+    private parentLocalPath(parent: string): string | undefined {
+        const key = this.moduleMetadataKey(parent);
+        return (this.runtimeModules.get(parent) ?? this.resolvedModules.get(key) ?? this.lock.getModule(parent))?.localPath;
     }
 
     private bunInternalParent(parent: string): boolean {
@@ -1147,7 +1168,7 @@ export class ModuleResolver {
 
     private rememberRuntimeInfo(info: ModuleInfo): void {
         const ref = moduleRef(info);
-        if (ref !== info.specPath) this.runtimeModules.set(ref, info);
+        if (ref !== info.specPath && !this.runtimeModules.has(ref)) this.runtimeModules.set(ref, info);
         if (protoOf(info.specPath) === 'pack') {
             this.packParentsByLocalPath.set(normalizePath(info.localPath), info.specPath);
         }

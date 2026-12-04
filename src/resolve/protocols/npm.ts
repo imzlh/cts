@@ -564,6 +564,7 @@ export class NpmHandler implements ProtocolHandler {
     constructor(
         private readonly cfg: RuntimeConfig,
         private readonly packageImportResolver?: PackageImportResolver,
+        private readonly parentLocalPath?: (parent: string) => string | undefined,
     ) {
         this.cacheDir = joinPaths(cfg.cacheDir, 'npm');
     }
@@ -1104,7 +1105,9 @@ export class NpmHandler implements ProtocolHandler {
     }
 
     private parentFsPath(parent: string): string {
-        return schemeId(parent) === 'file' ? fileUrlToPath(parent) : normalizePath(parent);
+        const scheme = schemeId(parent);
+        const localPath = scheme === null || scheme === 'file' ? this.parentLocalPath?.(parent) : undefined;
+        return normalizePath(localPath ?? (scheme === 'file' ? fileUrlToPath(parent) : parent));
     }
 
     private resolvedParentLocalPath(parent?: string): string | null {
