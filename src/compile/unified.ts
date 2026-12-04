@@ -4,6 +4,7 @@ import type { ModuleEvaluationResult } from '../model/module';
 import {
     ModuleOperation,
     type ImportRequest,
+    type SourceRequest,
 } from '../types';
 import {
     PayloadKind,
@@ -764,7 +765,7 @@ export class UnifiedCompiler {
         }
     }
 
-    private scanRequests(location: SourceLocation, prepared: PreparedSource): ImportRequest[] {
+    private scanRequests(location: SourceLocation, prepared: PreparedSource): readonly ImportRequest[] {
         if (prepared.requests !== undefined) return [...prepared.requests];
         const filename = location.localPath ?? location.specPath;
         return typeof prepared.source === 'string'
@@ -785,11 +786,13 @@ export class UnifiedCompiler {
             case PayloadKind.JavaScript: {
                 const rawInput = sourceInput(snapshot.source);
                 let code: string | Uint8Array;
+                let capturedRequests: readonly SourceRequest[] | undefined;
                 if (typeof transformed.source === 'string') {
                     const captured = this.transformer.transformCapture(
                         transformed.source, filename, lang, location.specPath, transformed.sourceMap,
                     );
                     code = captured.code;
+                    capturedRequests = captured.requests;
                     if (captured.sourceMap !== undefined) {
                         this.transformer.restoreSourceMap(location.specPath, captured.sourceMap);
                     }
@@ -803,14 +806,15 @@ export class UnifiedCompiler {
                         );
                     } else {
                         code = captured.code;
+                        capturedRequests = captured.requests;
                         if (captured.sourceMap !== undefined) {
                             this.transformer.restoreSourceMap(location.specPath, captured.sourceMap);
                         }
                     }
                 }
                 const generated = typeof code === 'string'
-                    ? this.importScanner.scanRequests(code, filename, 'js', true)
-                    : this.importScanner.scanRequestsBytes(code, filename, 'js', true);
+                    ? this.importScanner.scanRequests(code, filename, 'js', true, capturedRequests)
+                    : this.importScanner.scanRequestsBytes(code, filename, 'js', true, capturedRequests);
                 const requests = !sameSource(rawInput, transformed.source)
                     ? generated.map(request => Object.freeze({ ...request, sourceOccurrence: null }))
                     : sameSource(code, transformed.source)

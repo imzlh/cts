@@ -27,7 +27,7 @@ export class ImportScanner {
         return requests === null ? null : requestSpecifiers(requests);
     }
 
-    scanRequestsFileResult(localPath: string, lang?: string, strict = false): ImportRequest[] | null {
+    scanRequestsFileResult(localPath: string, lang?: string, strict = false): readonly ImportRequest[] | null {
         try {
             return this.scanRequestsBytes(readBytes(localPath), localPath, lang, strict);
         } catch (e) {
@@ -46,7 +46,13 @@ export class ImportScanner {
         return requestSpecifiers(this.scanRequests(source, localPath, lang, strict));
     }
 
-    scanRequests(source: string, localPath: string, lang?: string, strict = false): SourceRequest[] {
+    scanRequests(
+        source: string,
+        localPath: string,
+        lang?: string,
+        strict = false,
+        fallbackRequests?: readonly SourceRequest[],
+    ): readonly SourceRequest[] {
         if (this.oxc) {
             try {
                 const requests = this.oxc.scanRequests(source, localPath, lang);
@@ -60,10 +66,16 @@ export class ImportScanner {
                 log.debug('oxc', () => `structured scan fallback to sucrase (first: ${localPath})`);
             }
         }
-        return extractImportRequests(source, isTypeScriptLanguage(lang, localPath), strict);
+        return fallbackRequests ?? extractImportRequests(source, isTypeScriptLanguage(lang, localPath), strict);
     }
 
-    scanRequestsBytes(bytes: Uint8Array, localPath: string, lang?: string, strict = false): ImportRequest[] {
+    scanRequestsBytes(
+        bytes: Uint8Array,
+        localPath: string,
+        lang?: string,
+        strict = false,
+        fallbackRequests?: readonly SourceRequest[],
+    ): readonly ImportRequest[] {
         if (isWasmPath(localPath) && (!lang || lang === 'wasm')) {
             return scanWasmImportModules(bytes, strict).map(specifier => ({
                 specifier, operation: ModuleOperation.StaticImport,
@@ -78,7 +90,8 @@ export class ImportScanner {
                 log.debug('oxc', () => `scanRequestsBytes ${localPath}: ${errMsg(e)}`);
             }
         }
-        return this.scanRequests(engine.decodeString(bytes), localPath, lang, strict);
+        if (!this.oxc && fallbackRequests !== undefined) return fallbackRequests;
+        return this.scanRequests(engine.decodeString(bytes), localPath, lang, strict, fallbackRequests);
     }
 
     scanTextFile(localPath: string, lang?: string): string[] {

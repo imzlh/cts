@@ -1,5 +1,5 @@
 import { ModuleOperation, type ImportRequest, type SourceImportRequest, type SourceRequest, type SourceUnknownRuntimeImportRequest } from './types';
-import { parse } from '../deps/sucrase/src/parser';
+import { parse, type File } from '../deps/sucrase/src/parser';
 import {
     IdentifierRole,
     isBlockScopedDeclaration,
@@ -53,6 +53,14 @@ export function extractImportRequests(
         return [];
     }
 
+    return extractImportRequestsFromFile(source, file, options);
+}
+
+export function extractImportRequestsFromFile(
+    source: string,
+    file: File,
+    options: { includeTypeOnlyImports?: boolean } = {},
+): SourceRequest[] {
     const tokens = file.tokens;
     const requireShadowScopes = findRequireShadowScopes(source, tokens, file.scopes);
     const requests: SourceRequest[] = [];
@@ -88,12 +96,10 @@ export function extractImportRequests(
                 requests.push(eqReq);
                 continue;
             }
-            // type-only import; `import type from '…'` is a value binding named type.
+            // A default binding named `type` remains a runtime import.
             if (!options.includeTypeOnlyImports &&
-                next.type === tt.name && next.contextualKeyword === ContextualKeyword._type) {
-                const afterType = tokens[tokenIndex + 2];
-                if (!afterType || afterType.contextualKeyword !== ContextualKeyword._from) continue;
-            }
+                next.type === tt.name && next.contextualKeyword === ContextualKeyword._type &&
+                next.identifierRole !== IdentifierRole.ImportDeclaration) continue;
             const si = findFromString(tokens, tokenIndex + 1);
             if (si !== -1 && (options.includeTypeOnlyImports || hasRuntimeImportSpecifier(tokens, tokenIndex + 1, si))) {
                 const specToken = tokens[si];
