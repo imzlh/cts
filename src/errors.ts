@@ -107,10 +107,10 @@ export function setErrorCode(e: Error, code: string): CodedError {
 /** Default Node-compatible `.code` for an error kind. Parse/transform failures
  *  stay code-less. `MODULE_NOT_FOUND`/`ENOENT` are exclusive to ModuleNotFound and
  *  FileNotFound: `isResolutionMiss()` treats them as permission to continue the
- *  CJS resolution chain. */
+ *  package resolution chain. */
 export function codeForKind(kind: ErrorKind): string | undefined {
     switch (kind) {
-        // require()'s value; ESM upgrades it to ERR_MODULE_NOT_FOUND at the import
+        // require()'s value; imports upgrade it to ERR_MODULE_NOT_FOUND at their
         // boundary. isResolutionMiss and the npm optional path key off this string.
         case ErrorKind.ModuleNotFound:   return 'MODULE_NOT_FOUND';
         case ErrorKind.FileNotFound:     return 'ENOENT';
@@ -156,17 +156,7 @@ export function err(kind: ErrorKind, msg: string, source?: unknown, code?: strin
     return e;
 }
 
-/** ERR_REQUIRE_CYCLE_MODULE, as Node throws for a require()-crossed ESM/CJS cycle.
- *  Must throw rather than return a partial: re-entering a mid-link module trips the
- *  QuickJS js_link_module status assertion (an abort, not an exception). */
-export function requireCycleError(target: string, from: string, kind: 'require-esm' | 'import-cjs'): Error {
-    const what = kind === 'require-esm'
-        ? `Cannot require() ES Module ${target} in a cycle.`
-        : `Cannot import CommonJS Module ${target} in a cycle.`;
-    return err(ErrorKind.Generic, `${what} (from ${from})`, undefined, 'ERR_REQUIRE_CYCLE_MODULE');
-}
-
-/** Resolution miss (continue CJS walk). Non-miss kinds must rethrow. */
+/** Resolution miss (continue package lookup). Non-miss kinds must rethrow. */
 export function isResolutionMiss(e: unknown): boolean {
     if (!(e instanceof Error)) return false;
     if (e.kind === ErrorKind.ModuleNotFound || e.kind === ErrorKind.FileNotFound) return true;

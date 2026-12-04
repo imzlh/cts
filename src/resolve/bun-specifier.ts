@@ -1,6 +1,6 @@
 /**
  * Bun builtin naming rules. Kept free of runtime imports so the resolver, the
- * CJS loader and the module bridge can share them without pulling in I/O.
+ * source loader and the module bridge can share them without pulling in I/O.
  */
 
 /** Builtins currently shipped by cno. Other safe bun:x names stay reserved. */
@@ -23,7 +23,7 @@ export function canonicalBunSpecifier(spec: string): BunModule | null {
     const segments = subpath.split('/');
     if (segments.some(segment => !segment || segment === '.' || segment === '..')) return null;
     // The bootstrap uses this source-tree spelling. It must not create a second
-    // module identity with different ESM/CJS namespace semantics.
+    // module identity with different namespace semantics.
     if (subpath === 'index') return 'bun';
     return spec as BunModule;
 }
