@@ -366,7 +366,8 @@ export class ResolverSourceLoader implements SourceLoader {
 
     private readSync(location: SourceLocation): SourceSnapshot {
         const localPath = location.localPath ?? location.specPath;
-        const memorySource = getMemoryFile(localPath);
+        const memorySource = localPath.startsWith('pack:')
+            ? this.resolver.readPackSource(localPath) : getMemoryFile(localPath);
         const source = memorySource ?? readBytes(localPath);
         return {
             source,
@@ -377,7 +378,8 @@ export class ResolverSourceLoader implements SourceLoader {
 
     private async readAsync(location: SourceLocation): Promise<SourceSnapshot> {
         const localPath = location.localPath ?? location.specPath;
-        const memorySource = getMemoryFile(localPath);
+        const memorySource = localPath.startsWith('pack:')
+            ? this.resolver.readPackSource(localPath) : getMemoryFile(localPath);
         const source = memorySource ?? new Uint8Array(await asyncfs.readFile(localPath));
         return {
             source,

@@ -359,6 +359,14 @@ export class ModuleResolver {
         }
     }
 
+    readPackSource(path: string): Uint8Array {
+        const source = this.packFileStore?.get(path);
+        if (source === undefined) {
+            throw err(ErrorKind.ModuleNotFound, `Pack source is unavailable in this resolver: "${path}"`);
+        }
+        return source;
+    }
+
     set entry(s: string) { this.mainEntry = s; }
     get entry(): string  { return this.mainEntry; }
 
