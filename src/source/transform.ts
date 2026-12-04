@@ -111,18 +111,22 @@ export class Transformer {
             : algorithm.bytesIndexOf(source, DECORATOR_BYTE) !== -1;
         const bundleCandidate = hasBundleFeatureCandidate(source);
         if (!decoratorCandidate && !bundleCandidate) return { kind };
+        const analysisSource = typeof source !== 'string' && hasShebang(source)
+            ? stripShebang(engine.decodeString(source))
+            : source;
         const oxc = this.getOxc();
-        const native = typeof source === 'string'
-            ? oxc?.analyzeSource(source, filename, 'js')
-            : oxc?.analyzeSourceBytes(source, filename, 'js');
+        const native = typeof analysisSource === 'string'
+            ? oxc?.analyzeSource(analysisSource, filename, 'js')
+            : oxc?.analyzeSourceBytes(analysisSource, filename, 'js');
         if (native !== undefined && native !== null) {
             return {
                 kind: native.featureFlags === 0 ? kind : KIND_JS_TRANSFORM,
                 hasDecorators: (native.featureFlags & OxcSourceFeature.Decorators) !== 0,
                 hasBundleImport: (native.featureFlags & OxcSourceFeature.BundleImport) !== 0,
+                requests: native.featureFlags === 0 ? native.requests : undefined,
             };
         }
-        const text = stripShebang(typeof source === 'string' ? source : engine.decodeString(source));
+        const text = typeof analysisSource === 'string' ? analysisSource : engine.decodeString(analysisSource);
         let file: ReturnType<typeof parse>;
         try {
             file = parse(text, true, false, false);
@@ -226,7 +230,7 @@ export class Transformer {
                 return {
                     code: this.passthroughBytes(bytes, filename, mapKey, inputMap),
                     sourceMap: this.takeSourceMap(mapKey ?? filename),
-                    requests: analysis.requests,
+                    requests: hasShebang(bytes) ? undefined : analysis.requests,
                 };
         }
     }
@@ -629,6 +633,10 @@ function stripShebang(code: string): string {
     }
     const newlineIndex = code.indexOf('\n');
     return newlineIndex === -1 ? '' : code.slice(newlineIndex);
+}
+
+function hasShebang(bytes: Uint8Array): boolean {
+    return bytes.byteLength >= 2 && bytes[0] === 35 && bytes[1] === 33;
 }
 
 /**

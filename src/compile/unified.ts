@@ -95,7 +95,7 @@ type BuildStep =
         readonly occurrence?: number;
     };
 
-type BuildResponse = SourceSnapshot | SourceLocation | DeferredResolution;
+type BuildResponse = SourceSnapshot | SourceLocation;
 
 interface PreparedSource {
     readonly source: string | Uint8Array;
@@ -111,7 +111,6 @@ interface PrefetchedModule {
     readonly cacheKey?: string;
     readonly requests: readonly ImportRequest[];
     readonly children: ReadonlyMap<number, SourceLocation>;
-    readonly deferred: ReadonlySet<number>;
 }
 
 interface ArtifactFallbackContext {
@@ -119,12 +118,6 @@ interface ArtifactFallbackContext {
     readonly parentsByChild: Map<string, Set<string>>;
     currentLocation: string;
 }
-
-interface DeferredResolution {
-    readonly deferred: true;
-}
-
-const DEFERRED_RESOLUTION: DeferredResolution = Object.freeze({ deferred: true });
 
 class ArtifactRestoreError extends Error {}
 
@@ -423,12 +416,11 @@ export class UnifiedCompiler {
             const requests = artifact?.requests ?? this.scanRequests(location, source!);
             this.assertActive();
             const children = new Map<number, SourceLocation>();
-            const deferred = new Set<number>();
             prepared.set(location.specPath, {
-                location, snapshot, source, artifact, cacheKey, requests, children, deferred,
+                location, snapshot, source, artifact, cacheKey, requests, children,
             });
             const resolutions = await Promise.allSettled(requests.map((request, ordinal) =>
-                this.isUnknownRequest(request)
+                request.operation !== ModuleOperation.StaticImport
                     ? Promise.resolve(null)
                     : Promise.resolve().then(() => this.options.loader.resolveAsync(
                             this.requestSpecifier(location, request),
@@ -445,16 +437,10 @@ export class UnifiedCompiler {
 
             for (let ordinal = 0; ordinal < resolutions.length; ordinal++) {
                 const resolution = resolutions[ordinal]!;
-                const request = requests[ordinal]!;
-                if (resolution.status === 'rejected') {
-                    if (request.operation === ModuleOperation.StaticImport) throw resolution.reason;
-                    deferred.add(ordinal);
-                    continue;
-                }
+                if (resolution.status === 'rejected') throw resolution.reason;
                 const child = resolution.value;
                 if (!child) continue;
                 children.set(ordinal, child);
-                if (request.operation !== ModuleOperation.StaticImport) continue;
                 if (fallback) {
                     let parents = fallback.parentsByChild.get(child.specPath);
                     if (!parents) fallback.parentsByChild.set(child.specPath, parents = new Set());
@@ -599,7 +585,7 @@ export class UnifiedCompiler {
                 continue;
             }
 
-            if (prefetched?.deferred.has(ordinal)) {
+            if (request.operation !== ModuleOperation.StaticImport) {
                 context.transaction.connectDeferred(record, moduleRequest);
                 continue;
             }
@@ -610,21 +596,12 @@ export class UnifiedCompiler {
                     parent: location,
                     request,
                     occurrence: sourceOccurrence(request, ordinal),
-                }) as
-                    SourceLocation | DeferredResolution;
-            if (isDeferredResolution(childLocation)) {
-                context.transaction.connectDeferred(record, moduleRequest);
-                continue;
-            }
+                }) as SourceLocation;
             if (!childLocation) {
                 throw new UnifiedCompilerError(
                     'ERR_PREFETCHED_MODULE_MISSING',
                     `Request '${request.specifier}' was not resolved during prefetch`,
                 );
-            }
-            if (request.operation !== ModuleOperation.StaticImport) {
-                context.transaction.connectResolved(record, moduleRequest, { specPath: childLocation.specPath });
-                continue;
             }
             const child = yield* this.stage(childLocation, context);
             const nativeIndex = this.nativeRequestIndex(record, request);
@@ -697,12 +674,7 @@ export class UnifiedCompiler {
             if (step.kind === BuildStepKind.Load) {
                 response = this.options.loader.loadSync(step.location);
             } else {
-                try {
-                    response = this.resolveRequest(step.parent, step.request, step.occurrence);
-                } catch (error) {
-                    if (step.request.operation === ModuleOperation.StaticImport) throw error;
-                    response = DEFERRED_RESOLUTION;
-                }
+                response = this.resolveRequest(step.parent, step.request, step.occurrence);
             }
             this.assertActive();
         }
@@ -822,9 +794,14 @@ export class UnifiedCompiler {
                         }
                     }
                 }
-                const generated = typeof code === 'string'
-                    ? this.importScanner.scanRequests(code, filename, 'js', true, capturedRequests)
-                    : this.importScanner.scanRequestsBytes(code, filename, 'js', true, capturedRequests);
+                let generated: readonly ImportRequest[];
+                if (capturedRequests !== undefined && sameSource(code, transformed.source)) {
+                    generated = capturedRequests;
+                } else if (typeof code === 'string') {
+                    generated = this.importScanner.scanRequests(code, filename, 'js', true);
+                } else {
+                    generated = this.importScanner.scanRequestsBytes(code, filename, 'js', true);
+                }
                 const requests = !sameSource(rawInput, transformed.source)
                     ? generated.map(request => Object.freeze({ ...request, sourceOccurrence: null }))
                     : sameSource(code, transformed.source)
@@ -943,8 +920,4 @@ function sameSource(left: string | Uint8Array, right: string | Uint8Array): bool
         if (left[index] !== right[index]) return false;
     }
     return true;
-}
-
-function isDeferredResolution(value: SourceLocation | DeferredResolution): value is DeferredResolution {
-    return 'deferred' in value;
 }
