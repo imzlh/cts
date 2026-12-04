@@ -63,6 +63,10 @@ class EngineModuleHandle implements NativeModuleHandle {
         return this.value.setExport(name, value);
     }
 
+    setExportGetter(name: string, getter: () => unknown): boolean {
+        return this.value.setExportGetter(name, getter);
+    }
+
     evalSync(): void {
         this.value.evalSync();
     }

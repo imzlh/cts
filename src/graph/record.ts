@@ -23,6 +23,7 @@ export interface ModuleResultCapability {
     initialize(value: unknown): void;
     replace(value: unknown): void;
     export(name: string, value: unknown): boolean;
+    exportGetter(name: string, getter: () => unknown): boolean;
     enableOpenExports(): void;
 }
 
@@ -242,6 +243,7 @@ export class ModuleRecord {
             initialize: (value: unknown) => this.initializeResult(authority, value),
             replace: (value: unknown) => this.replaceResult(authority, value),
             export: (name: string, value: unknown) => this.publishExport(authority, name, value),
+            exportGetter: (name: string, getter: () => unknown) => this.publishExportGetter(authority, name, getter),
             enableOpenExports: () => this.#nativeHandle.enableOpenExports(),
         });
     }
@@ -378,6 +380,12 @@ export class ModuleRecord {
         this.assertAuthority(authority);
         this.assertUsable(authority);
         return this.#nativeHandle.setExport(name, value);
+    }
+
+    private publishExportGetter(authority: object, name: string, getter: () => unknown): boolean {
+        this.assertAuthority(authority);
+        this.assertUsable(authority);
+        return this.#nativeHandle.setExportGetter(name, getter);
     }
 
     private markFailed(authority: object, error: unknown): void {

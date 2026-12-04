@@ -27,6 +27,7 @@ export interface NativeModuleHandle {
     setDependency(index: number, target: NativeModuleHandle): void;
     setResult(value: unknown): void;
     setExport(name: string, value: unknown): boolean;
+    setExportGetter(name: string, getter: () => unknown): boolean;
     evalSync(): void;
 }
 
