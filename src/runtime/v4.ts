@@ -133,6 +133,7 @@ export class V4Runtime {
             transformer: options.transformer,
             importScanner: options.importScanner,
             conditions: options.conditions,
+            moduleId: options.moduleId,
             createRequire: options.createRequire,
             artifactCache: options.artifactCache,
             transformKey: options.transformKey,

@@ -1,19 +1,12 @@
 import type { ModuleRecord, ModuleResultCapability } from '../graph/record';
-import type { ModuleHostOptions, ModuleRequire, SourceLocation } from '../load/providers';
+import type { ModuleHostFacade, ModuleHostOptions, ModuleRequire, SourceLocation } from '../load/providers';
 import { ModuleRecordState } from '../model/module';
 import { dirname } from '../utils/path';
 
 const engine = import.meta.use('engine');
 
 export interface ModuleHosts {
-    readonly module: Record<string, unknown> & {
-        readonly id: string;
-        readonly filename: string;
-        readonly dirname: string;
-        readonly loaded: boolean;
-        exports: unknown;
-        require: ModuleRequire;
-    };
+    readonly module: ModuleHostFacade;
     readonly exports: Record<string, unknown>;
 }
 
@@ -74,54 +67,55 @@ export function createModuleHosts(
     result.export('default', exportsObject);
 
     const require = Object.assign(rawRequire, { resolve });
-    const moduleRequire = options?.createRequire ? options.createRequire(location, require) : require;
-    return {
-        module: {
-            id: location.specPath,
-            filename,
-            dirname: dirname(filename),
-            get loaded() { return record.state === ModuleRecordState.Evaluated; },
-            require: moduleRequire,
-            get exports() { return moduleExports; },
-            set exports(value: unknown) {
-                const currentRevision = ++revision;
-                moduleExports = value;
-                result.replace(value);
-                const namespace = engine.isModuleNamespaceObject(value);
-                if (!namespace) result.export('default', value);
-                const properties = value === null || value === undefined
-                    ? undefined : Object(value) as Record<string, unknown>;
-                const keys = properties ? Object.keys(properties) : [];
-                if (revision !== currentRevision) return;
-                const descriptors = namespace ? keys.map(key => [key,
-                    engine.getModuleNamespaceExportDescriptor(properties!, key),
-                ] as const) : undefined;
-                if (namespace) result.export('default', value);
-                const nextNames = new Set(keys);
-                for (const key of publishedNames) {
-                    if (nextNames.has(key)) continue;
-                    result.export(key, undefined);
-                    publishedNames.delete(key);
+    const module: ModuleHostFacade = {
+        id: options?.moduleId?.(location) ?? location.specPath,
+        filename,
+        dirname: dirname(filename),
+        get loaded() { return record.state === ModuleRecordState.Evaluated; },
+        require,
+        get exports() { return moduleExports; },
+        set exports(value: unknown) {
+            const currentRevision = ++revision;
+            moduleExports = value;
+            result.replace(value);
+            const namespace = engine.isModuleNamespaceObject(value);
+            if (!namespace) result.export('default', value);
+            const properties = value === null || value === undefined
+                ? undefined : Object(value) as Record<string, unknown>;
+            const keys = properties ? Object.keys(properties) : [];
+            if (revision !== currentRevision) return;
+            const descriptors = namespace ? keys.map(key => [key,
+                engine.getModuleNamespaceExportDescriptor(properties!, key),
+            ] as const) : undefined;
+            if (namespace) result.export('default', value);
+            const nextNames = new Set(keys);
+            for (const key of publishedNames) {
+                if (nextNames.has(key)) continue;
+                result.export(key, undefined);
+                publishedNames.delete(key);
+            }
+            if (descriptors) {
+                for (const [key, descriptor] of descriptors) {
+                    if (key !== 'default') publishProperty(key, descriptor, properties!);
                 }
-                if (descriptors) {
-                    for (const [key, descriptor] of descriptors) {
-                        if (key !== 'default') publishProperty(key, descriptor, properties!);
-                    }
-                    return;
-                }
-                for (const key of keys) {
-                    if (key === 'default') continue;
-                    if (value === exportsObject) {
-                        publishInitial(key);
-                        if (revision !== currentRevision) return;
-                        continue;
-                    }
-                    const descriptor = Reflect.getOwnPropertyDescriptor(properties!, key);
+                return;
+            }
+            for (const key of keys) {
+                if (key === 'default') continue;
+                if (value === exportsObject) {
+                    publishInitial(key);
                     if (revision !== currentRevision) return;
-                    publishProperty(key, descriptor, properties!);
+                    continue;
                 }
-            },
+                const descriptor = Reflect.getOwnPropertyDescriptor(properties!, key);
+                if (revision !== currentRevision) return;
+                publishProperty(key, descriptor, properties!);
+            }
         },
+    };
+    module.require = options?.createRequire ? options.createRequire(location, require, module) : require;
+    return {
+        module,
         exports: exportsObject,
     };
 }

@@ -126,6 +126,29 @@ Deno.test('cts rejects conflicting inline metadata without replacing the active 
     }
 });
 
+Deno.test('cts module host identity is embedder-defined and stable after creation', async () => {
+    const runtime: V4Runtime = new V4Runtime({
+        loader,
+        moduleId: (location): string | undefined => location.specPath === runtime.entry ? '.' : undefined,
+    });
+    const source = 'export const id = module.id; export const readId = () => module.id;';
+    try {
+        const firstNamespace = await runtime.evaluateSourceEntry(source, 'inline:identity-first');
+        strictEqual(firstNamespace.id, '.');
+
+        const secondNamespace = await runtime.evaluateSourceEntry(source, 'inline:identity-second');
+        strictEqual(secondNamespace.id, '.');
+        strictEqual((firstNamespace.readId as () => string)(), '.');
+
+        const preloadNamespace = await runtime.evaluateSource(source, 'inline:identity-preload');
+        strictEqual(preloadNamespace.id, 'inline:identity-preload');
+        strictEqual(await runtime.evaluateSourceEntry(source, 'inline:identity-preload'), preloadNamespace);
+        strictEqual((preloadNamespace.readId as () => string)(), 'inline:identity-preload');
+    } finally {
+        runtime.dispose();
+    }
+});
+
 Deno.test('cts JSON payloads share their exact result with default imports', async () => {
     const cases: ReadonlyArray<readonly [string, string, unknown]> = [
         ['object', '{"__proto__":{"value":7},"default":"own default","browsers":[{"name":"chromium"}]}', {

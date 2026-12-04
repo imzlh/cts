@@ -20,10 +20,21 @@ export interface ModuleRequire {
     resolve(specifier: string): string;
 }
 
+export interface ModuleHostFacade {
+    id: string;
+    readonly filename: string;
+    readonly dirname: string;
+    readonly loaded: boolean;
+    exports: unknown;
+    require: ModuleRequire;
+}
+
 export interface ModuleHostOptions {
+    readonly moduleId?: (location: SourceLocation) => string | undefined;
     readonly createRequire?: (
         location: SourceLocation,
         rawRequire: ModuleRequire,
+        module: ModuleHostFacade,
     ) => ModuleRequire;
 }
 
