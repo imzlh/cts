@@ -1,7 +1,8 @@
-import { rejects, strictEqual, throws } from 'node:assert';
-import type { SourceLoader, SourceLocation } from '../src/load/providers.ts';
+import { deepStrictEqual, rejects, strictEqual, throws } from 'node:assert';
+import { SourceCacheMode, type SourceLoader, type SourceLocation } from '../src/load/providers.ts';
 import { PayloadKind } from '../src/model/module.ts';
 import { V4Runtime } from '../src/runtime/v4.ts';
+import type { ArtifactCache, CompiledArtifact } from '../src/source/artifact.ts';
 
 const loader: SourceLoader = {
     cacheKey: 'inline-source-test',
@@ -62,6 +63,130 @@ Deno.test('cts rejects conflicting inline metadata without replacing the active 
     } finally {
         runtime.dispose();
     }
+});
+
+Deno.test('cts JSON payloads share their exact result with default imports', async () => {
+    const cases: ReadonlyArray<readonly [string, string, unknown]> = [
+        ['object', '{"__proto__":{"value":7},"default":"own default","browsers":[{"name":"chromium"}]}', {
+            ['__proto__']: { value: 7 }, default: 'own default', browsers: [{ name: 'chromium' }],
+        }],
+        ['array', '[1,{"value":2},null]', [1, { value: 2 }, null]],
+        ['null', 'null', null],
+        ['number', '-0', -0],
+        ['boolean', 'false', false],
+        ['string', '"data"', 'data'],
+        ['bom', '\ufeff{"value":1}', { value: 1 }],
+    ];
+    const locations = new Map<string, SourceLocation>(cases.map(([name]) => [
+        `inline:json-${name}`, { specPath: `inline:json-${name}`, payloadKind: PayloadKind.Json },
+    ]));
+    const coldLocation: SourceLocation = { specPath: 'inline:json-cold', payloadKind: PayloadKind.Json };
+    const asyncLocation: SourceLocation = { specPath: 'inline:json-async', payloadKind: PayloadKind.Json };
+    locations.set(coldLocation.specPath, coldLocation);
+    locations.set(asyncLocation.specPath, asyncLocation);
+    const resolve = (specifier: string): SourceLocation => {
+        const location = locations.get(specifier);
+        if (!location) throw new Error(`Unexpected resolution: ${specifier}`);
+        return location;
+    };
+    const sources = new Map(cases.map(([name, source]) => [`inline:json-${name}`, source]));
+    sources.set(asyncLocation.specPath, cases[0][1]);
+    const artifacts = new Map<string, CompiledArtifact>();
+    let transforms = 0;
+    let restores = 0;
+    const artifactCache = {
+        load(key: string) {
+            const artifact = artifacts.get(key);
+            if (artifact) restores++;
+            return artifact;
+        },
+        store(key: string, artifact: CompiledArtifact) { artifacts.set(key, artifact); },
+        invalidate(key: string) { artifacts.delete(key); },
+    } as unknown as ArtifactCache;
+    const payloadLoader: SourceLoader = {
+        ...loader,
+        resolve,
+        async resolveAsync(specifier) { return resolve(specifier); },
+        loadSync(location) {
+            const source = sources.get(location.specPath);
+            if (source === undefined) throw new Error(`Unexpected load: ${location.specPath}`);
+            return {
+                source,
+                descriptor: { payloadKind: location.payloadKind, sourceDigest: source },
+                cacheMode: SourceCacheMode.Persistent,
+            };
+        },
+        async load(location) { return this.loadSync(location); },
+        transform(input) { transforms++; return input; },
+    };
+    const createRuntime = () => new V4Runtime({
+        loader: payloadLoader, artifactCache, transformKey: 'json-payload-test-v1',
+    });
+    const requireJson = (runtime: V4Runtime, location: SourceLocation): unknown => {
+        const parse = JSON.parse;
+        const stringify = JSON.stringify;
+        JSON.parse = () => { throw new Error('global JSON.parse must not run'); };
+        JSON.stringify = () => { throw new Error('global JSON.stringify must not run'); };
+        try {
+            return runtime.requireLocation(location);
+        } finally {
+            JSON.parse = parse;
+            JSON.stringify = stringify;
+        }
+    };
+    const runtime = createRuntime();
+    try {
+        for (const [name] of cases) runtime.compiler.prepare(resolve(`inline:json-${name}`));
+        runtime.compiler.prepare(asyncLocation);
+        strictEqual(runtime.graph.records().length, 0);
+        const unregisterCold = runtime.inline.register(coldLocation, cases[0][1]);
+        try {
+            const required = requireJson(runtime, coldLocation);
+            strictEqual((await runtime.evaluate(coldLocation)).default, required);
+            deepStrictEqual(required, cases[0][2]);
+            const imported = await runtime.evaluateSource(
+                'import data from "inline:json-cold"; export default data;', 'inline:json-import',
+            );
+            strictEqual(imported.default, required);
+        } finally {
+            unregisterCold();
+        }
+        const invalid: SourceLocation = { specPath: 'inline:json-invalid', payloadKind: PayloadKind.Json };
+        const unregister = runtime.inline.register(invalid, '{ value: 1 }');
+        try {
+            throws(() => runtime.compiler.prepare(invalid), SyntaxError);
+            throws(() => requireJson(runtime, invalid), SyntaxError);
+        } finally {
+            unregister();
+        }
+        await rejects(runtime.evaluateSource('{ value: 1 }', 'inline:json-invalid-async', {
+            payloadKind: PayloadKind.Json,
+        }), SyntaxError);
+        const javascript = await runtime.evaluateSource('export default { value: 1 };', 'inline:js-default');
+        strictEqual(runtime.requireLocation(runtime.location('inline:js-default')), javascript);
+    } finally {
+        runtime.dispose();
+    }
+    strictEqual(artifacts.size, cases.length + 1);
+    const transformsBeforeWarm = transforms;
+    const warm = createRuntime();
+    try {
+        warm.compiler.prepare(resolve('inline:json-object'));
+        for (const [name, , expected] of cases) {
+            const location = resolve(`inline:json-${name}`);
+            const required = requireJson(warm, location);
+            strictEqual((await warm.evaluate(location)).default, required, name);
+            strictEqual(warm.requireLocation(location), required, name);
+            deepStrictEqual(required, expected, name);
+        }
+        const namespace = await warm.evaluate(asyncLocation);
+        deepStrictEqual(namespace.default, cases[0][2]);
+        strictEqual(requireJson(warm, asyncLocation), namespace.default);
+    } finally {
+        warm.dispose();
+    }
+    strictEqual(transforms, transformsBeforeWarm);
+    strictEqual(restores >= cases.length + 2, true);
 });
 
 Deno.test('cts runtime export accessors stay lazy across shared namespace cells', async () => {

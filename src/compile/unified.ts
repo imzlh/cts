@@ -28,6 +28,8 @@ import { tryLoadOxc } from '../oxc';
 
 const engine = import.meta.use('engine');
 const crypto = import.meta.use('crypto');
+const parseJson = JSON.parse;
+const stringifyJson = JSON.stringify;
 
 const HOST_NAMES = Object.freeze([
     'require',
@@ -36,6 +38,12 @@ const HOST_NAMES = Object.freeze([
     '__filename',
     '__dirname',
 ]);
+const JSON_HOST_NAMES = Object.freeze([...HOST_NAMES, '__cts_parse_json']);
+
+function moduleHostNames(payloadKind: PayloadKind, bindings?: Readonly<Record<string, unknown>>): readonly string[] {
+    const names = payloadKind === PayloadKind.Json ? JSON_HOST_NAMES : HOST_NAMES;
+    return bindings === undefined ? names : [...names, ...Object.keys(bindings)];
+}
 
 function sourceOccurrence(request: ImportRequest, ordinal: number): number | undefined {
     return request.sourceOccurrence === null ? undefined : request.sourceOccurrence ?? ordinal;
@@ -184,7 +192,7 @@ export class UnifiedCompiler {
     ): void {
         const source = artifact ? undefined : this.prepareSource(location, snapshot);
         const requests = artifact?.requests ?? this.scanRequests(location, source!);
-        const hostNames = source?.bindings === undefined ? HOST_NAMES : [...HOST_NAMES, ...Object.keys(source.bindings)];
+        const hostNames = moduleHostNames(location.payloadKind, source?.bindings);
         const transaction = this.options.graph.begin();
         try {
             let record: ModuleRecord;
@@ -519,9 +527,7 @@ export class UnifiedCompiler {
         const artifact = prefetched?.artifact ?? (!prefetched && context.useArtifacts && cacheKey
             ? this.options.artifactCache?.load(cacheKey) : undefined);
         const prepared = prefetched?.source ?? (artifact ? undefined : this.prepareSource(location, snapshot));
-        const hostNames = prepared?.bindings === undefined
-            ? HOST_NAMES
-            : [...HOST_NAMES, ...Object.keys(prepared.bindings)];
+        const hostNames = moduleHostNames(location.payloadKind, prepared?.bindings);
         const source: ModuleSource = {
             source: prepared?.source ?? snapshot.source,
             descriptor: snapshot.descriptor,
@@ -575,6 +581,7 @@ export class UnifiedCompiler {
         context.transaction.bind(record, 'exports', hosts.exports);
         context.transaction.bind(record, '__filename', hosts.module.filename);
         context.transaction.bind(record, '__dirname', hosts.module.dirname);
+        if (location.payloadKind === PayloadKind.Json) context.transaction.bind(record, '__cts_parse_json', parseJson);
         for (const [name, value] of Object.entries(prepared?.bindings ?? {})) {
             context.transaction.bind(record, name, value);
         }
@@ -638,7 +645,7 @@ export class UnifiedCompiler {
                 record = transaction.prepare(
                     { specPath: location.specPath },
                     { source: snapshot.source, descriptor: snapshot.descriptor },
-                    { hostNames: HOST_NAMES, bytecode: artifact.bytecode },
+                    { hostNames: moduleHostNames(location.payloadKind), bytecode: artifact.bytecode },
                 );
             } catch (error) {
                 this.options.artifactCache?.invalidate(cacheKey);
@@ -828,9 +835,12 @@ export class UnifiedCompiler {
                 return { source: code, requests };
             }
             case PayloadKind.Json: {
-                const code = `export default ${typeof transformed.source === 'string'
+                const text = typeof transformed.source === 'string'
                     ? transformed.source
-                    : engine.decodeString(transformed.source)};`;
+                    : engine.decodeString(transformed.source);
+                const json = text.charCodeAt(0) === 0xfeff ? text.slice(1) : text;
+                parseJson(json);
+                const code = `export default (module.exports = __cts_parse_json(${stringifyJson(json)}));`;
                 return { source: code };
             }
             case PayloadKind.Text: {
@@ -895,8 +905,8 @@ export class UnifiedCompiler {
         if (!this.options.artifactCache || !this.options.transformKey || !loaderKey ||
             snapshot.cacheMode !== SourceCacheMode.Persistent ||
             location.payloadKind === PayloadKind.Wasm || location.payloadKind === PayloadKind.Bytes) return undefined;
-        const key = JSON.stringify([
-            'cts-module-v4-1', this.options.transformKey, loaderKey, HOST_NAMES,
+        const key = stringifyJson([
+            'cts-module-v4-2', this.options.transformKey, loaderKey, moduleHostNames(location.payloadKind),
             location.specPath, location.localPath, location.payloadKind, location.lang,
             snapshot.descriptor.lang, snapshot.descriptor.sourceDigest,
         ]);
