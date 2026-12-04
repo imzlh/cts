@@ -185,7 +185,11 @@ Deno.test('cts compiler reuses unchanged analysis requests without changing scan
     const transformer = new Transformer({ sourceMaps: false });
     transformer.setOxc(oxc);
     const scanner = new ImportScanner(oxc);
-    const fallback: SourceRequest[] = [{ specifier: './fallback.js', operation: ModuleOperation.Require }];
+    const fallback: SourceRequest[] = [{
+        ...request,
+        specifier: './fallback.js',
+        operation: ModuleOperation.Require,
+    }];
     deepStrictEqual(scanner.scanRequests(entrySource, entry.localPath, 'js', true, fallback), [request]);
     strictEqual(scans, 1, 'the scanner keeps OXC precedence over caller fallback requests');
     scans = 0;
