@@ -589,6 +589,7 @@ export class NpmHandler implements ProtocolHandler {
 
     clearLocalResolutionCache(): void {
         this.localCache.clear();
+        this.ownerDirCache.clear();
     }
 
     /** Drain deferred npm lifecycle scripts (called by runtime after scan). */
