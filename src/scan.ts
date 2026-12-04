@@ -13,6 +13,11 @@ import { getIdentifierName } from '../deps/sucrase/src/util/getLiteralName';
 /** Per-statement window for hasImportAttributes (was 4000 — too small for minified bundles). */
 const STATEMENT_SCAN_CAP = 64 * 1024;
 
+interface ImportScanOptions {
+    includeTypeOnlyImports?: boolean;
+    keepUnusedImports?: boolean;
+}
+
 /**
  * Imports of compile-time-only modules must not become resolver edges. Keep
  * this list deliberately narrower than the Bun builtin family: unknown Bun
@@ -26,7 +31,7 @@ export function extractImports(
     source: string,
     isTs = true,
     strict = false,
-    options: { includeTypeOnlyImports?: boolean } = {},
+    options: ImportScanOptions = {},
 ): string[] {
     return requestSpecifiers(extractImportRequests(source, isTs, strict, options));
 }
@@ -43,7 +48,7 @@ export function extractImportRequests(
     source: string,
     isTs = true,
     strict = false,
-    options: { includeTypeOnlyImports?: boolean } = {},
+    options: ImportScanOptions = {},
 ): SourceRequest[] {
     let file: ReturnType<typeof parse>;
     try {
@@ -59,7 +64,7 @@ export function extractImportRequests(
 export function extractImportRequestsFromFile(
     source: string,
     file: File,
-    options: { includeTypeOnlyImports?: boolean } = {},
+    options: ImportScanOptions = {},
 ): SourceRequest[] {
     const tokens = file.tokens;
     const requireShadowScopes = findRequireShadowScopes(source, tokens, file.scopes);
@@ -101,7 +106,8 @@ export function extractImportRequestsFromFile(
                 next.type === tt.name && next.contextualKeyword === ContextualKeyword._type &&
                 next.identifierRole !== IdentifierRole.ImportDeclaration) continue;
             const si = findFromString(tokens, tokenIndex + 1);
-            if (si !== -1 && (options.includeTypeOnlyImports || hasRuntimeImportSpecifier(tokens, tokenIndex + 1, si))) {
+            if (si !== -1 && (options.includeTypeOnlyImports || options.keepUnusedImports ||
+                hasRuntimeImportSpecifier(tokens, tokenIndex + 1, si))) {
                 const specToken = tokens[si];
                 if (specToken) {
                     requests.push({
@@ -120,7 +126,7 @@ export function extractImportRequestsFromFile(
             const next = tokens[tokenIndex + 1];
             if (next && next.type === tt.name && next.contextualKeyword === ContextualKeyword._type) continue;
             const si = findFromString(tokens, tokenIndex + 1);
-            if (si !== -1 && hasRuntimeExportSpecifier(tokens, tokenIndex + 1, si)) {
+            if (si !== -1 && (options.keepUnusedImports || hasRuntimeExportSpecifier(tokens, tokenIndex + 1, si))) {
                 const specToken = tokens[si];
                 if (specToken) {
                     requests.push({

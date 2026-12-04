@@ -33,6 +33,7 @@ export interface OxcModule {
     analyzeSourceBytes?: (source: Uint8Array, kind: OxcKind) => NativeSourceAnalysis;
     version: string;
     cacheKey?: string;
+    maxSourceKind?: number;
 }
 
 interface OxcTransformResult {
@@ -45,7 +46,7 @@ interface OxcSharedBytesResult {
     sourceMap?: Uint8Array;
 }
 
-type OxcKind = 0 | 1 | 2 | 3;
+type OxcKind = 0 | 1 | 2 | 3 | 4;
 type NativeSourceRequest = Omit<SourceRequest, 'specifier' | 'runtimeUnknown'> & {
     specifier: string | null;
     runtimeUnknown: boolean;
@@ -54,7 +55,7 @@ interface NativeSourceAnalysis {
     featureFlags: number;
     requests: readonly NativeSourceRequest[];
 }
-type OxcOptionKind = 'js' | 'jsx' | 'ts' | 'tsx';
+type OxcOptionKind = 'js' | 'jsx' | 'ts' | 'tsx' | 'cts';
 
 interface OxcOptions {
     kind?: OxcOptionKind;
@@ -67,11 +68,13 @@ const OXC_KIND_JS = 0;
 const OXC_KIND_JSX = 1;
 const OXC_KIND_TS = 2;
 const OXC_KIND_TSX = 3;
+const OXC_KIND_CTS = 4;
 
 const OXC_SCAN_JS_OPTIONS: OxcOptions = { kind: 'js' };
 const OXC_SCAN_JSX_OPTIONS: OxcOptions = { kind: 'jsx' };
 const OXC_SCAN_TS_OPTIONS: OxcOptions = { kind: 'ts' };
 const OXC_SCAN_TSX_OPTIONS: OxcOptions = { kind: 'tsx' };
+const OXC_SCAN_CTS_OPTIONS: OxcOptions = { kind: 'cts' };
 
 export function isOxcModule(value: unknown): value is OxcModule {
     return value !== null
@@ -154,7 +157,8 @@ export class OxcTranspiler {
     /** Like transpile(); return sourcemap for remote JSContext to register. */
     transpileCapture(source: string, filename: string, mapKey?: string, lang?: string): { code: string; sourceMap?: string } | null {
         try {
-            const kind = kindFromFilename(filename, lang);
+            const kind = this.sourceKind(filename, lang);
+            if (kind === null) return null;
             const name = mapKey ?? filename;
             const { code, sourceMap } = this.transpileFast
                 ? this.transpileFast(source, kind, name)
@@ -168,7 +172,8 @@ export class OxcTranspiler {
     transpileBytes(source: Uint8Array, filename: string, mapKey?: string, lang?: string): OxcTransformResult | OxcSharedBytesResult | null {
         if (!this.transpileSharedBytesFn && !this.transpileBytesFn) return null;
         try {
-            const kind = kindFromFilename(filename, lang);
+            const kind = this.sourceKind(filename, lang);
+            if (kind === null) return null;
             const name = mapKey ?? filename;
             return this.transpileSharedBytesFn
                 ? this.transpileSharedBytesFn(source, kind, name)
@@ -181,7 +186,8 @@ export class OxcTranspiler {
     /** Extract import specifiers without full codegen. */
     scanImports(source: string, filename: string, lang?: string): string[] | null {
         try {
-            const kind = kindFromFilename(filename, lang);
+            const kind = this.sourceKind(filename, lang);
+            if (kind === null) return null;
             const deps = this.scanImportsFast
                 ? this.scanImportsFast(source, kind)
                 : this.mod.scanImports(source, scanOptionsForKind(kind));
@@ -198,7 +204,9 @@ export class OxcTranspiler {
     scanImportsBytes(source: Uint8Array, filename: string, lang?: string): string[] | null {
         if (!this.scanImportsBytesFn) return null;
         try {
-            const deps = this.scanImportsBytesFn(source, kindFromFilename(filename, lang));
+            const kind = this.sourceKind(filename, lang);
+            if (kind === null) return null;
+            const deps = this.scanImportsBytesFn(source, kind);
             if (!this.scanLogged) {
                 this.scanLogged = true;
                 log.debug('oxc', () => `scan active: ${filename}`);
@@ -213,7 +221,9 @@ export class OxcTranspiler {
     scanRequests(source: string, filename: string, lang?: string): SourceRequest[] | null {
         if (!this.scanRequestsFn) return null;
         try {
-            return normalizeNativeRequests(this.scanRequestsFn(source, kindFromFilename(filename, lang)));
+            const kind = this.sourceKind(filename, lang);
+            if (kind === null) return null;
+            return normalizeNativeRequests(this.scanRequestsFn(source, kind));
         } catch (e) {
             return oxcFailure(e, filename, 'scanRequests');
         }
@@ -222,7 +232,9 @@ export class OxcTranspiler {
     scanRequestsBytes(source: Uint8Array, filename: string, lang?: string): SourceRequest[] | null {
         if (!this.scanRequestsBytesFn) return null;
         try {
-            return normalizeNativeRequests(this.scanRequestsBytesFn(source, kindFromFilename(filename, lang)));
+            const kind = this.sourceKind(filename, lang);
+            if (kind === null) return null;
+            return normalizeNativeRequests(this.scanRequestsBytesFn(source, kind));
         } catch (e) {
             return oxcFailure(e, filename, 'scanRequestsBytes');
         }
@@ -231,7 +243,9 @@ export class OxcTranspiler {
     analyzeSource(source: string, filename: string, lang?: string): OxcSourceAnalysis | null {
         if (!this.analyzeSourceFn) return null;
         try {
-            return normalizeNativeAnalysis(this.analyzeSourceFn(source, kindFromFilename(filename, lang)));
+            const kind = this.sourceKind(filename, lang);
+            if (kind === null) return null;
+            return normalizeNativeAnalysis(this.analyzeSourceFn(source, kind));
         } catch (e) {
             return oxcFailure(e, filename, 'analyzeSource');
         }
@@ -240,10 +254,18 @@ export class OxcTranspiler {
     analyzeSourceBytes(source: Uint8Array, filename: string, lang?: string): OxcSourceAnalysis | null {
         if (!this.analyzeSourceBytesFn) return null;
         try {
-            return normalizeNativeAnalysis(this.analyzeSourceBytesFn(source, kindFromFilename(filename, lang)));
+            const kind = this.sourceKind(filename, lang);
+            if (kind === null) return null;
+            return normalizeNativeAnalysis(this.analyzeSourceBytesFn(source, kind));
         } catch (e) {
             return oxcFailure(e, filename, 'analyzeSourceBytes');
         }
+    }
+
+    private sourceKind(filename: string, lang?: string): OxcKind | null {
+        const kind = kindFromFilename(filename, lang);
+        if (kind !== OXC_KIND_CTS) return kind;
+        return this.mod.maxSourceKind !== undefined && this.mod.maxSourceKind >= kind ? kind : null;
     }
 
     private transpileCompat(source: string, kind: OxcKind, filename: string): OxcTransformResult {
@@ -306,11 +328,13 @@ function parseLocatedDecoratorError(message: string, filename: string): Transfor
 }
 
 function kindFromFilename(filename: string, lang?: string): OxcKind {
-    if (lang === 'ts' || lang === 'mts' || lang === 'cts') return OXC_KIND_TS;
+    if (lang === 'cts') return OXC_KIND_CTS;
+    if (lang === 'ts' || lang === 'mts') return OXC_KIND_TS;
     if (lang === 'tsx') return OXC_KIND_TSX;
     if (lang === 'jsx') return OXC_KIND_JSX;
     if (lang === 'js') return OXC_KIND_JS;
-    if (filename.endsWith('.ts') || filename.endsWith('.mts') || filename.endsWith('.cts')) return OXC_KIND_TS;
+    if (filename.endsWith('.cts')) return OXC_KIND_CTS;
+    if (filename.endsWith('.ts') || filename.endsWith('.mts')) return OXC_KIND_TS;
     if (filename.endsWith('.tsx')) return OXC_KIND_TSX;
     if (filename.endsWith('.jsx')) return OXC_KIND_JSX;
     return OXC_KIND_JS;
@@ -318,6 +342,7 @@ function kindFromFilename(filename: string, lang?: string): OxcKind {
 
 function scanOptionsForKind(kind: OxcKind): OxcOptions {
     switch (kind) {
+        case OXC_KIND_CTS: return OXC_SCAN_CTS_OPTIONS;
         case OXC_KIND_TS: return OXC_SCAN_TS_OPTIONS;
         case OXC_KIND_TSX: return OXC_SCAN_TSX_OPTIONS;
         case OXC_KIND_JSX: return OXC_SCAN_JSX_OPTIONS;
@@ -327,6 +352,7 @@ function scanOptionsForKind(kind: OxcKind): OxcOptions {
 
 function optionKindForKind(kind: OxcKind): OxcOptionKind {
     switch (kind) {
+        case OXC_KIND_CTS: return 'cts';
         case OXC_KIND_TS: return 'ts';
         case OXC_KIND_TSX: return 'tsx';
         case OXC_KIND_JSX: return 'jsx';

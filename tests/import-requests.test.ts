@@ -1,6 +1,9 @@
 import { deepStrictEqual, strictEqual, throws } from 'node:assert';
+import { ImportScanner } from '../src/import-scanner.ts';
 import { extractImportRequests, extractImports } from '../src/scan.ts';
 import { ModuleOperation } from '../src/types.ts';
+
+const engine = import.meta.use('engine');
 
 Deno.test('import requests preserve operation and occurrence order', () => {
     const source = `
@@ -33,7 +36,7 @@ Deno.test('import request spans retain raw literals with cooked specifiers', () 
     ]);
 });
 
-Deno.test('import requests omit type-only and unresolved calls', () => {
+Deno.test('import requests omit type-only calls and retain unknown runtime requests', () => {
     const source = `
         type Imported = import('./type-only.js').Value;
         type Queried = typeof import('./typeof-type-only.js');
@@ -55,11 +58,58 @@ Deno.test('import requests omit type-only and unresolved calls', () => {
     deepStrictEqual(extractImportRequests(source).map(({ specifier, operation }) => [specifier, operation]), [
         ['./runtime-typeof.js', ModuleOperation.DynamicImport],
         ['./runtime.js', ModuleOperation.DynamicImport],
+        [null, ModuleOperation.DynamicImport],
+        [null, ModuleOperation.Require],
         ['./runtime-require.js', ModuleOperation.Require],
     ]);
+    const unknown = extractImportRequests(source).filter(request => request.runtimeUnknown);
+    deepStrictEqual(unknown.map(request => request.runtimeUnknown), [true, true]);
+    deepStrictEqual(unknown.map(({ specifierStart, specifierEnd }) => source.slice(specifierStart, specifierEnd)), [
+        "import(prefix + './computed-import.js')",
+        "require(prefix + './computed-require.js')",
+    ]);
     deepStrictEqual(extractImportRequests(source, true, false, { includeTypeOnlyImports: true })
-        .filter(({ specifier }) => specifier.includes('type-only'))
+        .filter(({ specifier }) => specifier?.includes('type-only'))
         .map(({ specifier }) => specifier), ['./type-only.js', './typeof-type-only.js']);
+
+    const declarations = `
+        import { type Imported } from './inline-import.js';
+        export { type Exported } from './inline-export.js';
+        import {} from './empty-import.js';
+        export {} from './empty-export.js';
+        import type ExplicitDefault from './default-type.js';
+        import type { ExplicitNamed } from './named-type.js';
+        import type * as ExplicitNamespace from './namespace-type.js';
+        import type ExplicitEquals = require('./equals-type.js');
+        export type { ExportedOnly } from './type-export.js';
+        export type * from './type-star.js';
+        import type from './type-value.js';
+        export { type } from './type-export-name.js';
+    `;
+    const ordinary = ['./empty-import.js', './empty-export.js', './type-value.js', './type-export-name.js'];
+    const preserved = ['./inline-import.js', './inline-export.js', ...ordinary];
+    const keptRequests = extractImportRequests(declarations, true, true, { keepUnusedImports: true });
+    deepStrictEqual(keptRequests.map(({ specifier, operation }) => [specifier, operation]),
+        preserved.map(specifier => [specifier, ModuleOperation.StaticImport]));
+    deepStrictEqual(keptRequests.map(({ specifierStart, specifierEnd }) =>
+        declarations.slice(specifierStart, specifierEnd)), preserved.map(specifier => `'${specifier}'`));
+
+    const scanner = new ImportScanner(null);
+    const bytes = engine.encodeString(declarations);
+    for (const [filename, lang, keep] of [
+        ['subject.cts', undefined, true],
+        ['subject.ts', 'cts', true],
+        ['inline:opaque', 'cts', true],
+        ['subject.cts', 'ts', false],
+        ['subject.cts', 'mts', false],
+        ['subject.ts', undefined, false],
+    ] as const) {
+        const expected = keep ? preserved : ordinary;
+        deepStrictEqual(scanner.scanRequests(declarations, filename, lang, true).map(request => request.specifier),
+            expected, `${filename} (${lang}): string source`);
+        deepStrictEqual(scanner.scanRequestsBytes(bytes, filename, lang, true).map(request => request.specifier),
+            expected, `${filename} (${lang}): byte source`);
+    }
 });
 
 Deno.test('import requests preserve non-strict and strict parse error behavior', () => {

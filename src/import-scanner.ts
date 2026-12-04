@@ -66,7 +66,11 @@ export class ImportScanner {
                 log.debug('oxc', () => `structured scan fallback to sucrase (first: ${localPath})`);
             }
         }
-        return fallbackRequests ?? extractImportRequests(source, isTypeScriptLanguage(lang, localPath), strict);
+        return fallbackRequests ?? extractImportRequests(source, isTypeScriptLanguage(lang, localPath), strict, {
+            keepUnusedImports: lang
+                ? (lang.startsWith('.') ? lang.slice(1) : lang).toLowerCase() === 'cts'
+                : localPath.endsWith('.cts'),
+        });
     }
 
     scanRequestsBytes(

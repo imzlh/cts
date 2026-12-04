@@ -615,8 +615,8 @@ function sourcePathLength(filename: string): number {
 
 function oxcLang(kind: number): string {
     switch (kind) {
-        case KIND_TS:
-        case KIND_CTS: return 'ts';
+        case KIND_TS: return 'ts';
+        case KIND_CTS: return 'cts';
         case KIND_TSX: return 'tsx';
         case KIND_JSX: return 'jsx';
         default: return 'js';

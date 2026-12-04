@@ -2,6 +2,7 @@ import { deepStrictEqual, ok, strictEqual } from 'node:assert';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { createConfig } from '../src/config.ts';
 import { DepScanner } from '../../src/loader/dependencies.ts';
 import { extractImports, isCompileTimeOnlyImport } from '../src/scan.ts';
@@ -90,7 +91,7 @@ Deno.test('bun:bundle is omitted from precache edges across scanner paths only',
                 ok(result.modules.some(module => module.localPath === dependency),
                     `${path.name} must retain ordinary dependency edges`);
                 deepStrictEqual(
-                    result.scannedRequests.find(item => item.parentSpecPath === entry)?.requests
+                    result.scannedRequests.find(item => item.parentSpecPath === pathToFileURL(entry).href)?.requests
                         .filter(request => request.specifier === null || !isCompileTimeOnlyImport(request.specifier))
                         .map(request => request.specifier),
                     ['./dependency.ts', 'bun:not-a-real-module'],
