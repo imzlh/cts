@@ -2,7 +2,7 @@ import { transformCnoCode } from '../../deps/sucrase/src/cno';
 import { transformCnoCapture } from '../../deps/sucrase/src/cnoCapture';
 import { dirname, joinPaths, hasSchemeId, isAbsolute, normalizePath, toPosixPath, readText, errMsg, log } from '../utils';
 import { err, ErrorKind, TransformError } from '../errors';
-import type { OxcTranspiler } from '../oxc';
+import { OxcSourceFeature, type OxcTranspiler } from '../oxc';
 import { decodeStringToken, extractImportRequestsFromFile, extractImports } from '../scan';
 import type { SourceRequest } from '../types';
 import { parse } from '../../deps/sucrase/src/parser';
@@ -90,7 +90,7 @@ export class Transformer {
         this.oxcLoaded = true;
     }
 
-    /** Defer native extension loading until a TS/TSX/JSX transform misses bytecode. */
+    /** Defer native extension loading until source analysis or transformation is needed. */
     setOxcLoader(loader: () => OxcTranspiler | null): void {
         this.oxcLoader = loader;
     }
@@ -103,6 +103,47 @@ export class Transformer {
         return this.oxc;
     }
 
+    private analyzeTransform(source: string | Uint8Array, filename: string, lang?: string): TransformAnalysis {
+        const kind = sourceKind(filename, lang);
+        if (kind !== KIND_OTHER) return { kind };
+        const decoratorCandidate = typeof source === 'string'
+            ? source.includes('@')
+            : algorithm.bytesIndexOf(source, DECORATOR_BYTE) !== -1;
+        const bundleCandidate = hasBundleFeatureCandidate(source);
+        if (!decoratorCandidate && !bundleCandidate) return { kind };
+        const oxc = this.getOxc();
+        const native = typeof source === 'string'
+            ? oxc?.analyzeSource(source, filename, 'js')
+            : oxc?.analyzeSourceBytes(source, filename, 'js');
+        if (native !== undefined && native !== null) {
+            return {
+                kind: native.featureFlags === 0 ? kind : KIND_JS_TRANSFORM,
+                hasDecorators: (native.featureFlags & OxcSourceFeature.Decorators) !== 0,
+                hasBundleImport: (native.featureFlags & OxcSourceFeature.BundleImport) !== 0,
+            };
+        }
+        const text = stripShebang(typeof source === 'string' ? source : engine.decodeString(source));
+        let file: ReturnType<typeof parse>;
+        try {
+            file = parse(text, true, false, false);
+        } catch {
+            return {
+                kind: decoratorCandidate ? KIND_JS_TRANSFORM : kind,
+                hasDecorators: decoratorCandidate,
+                hasBundleImport: false,
+            };
+        }
+        const hasDecorators = decoratorCandidate && file.tokens.some(token => token.type === TokenType.at);
+        const requests = extractImportRequestsFromFile(text, file);
+        const hasBundleImport = bundleCandidate && requests.some(request => request.specifier === BUNDLE_SPECIFIER);
+        return {
+            kind: hasDecorators || hasBundleImport ? KIND_JS_TRANSFORM : kind,
+            hasDecorators,
+            hasBundleImport,
+            requests: hasDecorators || hasBundleImport ? undefined : requests,
+        };
+    }
+
     transform(code: string, filename: string, lang?: string, mapKey?: string, inputMap?: SourceMapInput): string {
         const result = this.transformCapture(code, filename, lang, mapKey, inputMap);
         if (result.sourceMap) this.registerSourceMap(mapKey ?? filename, result.sourceMap, inputMap !== undefined);
@@ -112,7 +153,7 @@ export class Transformer {
     /** Like transform(); return sourcemap for remote JSContext. */
     transformCapture(code: string, filename: string, lang?: string, mapKey?: string, inputMap?: SourceMapInput): TransformCaptureResult<string> {
         code = stripShebang(code);
-        const analysis = analyzeTransform(code, filename, lang);
+        const analysis = this.analyzeTransform(code, filename, lang);
         const kind = analysis.kind;
         switch (kind) {
             case KIND_TS:
@@ -158,7 +199,7 @@ export class Transformer {
     }
 
     transformCaptureBytes(bytes: Uint8Array, filename: string, lang?: string, mapKey?: string, inputMap?: SourceMapInput): TransformCaptureResult<string | Uint8Array> | null {
-        const analysis = analyzeTransform(bytes, filename, lang);
+        const analysis = this.analyzeTransform(bytes, filename, lang);
         const kind = analysis.kind;
         switch (kind) {
             case KIND_TS:
@@ -192,7 +233,7 @@ export class Transformer {
 
     /** transform from file bytes; prefer no JS string. Sucrase/shebang fall back. */
     transformBytes(bytes: Uint8Array, filename: string, lang?: string, mapKey?: string, inputMap?: SourceMapInput): string | Uint8Array {
-        const analysis = analyzeTransform(bytes, filename, lang);
+        const analysis = this.analyzeTransform(bytes, filename, lang);
         const kind = analysis.kind;
         switch (kind) {
             case KIND_TS:
@@ -426,36 +467,6 @@ function matchSourceMapAnnotation(line: string, mayBeTruncatedHead: boolean): st
     return undefined;
 }
 
-function analyzeTransform(source: string | Uint8Array, filename: string, lang?: string): TransformAnalysis {
-    const kind = sourceKind(filename, lang);
-    if (kind !== KIND_OTHER) return { kind };
-    const decoratorCandidate = typeof source === 'string'
-        ? source.includes('@')
-        : algorithm.bytesIndexOf(source, DECORATOR_BYTE) !== -1;
-    const bundleCandidate = hasBundleFeatureCandidate(source);
-    if (!decoratorCandidate && !bundleCandidate) return { kind };
-    const text = stripShebang(typeof source === 'string' ? source : engine.decodeString(source));
-    let file: ReturnType<typeof parse>;
-    try {
-        file = parse(text, true, false, false);
-    } catch {
-        return {
-            kind: decoratorCandidate ? KIND_JS_TRANSFORM : kind,
-            hasDecorators: decoratorCandidate,
-            hasBundleImport: false,
-        };
-    }
-    const hasDecorators = decoratorCandidate && file.tokens.some(token => token.type === TokenType.at);
-    const requests = extractImportRequestsFromFile(text, file);
-    const hasBundleImport = bundleCandidate && requests.some(request => request.specifier === BUNDLE_SPECIFIER);
-    return {
-        kind: hasDecorators || hasBundleImport ? KIND_JS_TRANSFORM : kind,
-        hasDecorators,
-        hasBundleImport,
-        requests: hasDecorators || hasBundleImport ? undefined : requests,
-    };
-}
-
 function rejectBundleTransformFallback(
     source: string,
     filename: string,
@@ -509,7 +520,7 @@ function hasBundleFeatureCandidate(source: string | Uint8Array): boolean {
 function hasEscapedBundleLiteral(source: string | Uint8Array): boolean {
     for (let index = 0; index < source.length; index++) {
         const quote = codeAt(source, index);
-        if ((quote !== 34 && quote !== 39) ||
+        if ((quote !== 34 && quote !== 39 && quote !== 96) ||
             (codeAt(source, index + 1) !== 98 && codeAt(source, index + 1) !== 92)) continue;
 
         let end = index + 1;

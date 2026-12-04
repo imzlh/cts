@@ -9,6 +9,16 @@ const smap = import.meta.use('sourcemap');
 
 // ── oxc native extension types ────────────────────────────────────────────────
 
+export enum OxcSourceFeature {
+    Decorators = 1,
+    BundleImport = 2,
+}
+
+export interface OxcSourceAnalysis {
+    featureFlags: number;
+    requests: readonly SourceRequest[];
+}
+
 export interface OxcModule {
     transpile(source: string, opts?: OxcOptions): { code: string; deps: string[]; sourceMap?: string };
     scanImports(source: string, opts?: OxcOptions): string[];
@@ -19,6 +29,8 @@ export interface OxcModule {
     scanImportsBytes?: (source: Uint8Array, kind: OxcKind) => string[];
     scanRequests?: (source: string, kind: OxcKind) => readonly NativeSourceRequest[];
     scanRequestsBytes?: (source: Uint8Array, kind: OxcKind) => readonly NativeSourceRequest[];
+    analyzeSource?: (source: string, kind: OxcKind) => NativeSourceAnalysis;
+    analyzeSourceBytes?: (source: Uint8Array, kind: OxcKind) => NativeSourceAnalysis;
     version: string;
     cacheKey?: string;
 }
@@ -38,6 +50,10 @@ type NativeSourceRequest = Omit<SourceRequest, 'specifier' | 'runtimeUnknown'> &
     specifier: string | null;
     runtimeUnknown: boolean;
 };
+interface NativeSourceAnalysis {
+    featureFlags: number;
+    requests: readonly NativeSourceRequest[];
+}
 type OxcOptionKind = 'js' | 'jsx' | 'ts' | 'tsx';
 
 interface OxcOptions {
@@ -78,6 +94,8 @@ export class OxcTranspiler {
     private scanImportsBytesFn: ((source: Uint8Array, kind: OxcKind) => string[]) | null = null;
     private scanRequestsFn: OxcModule['scanRequests'] | null = null;
     private scanRequestsBytesFn: OxcModule['scanRequestsBytes'] | null = null;
+    private analyzeSourceFn: OxcModule['analyzeSource'] | null = null;
+    private analyzeSourceBytesFn: OxcModule['analyzeSourceBytes'] | null = null;
     private scanLogged = false;
 
     constructor(mod: OxcModule) {
@@ -110,6 +128,14 @@ export class OxcTranspiler {
         const scanRequestsBytes = Reflect.get(mod, 'scanRequestsBytes');
         if (typeof scanRequestsBytes === 'function') {
             this.scanRequestsBytesFn = scanRequestsBytes;
+        }
+        const analyzeSource = Reflect.get(mod, 'analyzeSource');
+        if (typeof analyzeSource === 'function') {
+            this.analyzeSourceFn = analyzeSource;
+        }
+        const analyzeSourceBytes = Reflect.get(mod, 'analyzeSourceBytes');
+        if (typeof analyzeSourceBytes === 'function') {
+            this.analyzeSourceBytesFn = analyzeSourceBytes;
         }
         log.debug('oxc', () => `loaded ${mod.version}`);
     }
@@ -202,12 +228,37 @@ export class OxcTranspiler {
         }
     }
 
+    analyzeSource(source: string, filename: string, lang?: string): OxcSourceAnalysis | null {
+        if (!this.analyzeSourceFn) return null;
+        try {
+            return normalizeNativeAnalysis(this.analyzeSourceFn(source, kindFromFilename(filename, lang)));
+        } catch (e) {
+            return oxcFailure(e, filename, 'analyzeSource');
+        }
+    }
+
+    analyzeSourceBytes(source: Uint8Array, filename: string, lang?: string): OxcSourceAnalysis | null {
+        if (!this.analyzeSourceBytesFn) return null;
+        try {
+            return normalizeNativeAnalysis(this.analyzeSourceBytesFn(source, kindFromFilename(filename, lang)));
+        } catch (e) {
+            return oxcFailure(e, filename, 'analyzeSourceBytes');
+        }
+    }
+
     private transpileCompat(source: string, kind: OxcKind, filename: string): OxcTransformResult {
         const opts = this.transpileOptions;
         opts.kind = optionKindForKind(kind);
         opts.filename = filename;
         return this.mod.transpile(source, opts);
     }
+}
+
+function normalizeNativeAnalysis(analysis: NativeSourceAnalysis): OxcSourceAnalysis {
+    return {
+        featureFlags: analysis.featureFlags,
+        requests: normalizeNativeRequests(analysis.requests),
+    };
 }
 
 function normalizeNativeRequests(requests: readonly NativeSourceRequest[]): SourceRequest[] {
