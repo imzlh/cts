@@ -662,9 +662,8 @@ export class ModuleResolver {
             }
         }
 
-        if (this.cfg.frozen && attr?.inspect !== true) return undefined;
-
-        const localPreferred = this.tryResolveLocalNpm(mapped, parent, attr);
+        const localPreferred = this.cfg.frozen && attr?.inspect !== true
+            ? null : this.tryResolveLocalNpm(mapped, parent, attr);
         if (localPreferred) {
             return this.publishResolved(requestSpec, mapped, parent, localPreferred, attr, {
                 persistModule: true,
