@@ -106,6 +106,16 @@ function locationOf(info: ModuleInfo): SourceLocation {
     });
 }
 
+function locationFromUrl(url: string): SourceLocation {
+    const localPath = schemeId(url) === 'file' ? canonicalizePath(fileUrlToPath(url)) : undefined;
+    return Object.freeze({
+        specPath: localPath === undefined ? url : toFileUrl(localPath) + urlSuffix(url),
+        payloadKind: PayloadKind.JavaScript,
+        url,
+        ...(localPath === undefined ? {} : { localPath }),
+    });
+}
+
 function payloadHint(format: string | null | undefined): PayloadKind | undefined {
     switch (format) {
         case 'module':
@@ -160,6 +170,18 @@ export class ResolverSourceLoader implements SourceLoader {
         const request = requestOf(specifier, parent, options, this.resolver, this.extensions);
         return hasModuleResolveHooks() && !this.isPacked(parent)
             ? this.resolveWithHooks(request, true, options?.parentURL) : this.resolveBase(request, true);
+    }
+
+    resolveFinalTarget(specifier: string, parent: string, options?: SourceResolveOptions): SourceLocation {
+        const request = requestOf(specifier, parent, options, this.resolver, this.extensions);
+        if (this.isPacked(parent)) return this.remember(this.resolveBase(request), request);
+        const known = this.locations.get(specifier);
+        if (known) return this.remember(known, request);
+        const scheme = schemeId(specifier);
+        const location = scheme !== null && scheme !== 'file' && !RESOLVER_SCHEMES.has(scheme) && URL.canParse(specifier)
+            ? this.extensions.resolve(this.baseRequest(request), current => locationFromUrl(current.specifier))
+            : this.resolveBase(request);
+        return this.remember(location, request);
     }
 
     async resolveAsync(specifier: string, parent: string, options?: SourceResolveOptions): Promise<SourceLocation> {
@@ -263,14 +285,7 @@ export class ResolverSourceLoader implements SourceLoader {
         }
         const scheme = schemeId(result.url);
         if (result.shortCircuit === true && scheme !== null && !RESOLVER_SCHEMES.has(scheme) && URL.canParse(result.url)) {
-            const localPath = scheme === 'file' ? canonicalizePath(fileUrlToPath(result.url)) : undefined;
-            const base: SourceLocation = Object.freeze({
-                specPath: localPath === undefined ? result.url : toFileUrl(localPath) + urlSuffix(result.url),
-                payloadKind: PayloadKind.JavaScript,
-                url: result.url,
-                ...(localPath === undefined ? {} : { localPath }),
-            });
-            const location = this.withPayloadHint(base, result.format, !inspect);
+            const location = this.withPayloadHint(locationFromUrl(result.url), result.format, !inspect);
             return inspect ? location : this.remember(location, request);
         }
         const location = this.resolveBase(sourceRequest(
