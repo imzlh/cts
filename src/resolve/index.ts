@@ -383,6 +383,23 @@ export class ModuleResolver {
         return moduleRef(info);
     }
 
+    resolveFileTarget(specifier: string): ModuleInfo {
+        const fileUrl = protoOf(specifier) === 'file';
+        if (!fileUrl && !isAbsolute(specifier)) {
+            throw new TypeError('Final file target must be an absolute path or file URL');
+        }
+        const localPath = canonicalizePath(fileUrl ? fileUrlToPath(specifier) : normalizePath(specifier));
+        const suffix = fileUrl ? splitLocalSpecifier(specifier, true).suffix : '';
+        const specPath = toFileUrl(localPath) + suffix;
+        const known = this.runtimeModules.get(specPath) ?? this.resolvedModules.get(specPath) ?? this.lock.getModule(specPath);
+        if (known) return known;
+        const target = (suffix === '' ? this.canonicalizeLocalNpmFile(localPath) : null) ?? {
+            specPath, localPath, fileKind: guessFileKind(localPath),
+        };
+        return this.runtimeModules.get(target.specPath) ?? this.resolvedModules.get(target.specPath) ??
+            this.lock.getModule(target.specPath) ?? target;
+    }
+
     registerRuntimeModule(info: ModuleInfo): void {
         const source = this.runtimeModules.get(info.specPath);
         if (source) info = { ...info, specPath: source.specPath, moduleId: info.moduleId ?? source.moduleId };

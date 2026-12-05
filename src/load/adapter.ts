@@ -178,9 +178,11 @@ export class ResolverSourceLoader implements SourceLoader {
         const known = this.locations.get(specifier);
         if (known) return this.remember(known, request);
         const scheme = schemeId(specifier);
-        const location = scheme !== null && scheme !== 'file' && !RESOLVER_SCHEMES.has(scheme) && URL.canParse(specifier)
-            ? this.extensions.resolve(this.baseRequest(request), current => locationFromUrl(current.specifier))
-            : this.resolveBase(request);
+        const location = scheme === 'file' || isAbsolute(specifier)
+            ? locationOf(this.resolver.resolveFileTarget(specifier))
+            : scheme !== null && !RESOLVER_SCHEMES.has(scheme) && URL.canParse(specifier)
+                ? this.extensions.resolve(this.baseRequest(request), current => locationFromUrl(current.specifier))
+                : this.resolveBase(request);
         return this.remember(location, request);
     }
 
