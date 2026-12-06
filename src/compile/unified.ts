@@ -23,6 +23,7 @@ import { sourceLocationUrl } from '../load/location';
 import { createModuleHosts, type ModuleHosts } from './hosts';
 import { prepareWasmPayload } from './wasm-payload';
 import { Transformer } from '../source/transform';
+import type { SourceMapInput } from '../source/source-map';
 import type { ArtifactCache, CompiledArtifact } from '../source/artifact';
 import { ImportScanner } from '../import-scanner';
 import { tryLoadOxc } from '../oxc';
@@ -99,6 +100,7 @@ type BuildResponse = SourceSnapshot | SourceLocation;
 
 interface PreparedSource {
     readonly source: string | Uint8Array;
+    readonly sourceMap?: SourceMapInput;
     readonly bindings?: Readonly<Record<string, unknown>>;
     readonly requests?: readonly ImportRequest[];
 }
@@ -189,6 +191,8 @@ export class UnifiedCompiler {
         const hostNames = moduleHostNames(location.payloadKind, source?.bindings);
         const transaction = this.options.graph.begin();
         try {
+            this.transformer.restoreSourceMap(location.specPath, artifact?.sourceMap ?? source?.sourceMap);
+            this.transformer.takeSourceMap(location.specPath);
             let record: ModuleRecord;
             try {
                 record = transaction.prepare(
@@ -207,11 +211,9 @@ export class UnifiedCompiler {
                 if (!artifact) throw error;
                 throw new ArtifactRestoreError(`Cannot restore '${location.specPath}'`, { cause: error });
             }
-            if (artifact?.sourceMap) this.transformer.restoreSourceMap(location.specPath, artifact.sourceMap);
-            const sourceMap = this.transformer.takeSourceMap(location.specPath);
             if (!artifact && cacheKey) {
                 this.options.artifactCache?.store(cacheKey, {
-                    bytecode: transaction.dump(record), requests, sourceMap,
+                    bytecode: transaction.dump(record), requests, sourceMap: source?.sourceMap,
                 });
             }
         } finally {
@@ -409,6 +411,7 @@ export class UnifiedCompiler {
             if (fallback) fallback.currentLocation = location.specPath;
             const snapshot = await this.options.loader.load(location);
             this.assertActive();
+            if (this.options.graph.get(location.specPath)) continue;
             this.assertSnapshot(location, snapshot);
             const cacheKey = this.artifactKey(location, snapshot);
             const artifact = useArtifacts && cacheKey ? this.options.artifactCache?.load(cacheKey) : undefined;
@@ -520,6 +523,8 @@ export class UnifiedCompiler {
             descriptor: snapshot.descriptor,
         };
         const requests = prefetched?.requests ?? artifact?.requests ?? this.scanRequests(location, prepared!);
+        this.transformer.restoreSourceMap(location.specPath, artifact?.sourceMap ?? prepared?.sourceMap);
+        this.transformer.takeSourceMap(location.specPath);
         let record: ModuleRecord;
         try {
             record = context.transaction.prepare(
@@ -542,11 +547,9 @@ export class UnifiedCompiler {
         }
         context.records.set(location.specPath, record);
 
-        if (artifact?.sourceMap) this.transformer.restoreSourceMap(location.specPath, artifact.sourceMap);
-        const sourceMap = this.transformer.takeSourceMap(location.specPath);
         if (!artifact && cacheKey) {
             this.options.artifactCache?.store(cacheKey, {
-                bytecode: context.transaction.dump(record), requests, sourceMap,
+                bytecode: context.transaction.dump(record), requests, sourceMap: prepared?.sourceMap,
             });
         }
         for (const name of this.options.hiddenNamespaceExports?.(location) ?? []) {
@@ -756,6 +759,7 @@ export class UnifiedCompiler {
     }
 
     private prepareSource(location: SourceLocation, snapshot: SourceSnapshot): PreparedSource {
+        this.transformer.takeSourceMap(location.specPath);
         const input: TransformInput = { source: sourceInput(snapshot.source) };
         const transformed = this.options.loader.transform(input, location);
         const filename = location.localPath ?? location.specPath;
@@ -768,16 +772,15 @@ export class UnifiedCompiler {
             case PayloadKind.JavaScript: {
                 const rawInput = sourceInput(snapshot.source);
                 let code: string | Uint8Array;
+                let sourceMap: SourceMapInput | undefined;
                 let capturedRequests: readonly SourceRequest[] | undefined;
                 if (typeof transformed.source === 'string') {
                     const captured = this.transformer.transformCapture(
                         transformed.source, filename, lang, location.specPath, transformed.sourceMap,
                     );
                     code = captured.code;
+                    sourceMap = captured.sourceMap;
                     capturedRequests = captured.requests;
-                    if (captured.sourceMap !== undefined) {
-                        this.transformer.restoreSourceMap(location.specPath, captured.sourceMap);
-                    }
                 } else {
                     const captured = this.transformer.transformCaptureBytes(
                         transformed.source, filename, lang, location.specPath, transformed.sourceMap,
@@ -788,12 +791,12 @@ export class UnifiedCompiler {
                         );
                     } else {
                         code = captured.code;
+                        sourceMap = captured.sourceMap;
                         capturedRequests = captured.requests;
-                        if (captured.sourceMap !== undefined) {
-                            this.transformer.restoreSourceMap(location.specPath, captured.sourceMap);
-                        }
                     }
                 }
+                const fallbackMap = this.transformer.takeSourceMap(location.specPath);
+                sourceMap ??= fallbackMap;
                 let generated: readonly ImportRequest[];
                 if (capturedRequests !== undefined && sameSource(code, transformed.source)) {
                     generated = capturedRequests;
@@ -812,7 +815,7 @@ export class UnifiedCompiler {
                             : this.importScanner.scanRequestsBytes(rawInput, filename, lang, true),
                         generated,
                     );
-                return { source: code, requests };
+                return { source: code, sourceMap, requests };
             }
             case PayloadKind.Json: {
                 const text = typeof transformed.source === 'string'

@@ -80,8 +80,13 @@ export class Transformer {
         return sourceMap;
     }
 
-    restoreSourceMap(moduleKey: string, sourceMap: SourceMapInput): void {
-        this.registerSourceMap(moduleKey, sourceMap);
+    restoreSourceMap(moduleKey: string, sourceMap: SourceMapInput | undefined): void {
+        if (sourceMap === undefined) {
+            this.runtimeMappedKeys.delete(moduleKey);
+            smap.remove(moduleKey);
+        } else {
+            this.registerSourceMap(moduleKey, sourceMap);
+        }
     }
 
     /** Install the native oxc transpiler. When set, it takes priority over Sucrase. */

@@ -1,8 +1,9 @@
-import { strictEqual } from 'node:assert';
+import { deepStrictEqual, ok, rejects, strictEqual } from 'node:assert';
 import type { CompiledArtifact } from '../src/source/artifact.ts';
 import { SourceCacheMode, type SourceLoader, type SourceLocation } from '../src/load/providers.ts';
 import { PayloadKind } from '../src/model/module.ts';
 import { V4Runtime } from '../src/runtime/v4.ts';
+import { Transformer } from '../src/source/transform.ts';
 
 function deferred<T>(): { promise: Promise<T>; resolve(value: T): void } {
     let resolve!: (value: T) => void;
@@ -323,4 +324,107 @@ Deno.test({ name: 'cts artifact fallback reuses a concurrently published shared 
     }
     strictEqual(staleLoads, 2);
     strictEqual(invalidations, 1);
+});
+
+Deno.test({ name: 'cts source maps belong to each preparation across concurrent artifact writes', timeout: 15000 }, async () => {
+    const entry: SourceLocation = { specPath: 'artifact:map-entry', payloadKind: PayloadKind.JavaScript };
+    const dependency: SourceLocation = { specPath: 'artifact:map-dependency', payloadKind: PayloadKind.JavaScript };
+    const unmapped: SourceLocation = { specPath: 'artifact:map-none', payloadKind: PayloadKind.JavaScript };
+    const sources = new Map([
+        [entry.specPath, 'import "./dependency.js"; export const value = 42;'],
+        [dependency.specPath, 'export {};'],
+        [unmapped.specPath, 'export {};'],
+    ]);
+    const sourceMap = { version: 3, sources: ['/virtual/original.ts'], names: [], mappings: 'AAAA' };
+    const otherSourceMap = { ...sourceMap, sources: ['/virtual/other.ts'] };
+    const cachedArtifacts = new Map<string, CompiledArtifact>();
+    const resolutionStarted = deferred<void>();
+    const finishResolution = deferred<void>();
+    let transforms = 0;
+    const loader: SourceLoader = {
+        cacheKey: 'artifact-source-map-owner-loader-v1',
+        resolve: () => dependency,
+        async resolveAsync() {
+            resolutionStarted.resolve();
+            await finishResolution.promise;
+            return dependency;
+        },
+        loadSync(location) {
+            const source = sources.get(location.specPath);
+            if (source === undefined) throw new Error(`Cannot load ${location.specPath}`);
+            return {
+                source,
+                descriptor: { payloadKind: location.payloadKind, sourceDigest: source },
+                cacheMode: SourceCacheMode.Persistent,
+            };
+        },
+        async load(location) { return this.loadSync(location); },
+        transform(input, location) {
+            transforms++;
+            return location.specPath === entry.specPath
+                ? { ...input, sourceMap: input.source.toString().endsWith('\n') ? otherSourceMap : sourceMap }
+                : input;
+        },
+    };
+    const artifactCache = {
+        load: (key: string) => cachedArtifacts.get(key),
+        store: (key: string, artifact: CompiledArtifact) => cachedArtifacts.set(key, artifact),
+        invalidate: (key: string) => cachedArtifacts.delete(key),
+    } as unknown as import('../src/source/artifact.ts').ArtifactCache;
+    const transformer = new Transformer();
+    const stagingFailure = new Error('rollback the cold graph after writing its artifact');
+    const runtime = new V4Runtime({
+        loader, transformer, artifactCache, transformKey: 'artifact-source-map-owner-v1',
+        hiddenNamespaceExports(location) {
+            if (location.specPath === entry.specPath) {
+                strictEqual(sourceMaps.getMapping(entry.specPath, 1, 0).original_file, '/virtual/original.ts');
+                throw stagingFailure;
+            }
+            return [];
+        },
+    });
+    const sourceMaps = import.meta.use('sourcemap');
+    const evaluation = runtime.evaluate(entry);
+    try {
+        await resolutionStarted.promise;
+        const entrySource = sources.get(entry.specPath)!;
+        sources.set(entry.specPath, `${entrySource}\n`);
+        await runtime.compiler.prepareAsync(entry);
+        strictEqual(sourceMaps.getMapping(entry.specPath, 1, 0).original_file, '/virtual/other.ts');
+        ok([...cachedArtifacts.values()][0]!.sourceMap);
+        sources.set(entry.specPath, entrySource);
+        await runtime.compiler.prepareAsync(dependency);
+        finishResolution.resolve();
+        await rejects(evaluation, stagingFailure);
+        strictEqual(runtime.graph.records().length, 0);
+        deepStrictEqual([...cachedArtifacts.values()].filter(artifact => artifact.requests.length > 0)
+            .map(artifact => artifact.sourceMap), [otherSourceMap, sourceMap]);
+    } finally {
+        finishResolution.resolve();
+        await evaluation.catch(() => {});
+        runtime.dispose();
+        sourceMaps.remove(entry.specPath);
+    }
+
+    transforms = 0;
+    const warm = new V4Runtime({ loader, transformer, artifactCache, transformKey: 'artifact-source-map-owner-v1' });
+    try {
+        transformer.restoreSourceMap(entry.specPath, otherSourceMap);
+        warm.compiler.prepare(entry);
+        strictEqual(sourceMaps.getMapping(entry.specPath, 1, 0).original_file, '/virtual/original.ts');
+        strictEqual(transformer.takeSourceMap(entry.specPath), undefined);
+        sourceMaps.remove(entry.specPath);
+        strictEqual((await warm.evaluate(entry)).value, 42);
+        strictEqual(sourceMaps.getMapping(entry.specPath, 1, 0).original_file, '/virtual/original.ts');
+        strictEqual(transformer.takeSourceMap(entry.specPath), undefined);
+        strictEqual(transforms, 0, 'warm preparation and execution must restore cached maps');
+        transformer.restoreSourceMap(unmapped.specPath, otherSourceMap);
+        warm.compiler.prepare(unmapped);
+        strictEqual(sourceMaps.has(unmapped.specPath), false);
+        strictEqual(transformer.takeSourceMap(unmapped.specPath), undefined);
+    } finally {
+        warm.dispose();
+        sourceMaps.remove(entry.specPath);
+        sourceMaps.remove(unmapped.specPath);
+    }
 });
