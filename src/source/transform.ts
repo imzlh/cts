@@ -654,8 +654,13 @@ function stripShebang(code: string): string {
     if (code.length < 2 || code.charCodeAt(0) !== 35 || code.charCodeAt(1) !== 33) {
         return code;
     }
-    const newlineIndex = code.indexOf('\n');
-    return newlineIndex === -1 ? '' : code.slice(newlineIndex);
+    for (let index = 2; index < code.length; index++) {
+        const character = code.charCodeAt(index);
+        if (character === 10 || character === 13 || character === 0x2028 || character === 0x2029) {
+            return code.slice(index);
+        }
+    }
+    return '';
 }
 
 function hasShebang(bytes: Uint8Array): boolean {
