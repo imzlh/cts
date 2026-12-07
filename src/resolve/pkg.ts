@@ -1,6 +1,6 @@
 import { ModuleOperation, type FileKind, type PackageJson } from '../types';
-import { dirname, extname, joinPaths, normalizePath, isPathWithin, toPosixPath, resolveFile, safeParse, LRU, isValidNpmPackageName } from '../utils';
-import { err, ErrorKind, setErrorCode } from '../errors';
+import { dirname, extname, joinPaths, normalizePath, isPathWithin, toPosixPath, safeParse, LRU, isValidNpmPackageName } from '../utils';
+import { err, ErrorKind, isResolutionMiss, setErrorCode } from '../errors';
 
 const fs = import.meta.use('fs');
 const engine = import.meta.use('engine');
@@ -256,8 +256,9 @@ function resolveLegacyPath(ctx: ResolveCtx, p: string): string | null {
     const base = packageLocalPath(ctx, p);
     if (!base) return null;
     try {
-        return resolvePackageSubpath(base);
-    } catch {
+        return resolvePackagePath(base);
+    } catch (error) {
+        if (!isResolutionMiss(error)) throw error;
         return null;
     }
 }
@@ -296,18 +297,18 @@ function externalImportTarget(ctx: ResolveCtx, target: string): ResolvedPath {
     return { path: target, externalSpecifier: true };
 }
 
-function tryPackageFile(path: string): string | null {
-    try {
-        const st = fs.stat(path);
-        if (st.isFile) return path;
-        if (st.isDirectory) return tryPackageIndex(path);
-    } catch {}
+function tryPackageFile(base: string, exts: readonly string[]): string | null {
+    if (isRegularFile(base)) return base;
+    for (const ext of exts) {
+        const path = base + ext;
+        if (isRegularFile(path)) return path;
+    }
     return null;
 }
 
-function tryPackageIndex(dir: string): string | null {
+function tryPackageIndex(dir: string, exts: readonly string[]): string | null {
     const base = joinPaths(dir, 'index');
-    for (const ext of PACKAGE_SUBPATH_EXTS) {
+    for (const ext of exts) {
         const path = base + ext;
         if (isRegularFile(path)) return path;
     }
@@ -317,31 +318,31 @@ function tryPackageIndex(dir: string): string | null {
 function isRegularFile(path: string): boolean {
     try {
         return fs.stat(path).isFile;
-    } catch {
+    } catch (error) {
+        if (!isMissingPackageError(error)) throw error;
         return false;
     }
 }
 
-function resolvePackageSubpath(base: string, ctx?: ResolveCtx): string {
-    // Node CJS order: exact file → base+ext → directory package.json "main" →
-    // directory index. `foo.js` must win over `foo/index.js`, so the directory
-    // probe runs after extension probing; `foo/package.json` main wins over
-    // `foo/index.js` (LOAD_PACKAGE_MAIN precedes LOAD_INDEX).
-    if (isRegularFile(base)) return base;
-    for (const ext of PACKAGE_SUBPATH_EXTS) {
-        if (isRegularFile(base + ext)) return base + ext;
+export function resolvePackagePath(base: string, exts: readonly string[] = PACKAGE_SUBPATH_EXTS): string {
+    const file = tryPackageFile(base, exts);
+    if (file) return file;
+    const pkg = readPkg(base);
+    if (typeof pkg?.main === 'string' && pkg.main) {
+        const main = packageLocalPath({ pkgDir: base, pkg }, pkg.main);
+        if (main) {
+            // A main target probes files and its index, never another manifest.
+            const target = tryPackageFile(main, exts) ?? tryPackageIndex(main, exts);
+            if (target) return target;
+        }
     }
-    if (ctx) {
-        const nested = resolveNestedPackageDir(ctx, base);
-        if (nested) return nested.path;
+    const index = tryPackageIndex(base, exts);
+    if (index) return index;
+    for (const ext of exts) {
+        const index = tryPackageIndex(base + ext, exts);
+        if (index) return index;
     }
-    const dirIndex = tryPackageFile(base);
-    if (dirIndex) return dirIndex;
-    for (const ext of PACKAGE_SUBPATH_EXTS) {
-        const path = tryPackageFile(base + ext);
-        if (path) return path;
-    }
-    return resolveFile(base, PACKAGE_SUBPATH_EXTS);
+    throw err(ErrorKind.FileNotFound, `Cannot resolve: ${base}`);
 }
 
 function resolveTargetOutcome(
@@ -527,9 +528,10 @@ export function resolveSubpath(ctx: ResolveCtx, sub: string): ResolvedPath | nul
         return null;
     }
     try {
-        const path = resolvePackageSubpath(base, ctx);
+        const path = resolvePackagePath(base);
         return resolvedSubpath(path);
-    } catch {
+    } catch (error) {
+        if (!isResolutionMiss(error)) throw error;
     }
 
     const main = resolveMain(ctx);
@@ -537,9 +539,10 @@ export function resolveSubpath(ctx: ResolveCtx, sub: string): ResolvedPath | nul
     const mainDir = dirname(main.path);
     if (mainDir === ctx.pkgDir) return null;
     try {
-        const path = resolvePackageSubpath(joinPaths(mainDir, norm.slice(2)), ctx);
+        const path = resolvePackagePath(joinPaths(mainDir, norm.slice(2)));
         return resolvedSubpath(path);
-    } catch {
+    } catch (error) {
+        if (!isResolutionMiss(error)) throw error;
         return null;
     }
 }

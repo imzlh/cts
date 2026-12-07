@@ -5,7 +5,7 @@ import { expectFetch, expectTarFiles, expectText, StepType, type Flow, type TarF
 import { fileUrlToPath, hasLeadingSlashDrive, joinPaths, dirname, basename, normalizePath, toPosixPath, pathRoot, cwd, schemeId, isPathWithin, relativePath } from '../../utils/path';
 import { readText, resolveFile, clearNegativeCache, ensureDir } from '../../utils/io';
 import { matchLatestVersion, latestVersion, latestRecordVersion, matchLatestRecordVersion, safeParse, fmtBytes, hashString, matchesIntegrity, hasSupportedIntegrity, isValidNpmPackageName, npmDepTarget, parseNpmAliasDep, errMsg, isDigitCode, hasSemverPrefix, isNpmUrlStoreVersion } from '../../utils/misc';
-import { readPkg, createCtx, resolveSubpath, resolveImports, getBinMap, resolvePackageBinPath, isPackageSubpathBlockedByExports, isRootExportRuntimeless, packagePathNotExportedError, packageImportNotDefinedError, type ResolvedPath } from '../pkg';
+import { readPkg, createCtx, resolveSubpath, resolveImports, getBinMap, resolvePackagePath, resolvePackageBinPath, isPackageSubpathBlockedByExports, isRootExportRuntimeless, packagePathNotExportedError, packageImportNotDefinedError, type ResolvedPath } from '../pkg';
 import { collectDeclaredDeps } from '../dependencies';
 import { err, ErrorKind } from '../../errors';
 import { log } from '../../utils/log';
@@ -18,6 +18,7 @@ import { readEnv } from '../../utils/env';
 const version = String(pkg.version ?? '0.0.0');
 /** Shared empty cycle path for top-level ensure/prepare entry points. */
 const EMPTY_CYCLE: ReadonlySet<string> = new Set();
+const RELATIVE_EXTS = ['.ts', '.tsx', '.js', '.jsx', '.mjs', '.cjs', '.json', '.node', '.wasm'];
 
 const os = import.meta.use('os');
 const fs = import.meta.use('fs');
@@ -934,7 +935,7 @@ export class NpmHandler implements ProtocolHandler {
         const targetLocal = normalizePath(joinPaths(baseDir, spec));
         let resolvedLocal: string;
         try {
-            resolvedLocal = resolveFile(targetLocal);
+            resolvedLocal = resolvePackagePath(targetLocal, RELATIVE_EXTS);
         } catch (error) {
             if (error instanceof Error && error.kind === ErrorKind.FileNotFound) {
                 error.message = `Cannot resolve "${spec}" from "${parent}"${parentLocal ? ` (${parentLocal})` : ''}: ${error.message}`;
