@@ -5,6 +5,8 @@ import { PayloadKind } from '../src/model/module.ts';
 import { V4Runtime } from '../src/runtime/v4.ts';
 import { Transformer } from '../src/source/transform.ts';
 
+const engine = import.meta.use('engine');
+
 function deferred<T>(): { promise: Promise<T>; resolve(value: T): void } {
     let resolve!: (value: T) => void;
     const promise = new Promise<T>(done => { resolve = done; });
@@ -324,6 +326,59 @@ Deno.test({ name: 'cts artifact fallback reuses a concurrently published shared 
     }
     strictEqual(staleLoads, 2);
     strictEqual(invalidations, 1);
+});
+
+Deno.test({ name: 'cts shared preparation survives cancellation of its first caller', timeout: 15000 }, async () => {
+    const entry: SourceLocation = {
+        specPath: 'artifact:cancelled-shared-entry', payloadKind: PayloadKind.JavaScript,
+    };
+    const entered = deferred<void>();
+    const release = deferred<void>();
+    let loads = 0;
+    const loader: SourceLoader = {
+        resolve: () => entry,
+        async resolveAsync() { return entry; },
+        loadSync() {
+            return {
+                source: 'export const value = 42;',
+                descriptor: { payloadKind: PayloadKind.JavaScript, sourceDigest: 'shared-preparation-v1' },
+                cacheMode: SourceCacheMode.Runtime,
+            };
+        },
+        async load() {
+            loads++;
+            entered.resolve();
+            await release.promise;
+            return this.loadSync(entry);
+        },
+        transform(input) { return input; },
+    };
+    const runtime = new V4Runtime({ loader });
+    const host = globalThis as typeof globalThis & {
+        __ctsSharedPrepareBridge?: () => Promise<Record<string, unknown>>;
+    };
+    const evaluation = engine.createEvaluation();
+    let shared: Promise<Record<string, unknown>> | undefined;
+    host.__ctsSharedPrepareBridge = () => runtime.evaluate(entry);
+    try {
+        const cancelled = rejects(evaluation.run('await globalThis.__ctsSharedPrepareBridge()'), { name: 'AbortError' });
+        await entered.promise;
+        evaluation.cancel();
+        await cancelled;
+        shared = runtime.evaluate(entry);
+        release.resolve();
+        const namespace = await shared;
+        strictEqual(namespace.value, 42);
+        strictEqual(runtime.requireLocation(entry), namespace);
+        strictEqual(await runtime.evaluate(entry), namespace);
+        strictEqual(loads, 1);
+    } finally {
+        release.resolve();
+        evaluation.cancel();
+        delete host.__ctsSharedPrepareBridge;
+        await shared?.catch(() => {});
+        runtime.dispose();
+    }
 });
 
 Deno.test({ name: 'cts source maps belong to each preparation across concurrent artifact writes', timeout: 15000 }, async () => {

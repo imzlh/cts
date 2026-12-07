@@ -5,6 +5,8 @@ import { PayloadKind } from '../src/model/module.ts';
 import { V4Runtime } from '../src/runtime/v4.ts';
 import type { ArtifactCache, CompiledArtifact } from '../src/source/artifact.ts';
 
+const engine = import.meta.use('engine');
+
 const loader: SourceLoader = {
     cacheKey: 'inline-source-test',
     resolve(specifier) { throw new Error(`Unexpected resolution: ${specifier}`); },
@@ -14,14 +16,86 @@ const loader: SourceLoader = {
     transform(input) { return input; },
 };
 
-Deno.test('cts rejects concurrent inline sources that reuse one module identity', async () => {
-    const runtime = new V4Runtime({ loader });
+Deno.test({ name: 'cts inline registrations survive pending evaluation and caller cancellation', timeout: 15000 }, async () => {
+    const gate = () => {
+        let resolve!: () => void;
+        const promise = new Promise<void>(done => { resolve = done; });
+        return { promise, resolve };
+    };
+    const bodyEntered = gate();
+    const releaseBody = gate();
+    const dependencyEntered = gate();
+    const releaseDependency = gate();
+    const dependency: SourceLocation = { specPath: 'inline:lease-dependency', payloadKind: PayloadKind.JavaScript };
+    const runtime = new V4Runtime({ loader: {
+        ...loader,
+        resolve(specifier) {
+            strictEqual(specifier, './dependency.ts');
+            return dependency;
+        },
+        async resolveAsync(specifier) { return this.resolve(specifier); },
+        async load(location) {
+            strictEqual(location.specPath, dependency.specPath);
+            dependencyEntered.resolve();
+            await releaseDependency.promise;
+            return {
+                source: 'export const dependency = 42;',
+                descriptor: { payloadKind: PayloadKind.JavaScript, sourceDigest: 'inline-lease-dependency' },
+                cacheMode: SourceCacheMode.Runtime,
+            };
+        },
+    } });
+    const host = globalThis as typeof globalThis & {
+        __ctsInlineBodyGate?: () => Promise<void>;
+        __ctsInlineCancelledBridge?: () => Promise<Record<string, unknown>>;
+    };
+    const evaluation = engine.createEvaluation();
+    let awaitingBody: Promise<Record<string, unknown>> | undefined;
+    let preparation: Promise<CModuleEngine.Module> | undefined;
+    let cancelled: Promise<void> | undefined;
     try {
         const first = runtime.evaluateSource('export const value = "first";', 'inline:shared');
         const conflicting = runtime.evaluateSource('export const value = "second";', 'inline:shared');
         await rejects(conflicting, { code: 'ERR_MODULE_IDENTITY_CONFLICT' });
         strictEqual((await first).value, 'first');
+
+        host.__ctsInlineBodyGate = () => {
+            bodyEntered.resolve();
+            return releaseBody.promise;
+        };
+        awaitingBody = runtime.evaluateSource(
+            'await globalThis.__ctsInlineBodyGate(); export const value = "awaited";', 'inline:awaited',
+        );
+        await bodyEntered.promise;
+        await rejects(runtime.evaluateSource('export default "conflict";', 'inline:awaited'), {
+            code: 'ERR_MODULE_IDENTITY_CONFLICT',
+        });
+        releaseBody.resolve();
+        strictEqual((await awaitingBody).value, 'awaited');
+
+        const location: SourceLocation = { specPath: 'inline:cancelled', payloadKind: PayloadKind.JavaScript };
+        host.__ctsInlineCancelledBridge = () => runtime.evaluateSource(
+            'import "./dependency.ts"; export const value = "cancelled";', location.specPath,
+        );
+        cancelled = rejects(evaluation.run('await globalThis.__ctsInlineCancelledBridge()'), { name: 'AbortError' });
+        await dependencyEntered.promise;
+        const replacement = 'export default "replacement";';
+        throws(() => runtime.inline.register(location, replacement), { code: 'ERR_MODULE_IDENTITY_CONFLICT' });
+        evaluation.cancel();
+        await cancelled;
+        throws(() => runtime.inline.register(location, replacement), { code: 'ERR_MODULE_IDENTITY_CONFLICT' });
+        preparation = runtime.compiler.loadAsync(location);
+        releaseDependency.resolve();
+        await preparation;
+        await Promise.resolve();
+        runtime.inline.register(location, replacement)();
     } finally {
+        releaseBody.resolve();
+        releaseDependency.resolve();
+        evaluation.cancel();
+        delete host.__ctsInlineBodyGate;
+        delete host.__ctsInlineCancelledBridge;
+        await Promise.allSettled([awaitingBody, preparation, cancelled]);
         runtime.dispose();
     }
 });

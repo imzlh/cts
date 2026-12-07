@@ -40,6 +40,7 @@ export interface NativeModuleTransaction {
 }
 
 export interface NativeModuleDriver {
+    runOutsideEvaluation<T>(callback: () => T): T;
     beginTransaction(): NativeModuleTransaction;
     initializeMeta(module: NativeModuleHandle, initialize: (meta: Record<string, unknown>) => void): void;
     module(module: NativeModuleHandle): CModuleEngine.Module;

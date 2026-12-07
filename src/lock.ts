@@ -1,5 +1,5 @@
 import { ModuleOperation, freezeImportRequest, type ImportRequest, type ModuleInfo, type FileKind, type ResolvedImportEdge, type ResolvedImportEdgeKey, type ResolvedImportEdgeQuery } from './types';
-import { joinPaths, dirname, toPosixPath, ensureDir, errMsg, log, getMemoryTier } from './utils';
+import { joinPaths, dirname, resolvePath, toPosixPath, ensureDir, errMsg, log, getMemoryTier } from './utils';
 
 const sqlite3 = import.meta.use('sqlite3');
 const fs = import.meta.use('fs');
@@ -260,8 +260,10 @@ export class LockStore {
             if (this.readOnly) {
                 if (fs.exists(this.dbPath)) {
                     this.db = sqlite3.open(this.dbPath, sqlite3.O_READONLY);
-                    if (this.readSchemaVersion(this.db) !== LOCK_SCHEMA_VERSION) {
-                        log.warn('lock', `unsupported lock schema at ${this.dbPath}; regenerate it with cno cache`);
+                    const schemaVersion = this.readSchemaVersion(this.db);
+                    if (schemaVersion !== LOCK_SCHEMA_VERSION) {
+                        const lockDir = resolvePath(dirname(this.dbPath));
+                        log.warn('lock', `unsupported lock schema at ${this.dbPath} (found ${schemaVersion}, expected ${LOCK_SCHEMA_VERSION}); run cno cache with --lock-dir pointing to ${JSON.stringify(lockDir)} and pass the project entry explicitly`);
                         closeDbQuietly(this.db);
                         this.db = null;
                         this.loadFailed = true;

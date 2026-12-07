@@ -352,21 +352,18 @@ async function executeAsync(step: Step): Promise<StepResult> {
 }
 
 async function runNestedFlow(step: FlowStep): Promise<void> {
-    if (!step.key) {
+    const key = step.key;
+    if (!key) {
         await runAsync(step.flow);
         return;
     }
-    let active = activeFlows.get(step.key);
+    let active = activeFlows.get(key);
     if (!active) {
         // A nested flow must not wait on its own coalescing key.
-        active = runAsync(step.flow);
-        activeFlows.set(step.key, active);
-        try {
-            await active;
-        } finally {
-            if (activeFlows.get(step.key) === active) activeFlows.delete(step.key);
-        }
-        return;
+        active = engine.runOutsideEvaluation(() => runAsync(step.flow).finally(() => {
+            if (activeFlows.get(key) === active) activeFlows.delete(key);
+        }));
+        activeFlows.set(key, active);
     }
     await active;
 }

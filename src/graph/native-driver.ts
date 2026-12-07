@@ -119,8 +119,9 @@ class EngineModuleTransaction implements NativeModuleTransaction {
 }
 
 export class EngineModuleDriver implements NativeModuleDriver {
-    private readonly evaluations = new WeakMap<EngineModuleHandle, Promise<void>>();
-    private readonly failures = new WeakMap<EngineModuleHandle, unknown>();
+    runOutsideEvaluation<T>(callback: () => T): T {
+        return engine.runOutsideEvaluation(callback);
+    }
 
     beginTransaction(): NativeModuleTransaction {
         return new EngineModuleTransaction(engine.createModuleTransaction());
@@ -141,68 +142,23 @@ export class EngineModuleDriver implements NativeModuleDriver {
     }
 
     evaluate(module: NativeModuleHandle): Promise<void> {
-        const handle = asHandle(module);
-        const existing = this.evaluations.get(handle);
-        if (existing) return existing;
-
-        let resolveEvaluation!: () => void;
-        let rejectEvaluation!: (error: unknown) => void;
-        const evaluation = new Promise<void>((resolve, reject) => {
-            resolveEvaluation = resolve;
-            rejectEvaluation = reject;
-        });
-        this.evaluations.set(handle, evaluation);
-        try {
-            handle.value.eval().then(resolveEvaluation, error => {
-                this.failures.set(handle, error);
-                rejectEvaluation(error);
-            });
-        } catch (error) {
-            this.failures.set(handle, error);
-            rejectEvaluation(error);
-        }
-        return evaluation;
+        return unwrap(module).eval();
     }
 
     observeEvaluation(module: NativeModuleHandle): Promise<void> {
-        const handle = asHandle(module);
-        const evaluation = this.evaluations.get(handle);
-        if (evaluation) return evaluation;
-        if (handle.state === NativeModuleState.Evaluating) {
-            return Promise.reject(new Error('Cannot observe synchronous evaluation started outside this driver'));
-        }
-        if (handle.state === NativeModuleState.EvaluatingAsync ||
-            handle.state === NativeModuleState.Evaluated ||
-            handle.state === NativeModuleState.Failed) {
-            const completion = handle.value.observeEvaluation().catch(error => {
-                this.failures.set(handle, error);
-                throw error;
-            });
-            this.evaluations.set(handle, completion);
-            return completion;
-        }
-        return Promise.reject(new Error('Module evaluation is not active'));
+        return unwrap(module).observeEvaluation();
     }
 
     evaluationError(module: NativeModuleHandle): unknown {
-        const handle = asHandle(module);
-        if (this.failures.has(handle)) return this.failures.get(handle);
-        if (handle.state === NativeModuleState.Failed) {
+        const value = unwrap(module);
+        if (module.state === NativeModuleState.Failed) {
             try {
-                handle.value.evalSync();
+                value.evalSync();
             } catch (error) {
-                this.failures.set(handle, error);
                 return error;
             }
             throw new Error('Failed module did not retain its evaluation error');
         }
         return undefined;
     }
-}
-
-function asHandle(module: NativeModuleHandle): EngineModuleHandle {
-    if (!(module instanceof EngineModuleHandle)) {
-        throw new TypeError('Module handle belongs to another native driver');
-    }
-    return module;
 }

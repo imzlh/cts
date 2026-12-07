@@ -26,6 +26,8 @@ import {
     toHostPath,
 } from '../utils';
 
+const engine = import.meta.use('engine');
+
 export interface V4RuntimeOptions extends ModuleHostOptions {
     readonly loader: SourceLoader;
     readonly driver?: NativeModuleDriver;
@@ -186,12 +188,7 @@ export class V4Runtime {
         specifier: string,
         options: InlineSourceOptions = {},
     ): Promise<Record<string, unknown>> {
-        const { location, unregister } = this.registerInlineSource(source, specifier, options);
-        try {
-            return await this.evaluate(location);
-        } finally {
-            unregister();
-        }
+        return this.evaluateInlineSource(source, specifier, options);
     }
 
     async evaluateSourceEntry(
@@ -199,13 +196,7 @@ export class V4Runtime {
         specifier: string,
         options: InlineSourceOptions = {},
     ): Promise<Record<string, unknown>> {
-        const { location, unregister } = this.registerInlineSource(source, specifier, options);
-        try {
-            this.entryRef = location.specPath;
-            return await this.evaluate(location);
-        } finally {
-            unregister();
-        }
+        return this.evaluateInlineSource(source, specifier, options, true);
     }
 
     require(specifier: string, parent: string): unknown {
@@ -319,6 +310,25 @@ export class V4Runtime {
             ...options,
             conditions: [...this.conditions, ...(options?.conditions ?? [])],
         };
+    }
+
+    private evaluateInlineSource(
+        source: string | Uint8Array | ArrayBuffer,
+        specifier: string,
+        options: InlineSourceOptions,
+        entry = false,
+    ): Promise<Record<string, unknown>> {
+        const { location, unregister } = this.registerInlineSource(source, specifier, options);
+        try {
+            if (entry) this.entryRef = location.specPath;
+            const preparation = this.compiler.loadAsync(location);
+            const evaluation = preparation.then(() => this.evaluate(location));
+            engine.runOutsideEvaluation(() => Promise.allSettled([preparation, evaluation]).then(unregister));
+            return evaluation;
+        } catch (error) {
+            unregister();
+            throw error;
+        }
     }
 
     private inlineLocation(specifier: string, options: InlineSourceOptions): SourceLocation {

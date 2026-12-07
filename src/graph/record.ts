@@ -272,15 +272,15 @@ export class ModuleRecord {
         this.hydrateNamespace(authority);
         let resolveEvaluation!: (value: ModuleEvaluationResult) => void;
         let rejectEvaluation!: (error: unknown) => void;
-        this.#evaluationPromise = new Promise((resolve, reject) => {
+        this.#evaluationPromise = this.#driver.runOutsideEvaluation(() => new Promise((resolve, reject) => {
             resolveEvaluation = resolve;
             rejectEvaluation = reject;
-        });
+        }));
         try {
             const completion = state === ModuleRecordState.Evaluating || state === ModuleRecordState.EvaluatingAsync
-                ? this.#driver.observeEvaluation(this.#nativeHandle)
+                ? this.#driver.runOutsideEvaluation(() => this.#driver.observeEvaluation(this.#nativeHandle))
                 : this.#driver.evaluate(this.#nativeHandle);
-            completion.then(() => {
+            this.#driver.runOutsideEvaluation(() => completion.then(() => {
                 try {
                     resolveEvaluation(this.evaluationResult(authority));
                 } catch (error) {
@@ -290,7 +290,7 @@ export class ModuleRecord {
             }, error => {
                 this.markFailed(authority, error);
                 rejectEvaluation(error);
-            });
+            }));
         } catch (error) {
             this.markFailed(authority, error);
             rejectEvaluation(error);

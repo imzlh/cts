@@ -134,7 +134,6 @@ export class UnifiedCompiler {
     private readonly asyncBuilds = new Map<string, Promise<ModuleRecord>>();
     private readonly preparing = new Set<string>();
     private readonly hosts = new WeakMap<ModuleRecord, ModuleHosts['module']>();
-    private asyncBuildQueue: Promise<void> = Promise.resolve();
 
     constructor(private readonly options: UnifiedCompilerOptions) {
         const oxc = options.importScanner === undefined || options.transformer === undefined
@@ -151,6 +150,12 @@ export class UnifiedCompiler {
         return this.options.graph.module(record);
     }
 
+    loadAsync(location: SourceLocation): Promise<CModuleEngine.Module> {
+        this.assertActive();
+        return engine.runOutsideEvaluation(() => this.buildAsync(location)
+            .then(record => this.options.graph.module(record)));
+    }
+
     prepare(location: SourceLocation): void {
         this.assertActive();
         if (this.options.graph.get(location.specPath)) return;
@@ -161,8 +166,10 @@ export class UnifiedCompiler {
     async prepareAsync(location: SourceLocation): Promise<void> {
         this.assertActive();
         if (this.options.graph.get(location.specPath)) return;
-        const snapshot = await this.options.loader.load(location);
-        await this.enqueueBuild(() => this.prepareArtifact(location, snapshot));
+        return engine.runOutsideEvaluation(async () => {
+            const snapshot = await this.options.loader.load(location);
+            this.prepareArtifact(location, snapshot);
+        });
     }
 
     private prepareArtifact(location: SourceLocation, snapshot: SourceSnapshot): void {
@@ -305,27 +312,21 @@ export class UnifiedCompiler {
         const pending = this.asyncBuilds.get(location.specPath);
         if (pending) return pending;
 
-        const build = Promise.resolve().then(async () => {
+        const build = engine.runOutsideEvaluation(() => Promise.resolve().then(async () => {
             const prepared = await this.prefetchArtifactsAsync(location);
             if (prepared) {
                 try {
-                    return await this.enqueueBuild(() => this.commitPreparedAsync(location, prepared, true));
+                    return this.commitPreparedAsync(location, prepared, true);
                 } catch (error) {
                     if (!(error instanceof ArtifactRestoreError)) throw error;
                 }
             }
             const sourcePrepared = await this.prefetchAsync(location, false);
-            return this.enqueueBuild(() => this.commitPreparedAsync(location, sourcePrepared, false));
+            return this.commitPreparedAsync(location, sourcePrepared, false);
         }).finally(() => {
             if (this.asyncBuilds.get(location.specPath) === build) this.asyncBuilds.delete(location.specPath);
-        });
+        }));
         this.asyncBuilds.set(location.specPath, build);
-        return build;
-    }
-
-    private enqueueBuild<T>(callback: () => T): Promise<T> {
-        const build = this.asyncBuildQueue.then(callback);
-        this.asyncBuildQueue = build.then(() => undefined, () => undefined);
         return build;
     }
 
@@ -385,7 +386,7 @@ export class UnifiedCompiler {
             return await this.prefetchAsync(root, true, fallback);
         } catch (error) {
             try {
-                if (await this.enqueueBuild(() => this.validateArtifactAncestors(fallback))) return undefined;
+                if (this.validateArtifactAncestors(fallback)) return undefined;
             } catch (validationError) {
                 if (validationError instanceof ArtifactRestoreError) return undefined;
             }

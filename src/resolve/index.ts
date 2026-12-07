@@ -20,6 +20,7 @@ import { getActiveFileStore, setActiveFileStore, type VirtualFileStore } from '.
 import { clearPkgCache } from './pkg';
 import { guessFileKind, applyAttrType, validateAttrType } from './protocols/base';
 
+const engine = import.meta.use('engine');
 const os = import.meta.use('os');
 const fs = import.meta.use('fs');
 
@@ -438,17 +439,19 @@ export class ModuleResolver {
             const pending = this.pendingResolutions.get(pendingKey);
             if (pending !== undefined) return pending;
         }
-        const work = this.resolveAsyncUncached(spec, parent, attr, onProgress);
-        if (pendingKey === null) return work;
-        this.pendingResolutions.set(pendingKey, work);
-        try {
-            return await work;
-        } catch (error) {
-            if (missKey !== null) this.rememberResolutionMiss(missKey, error);
-            throw error;
-        } finally {
-            if (this.pendingResolutions.get(pendingKey) === work) this.pendingResolutions.delete(pendingKey);
-        }
+        const work = engine.runOutsideEvaluation(() => Promise.resolve()
+            .then(() => this.resolveAsyncUncached(spec, parent, attr, onProgress))
+            .catch(error => {
+                if (missKey !== null) this.rememberResolutionMiss(missKey, error);
+                throw error;
+            })
+            .finally(() => {
+                if (pendingKey !== null && this.pendingResolutions.get(pendingKey) === work) {
+                    this.pendingResolutions.delete(pendingKey);
+                }
+            }));
+        if (pendingKey !== null) this.pendingResolutions.set(pendingKey, work);
+        return work;
     }
 
     private async resolveAsyncUncached(spec: string, parent: string, attr?: Record<string, unknown>, onProgress?: ProgressCallback): Promise<ModuleInfo> {
