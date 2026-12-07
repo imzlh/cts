@@ -344,8 +344,11 @@ export function instantiateWasmModule(
     }
 
     mapWasmError(() => wmod.configureWasi({ args: [] }));
-    const inst = mapWasmError(() => wmod.instantiate());
-    for (const binding of pendingBindings) binding.bind(inst, binding.index);
+    const inst = mapWasmError(() => wmod.instantiate(pendingBindings.length > 0 ? {
+        beforeInitialize: instance => {
+            for (const binding of pendingBindings) binding.bind(instance, binding.index);
+        },
+    } : undefined));
 
     const exp = wmod.exports();
     const ns = Object.create(null) as Record<string, unknown>;
