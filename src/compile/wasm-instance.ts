@@ -200,7 +200,7 @@ function resolveTableImport(
             name: fieldName,
             element: info.element === 'unknown' ? 'funcref' : info.element,
             initial: info.cur_size,
-            maximum: info.max_size,
+            maximum: info.maximum,
             provider: backing.instance,
             sourceIndex: backing.index,
             owner: table,
@@ -398,7 +398,7 @@ export function instantiateWasmModule(
                         return {
                             element,
                             minimum: info.cur_size,
-                            maximum: info.max_size,
+                            maximum: info.maximum,
                         };
                     },
                     get(i: number): CModuleWASM.WasmTableValue {
