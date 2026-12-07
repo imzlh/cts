@@ -268,8 +268,7 @@ export class LockStore {
                     this.db.busyTimeout(3000);
                     const schemaVersion = this.readSchemaVersion(this.db);
                     if (schemaVersion !== LOCK_SCHEMA_VERSION) {
-                        const lockDir = resolvePath(dirname(this.dbPath));
-                        this.loadError = new Error(`unsupported lock schema at ${this.dbPath} (found ${schemaVersion}, expected ${LOCK_SCHEMA_VERSION}); run cno cache with --lock-dir pointing to ${JSON.stringify(lockDir)} and pass the project entry explicitly`);
+                        this.loadError = this.schemaError(schemaVersion);
                         log.warn('lock', this.loadError.message);
                         closeDbQuietly(this.db);
                         this.db = null;
@@ -288,13 +287,18 @@ export class LockStore {
                 if (schemaVersion !== LOCK_SCHEMA_VERSION) {
                     closeDbQuietly(this.db);
                     this.db = null;
+                    if (schemaVersion > LOCK_SCHEMA_VERSION) {
+                        this.loadError = this.schemaError(schemaVersion);
+                        log.warn('lock', this.loadError.message);
+                        return;
+                    }
                     if (!this.recoveredInvalidLock) {
                         this.recoveredInvalidLock = true;
                         if (!this.backupInvalidLock()) return;
                         this.load();
                         return;
                     }
-                    this.loadError = new Error(`unsupported lock schema at ${this.dbPath} (found ${schemaVersion}, expected ${LOCK_SCHEMA_VERSION})`);
+                    this.loadError = this.schemaError(schemaVersion);
                     return;
                 }
             }
@@ -321,6 +325,15 @@ export class LockStore {
 
         this.markOpen();
         log.debug('lock', () => `opened ${this.dbPath}`);
+    }
+
+    private schemaError(version: number): Error {
+        const message = `unsupported lock schema at ${this.dbPath} (found ${version}, expected ${LOCK_SCHEMA_VERSION})`;
+        if (version > LOCK_SCHEMA_VERSION) {
+            return new Error(`${message}; use a newer cno; original lock preserved`);
+        }
+        const lockDir = resolvePath(dirname(this.dbPath));
+        return new Error(`${message}; run cno cache with --lock-dir pointing to ${JSON.stringify(lockDir)} and pass the project entry explicitly`);
     }
 
     private backupInvalidLock(): boolean {
