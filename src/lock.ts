@@ -192,7 +192,7 @@ export class LockStore {
 
     private db: CModuleSQLite3.Sqlite3Handle | null = null;
     private readonly statements = new Map<string, CModuleSQLite3.Sqlite3Stmt>();
-    private loadFailed = false;
+    private loadError: Error | null = null;
     private recoveredInvalidLock = false;
     private readonly dbPath: string;
     private readonly readOnly: boolean;
@@ -253,7 +253,7 @@ export class LockStore {
 
     load(): void {
         if (this.disabled) return;
-        if (this.db || this.loadFailed) return;
+        if (this.db || this.loadError) return;
 
         if (!this.readOnly) {
             try {
@@ -269,10 +269,10 @@ export class LockStore {
                     const schemaVersion = this.readSchemaVersion(this.db);
                     if (schemaVersion !== LOCK_SCHEMA_VERSION) {
                         const lockDir = resolvePath(dirname(this.dbPath));
-                        log.warn('lock', `unsupported lock schema at ${this.dbPath} (found ${schemaVersion}, expected ${LOCK_SCHEMA_VERSION}); run cno cache with --lock-dir pointing to ${JSON.stringify(lockDir)} and pass the project entry explicitly`);
+                        this.loadError = new Error(`unsupported lock schema at ${this.dbPath} (found ${schemaVersion}, expected ${LOCK_SCHEMA_VERSION}); run cno cache with --lock-dir pointing to ${JSON.stringify(lockDir)} and pass the project entry explicitly`);
+                        log.warn('lock', this.loadError.message);
                         closeDbQuietly(this.db);
                         this.db = null;
-                        this.loadFailed = true;
                         return;
                     }
                     this.markOpen();
@@ -284,7 +284,8 @@ export class LockStore {
                 const existed = fs.exists(this.dbPath);
                 this.db = sqlite3.open(this.dbPath, sqlite3.O_CREATE | sqlite3.O_READWRITE);
                 this.db.busyTimeout(3000);
-                if (existed && this.readSchemaVersion(this.db) !== LOCK_SCHEMA_VERSION) {
+                const schemaVersion = existed ? this.readSchemaVersion(this.db) : LOCK_SCHEMA_VERSION;
+                if (schemaVersion !== LOCK_SCHEMA_VERSION) {
                     closeDbQuietly(this.db);
                     this.db = null;
                     if (!this.recoveredInvalidLock) {
@@ -293,7 +294,7 @@ export class LockStore {
                         this.load();
                         return;
                     }
-                    this.loadFailed = true;
+                    this.loadError = new Error(`unsupported lock schema at ${this.dbPath} (found ${schemaVersion}, expected ${LOCK_SCHEMA_VERSION})`);
                     return;
                 }
             }
@@ -311,11 +312,10 @@ export class LockStore {
             if (!this.readOnly && !this.recoveredInvalidLock && isCorruptLock(e)) {
                 this.recoveredInvalidLock = true;
                 this.backupInvalidLock();
-                this.loadFailed = false;
                 this.load();
                 return;
             }
-            this.loadFailed = true;
+            this.loadError = new Error(`Cannot open lock at ${this.dbPath}: ${errMsg(e)}`, { cause: e });
             return;
         }
 
@@ -427,8 +427,11 @@ export class LockStore {
     }
 
     private applyPendingWrites(): void {
-        if (this.readOnly || !this.hasPendingWrites()) return;
-        const db = this.getDb(); if (!db) return;
+        if (!this.writable) return;
+        if (this.loadError) throw this.loadError;
+        if (!this.hasPendingWrites()) return;
+        const db = this.getDb();
+        if (!db) throw this.loadError ?? new Error(`Cannot open lock at ${this.dbPath}`);
         try {
             db.exec('BEGIN IMMEDIATE');
             for (const pkg of this.pendingRemovedBinPkgs)
@@ -457,7 +460,8 @@ export class LockStore {
             this.clearPendingWrites();
         } catch (e) {
             this.rollbackQuietly(db);
-            log.warn('lock', `flush failed: ${errMsg(e)}`);
+            this.finalizeStatements();
+            throw e;
         }
     }
 
@@ -764,7 +768,7 @@ export class LockStore {
         }
     }
 
-    /** Persist pending modules/sources/bins. No-op when read-only or empty. */
+    /** Persist pending writes, reporting failures to the caller. */
     flush(): void {
         this.applyPendingWrites();
     }
