@@ -13,34 +13,55 @@ interface DataParsed { mime: string; isBase64: boolean; data: string }
 
 function parseDataUrl(url: string): DataParsed {
     if (!url.startsWith('data:')) throw err(ErrorKind.InvalidSpecifier, `Not a data URL: ${url}`);
-    const rest = url.slice(5);
+    const hash = url.indexOf('#');
+    const rest = url.slice(5, hash === -1 ? undefined : hash);
     const ci = rest.indexOf(',');
     if (ci === -1) throw err(ErrorKind.InvalidSpecifier, `Invalid data URL: ${url}`);
-    const meta = rest.slice(0, ci), data = rest.slice(ci + 1);
-    const isBase64 = meta.endsWith(';base64');
+    const meta = rest.slice(0, ci).replace(/^[\t\n\f\r ]+|[\t\n\f\r ]+$/g, '');
+    const base64Start = meta.search(/; *base64$/i);
+    const media = base64Start === -1 ? meta : meta.slice(0, base64Start);
+    const semi = media.indexOf(';');
     // RFC 2397: an omitted media type defaults to text/plain, base64 or not.
-    const mime = (isBase64 ? meta.slice(0, -7) : meta) || 'text/plain';
-    return { mime, isBase64, data };
+    const mime = (semi === -1 ? media : media.slice(0, semi))
+        .replace(/^[\t\n\f\r ]+|[\t\n\f\r ]+$/g, '').toLowerCase() || 'text/plain';
+    return { mime, isBase64: base64Start !== -1, data: rest.slice(ci + 1) };
 }
 
 const IMAGE_EXT: Record<string, string> = {
     'image/png': '.png', 'image/jpeg': '.jpg', 'image/svg+xml': '.svg',
 };
 
-function decodeDataPayload(parsed: DataParsed): Uint8Array | ArrayBuffer {
+function hexValue(byte: number): number {
+    if (byte >= 48 && byte <= 57) return byte - 48;
+    const lower = byte | 32;
+    return lower >= 97 && lower <= 102 ? lower - 87 : -1;
+}
+
+function decodeDataPayload(parsed: DataParsed): Uint8Array {
+    const bytes = engine.encodeString(parsed.data);
+    let written = 0;
+    for (let index = 0; index < bytes.length; index++) {
+        const byte = bytes[index]!;
+        if (byte === 37 && index + 2 < bytes.length) {
+            const high = hexValue(bytes[index + 1]!);
+            const low = hexValue(bytes[index + 2]!);
+            if (high !== -1 && low !== -1) {
+                bytes[written++] = high * 16 + low;
+                index += 2;
+                continue;
+            }
+        }
+        bytes[written++] = byte;
+    }
+    const decoded = bytes.subarray(0, written);
     if (parsed.isBase64) {
         try {
-            return algorithm.base64DecodeLoose(parsed.data);
+            return algorithm.base64DecodeLoose(algorithm.latin1DecodeLoose(decoded));
         } catch (e) {
             throw err(ErrorKind.Generic, `data: base64 decode failed: ${errMsg(e)}`);
         }
     }
-
-    try {
-        return engine.encodeString(decodeURIComponent(parsed.data));
-    } catch (e) {
-        throw err(ErrorKind.Generic, `data: URL decode failed: ${errMsg(e)}`);
-    }
+    return decoded;
 }
 
 /** Digest of the full data: URL. Keying by digest instead of the raw URL

@@ -1,8 +1,9 @@
 import type { FileKind } from '../../types';
 import { StepType, type Flow } from '../../flow';
 import { dirname, joinPaths } from '../../utils/path';
-import { hashString } from '../../utils/misc';
 
+const engine = import.meta.use('engine');
+const crypto = import.meta.use('crypto');
 const os = import.meta.use('os');
 
 type PayloadProtocol = 'data' | 'blob';
@@ -41,7 +42,8 @@ export function mimeToKind(mime: string): FileKind {
 }
 
 export function payloadCachePath(cacheDir: string, protocol: PayloadProtocol, spec: string, ext: string): string {
-    return joinPaths(cacheDir, protocol, hashString(spec) + ext);
+    const digest = crypto.hexEncode(crypto.sha256(engine.encodeString(spec)));
+    return joinPaths(cacheDir, protocol, digest + ext);
 }
 
 function fallbackCacheDir(protocol: PayloadProtocol): string {

@@ -251,6 +251,7 @@ export class ModuleResolver {
     get lockStore(): LockStore { return this.lock; }
     private readonly importIndex:  ImportMapIndex | null;
     private readonly aliasIndex:   PathAliasEntry[];
+    private readonly data: DataHandler;
     private readonly bun: BunHandler;
     private mainEntry = '';
     /** specPath → ModuleInfo — live resolution cache. */
@@ -278,7 +279,8 @@ export class ModuleResolver {
         this.lock.load();
 
         this.reg(new FileHandler(cfg, path => this.canonicalizeLocalNpmFile(path)));
-        this.reg(new DataHandler(cfg));
+        this.data = new DataHandler(cfg);
+        this.reg(this.data);
         this.reg(new BlobHandler(cfg));
         this.reg(new NpmHandler(cfg, (spec, parent, attr, onProgress) =>
             this.resolvePackageImportTarget(spec, parent, attr, onProgress),
@@ -780,11 +782,13 @@ export class ModuleResolver {
         if (cached) return cached;
         const hit = this.lock.getModule(specPath);
         if (hit) {
-            this.resolvedModules.set(this.moduleMetadataKey(hit.specPath), hit);
-            return hit;
+            const info = this.materializeDataSource(hit);
+            this.resolvedModules.set(this.moduleMetadataKey(info.specPath), info);
+            return info;
         }
         const proto = protoOf(specPath);
         const h = this.handlers.get(proto);
+        if (h === this.data) return runSync(this.data.resolve(specPath, ''));
         if (h) {
             // Pack/ctsview (and future handlers) may carry payload-view metadata
             // that cannot be recovered from the materialized path alone.
@@ -1084,15 +1088,15 @@ export class ModuleResolver {
         // request attributes. Keep that identity through canonicalization;
         // otherwise the view silently collapses back to its base module.
         const explicitModuleId = info.moduleId;
-        const canonical = this.toCanonicalInfo(info);
+        const canonical = this.materializeDataSource(this.toCanonicalInfo(info));
         // A persisted view already carries its authoritative payload kind and
         // identity. Re-applying request attributes here could manufacture a
         // second view id (or overwrite the frozen target), so only materialize
         // views for ordinary canonical resolutions.
         let resolved: ModuleInfo;
         if (explicitModuleId !== undefined) {
-            validateAttrType(canonical.fileKind, attr, canonical.specPath);
-            resolved = { ...canonical, moduleId: explicitModuleId };
+            validateAttrType(info.fileKind, attr, canonical.specPath);
+            resolved = { ...canonical, fileKind: info.fileKind, moduleId: explicitModuleId };
         } else {
             resolved = this.materializeRuntimeInfo(canonical, attr);
         }
@@ -1223,6 +1227,18 @@ export class ModuleResolver {
         if (!info.moduleId) return info;
         const { moduleId: _moduleId, ...canonical } = info;
         return canonical;
+    }
+
+    private materializeDataSource(info: ModuleInfo): ModuleInfo {
+        if (protoOf(info.specPath) !== 'data') return info;
+        // Data URL cache locations are regenerable from the already selected identity.
+        const source = runSync(this.data.resolve(info.specPath, ''));
+        if (source === info) return info;
+        return {
+            ...info,
+            localPath: source.localPath,
+            fileKind: info.moduleId === undefined ? source.fileKind : info.fileKind,
+        };
     }
 
     private materializeRuntimeInfo(info: ModuleInfo, attr?: Record<string, unknown>): ModuleInfo {
