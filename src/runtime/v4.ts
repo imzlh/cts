@@ -98,7 +98,7 @@ class LocationLoader implements SourceLoader {
         assertSupported(location);
         const existing = this.locations.get(location.specPath);
         if (existing && this.owner.graph.get(location.specPath)) return existing;
-        const frozen = Object.freeze({ ...location });
+        const frozen = Object.isFrozen(location) ? location : Object.freeze({ ...location });
         this.locations.set(frozen.specPath, frozen);
         return frozen;
     }
@@ -362,7 +362,7 @@ export class V4Runtime {
         assertSupported(location);
         const existing = this.locations.get(location.specPath);
         if (existing && this.graph.get(location.specPath)) return existing;
-        const frozen = Object.freeze({ ...location });
+        const frozen = Object.isFrozen(location) ? location : Object.freeze({ ...location });
         this.locations.set(frozen.specPath, frozen);
         return frozen;
     }

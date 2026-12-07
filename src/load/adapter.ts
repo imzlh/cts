@@ -144,7 +144,7 @@ function hookFormat(kind: PayloadKind, lang?: string): string {
 
 /** Bridges the legacy resolver/file cache to the v4 source-provider contract. */
 export class ResolverSourceLoader implements SourceLoader {
-    private readonly loadContexts = new Map<string, ModuleLoadContext>();
+    private readonly loadContexts = new WeakMap<SourceLocation, ModuleLoadContext>();
     private readonly locations = new Map<string, SourceLocation>();
     private readonly views = new Map<string, SourceLocation>();
 
@@ -326,14 +326,13 @@ export class ResolverSourceLoader implements SourceLoader {
                 ...(location.lang === undefined ? {} : { lang: location.lang }),
             });
         }
-        this.locations.set(location.specPath, location);
-        if (!this.loadContexts.has(location.specPath)) {
-            this.loadContexts.set(location.specPath, {
-                conditions: [...request.conditions],
-                importAttributes: { ...request.attributes },
-            });
-        }
-        return location;
+        const resolved = Object.freeze({ ...location });
+        this.locations.set(resolved.specPath, resolved);
+        this.loadContexts.set(resolved, {
+            conditions: [...request.conditions],
+            importAttributes: { ...request.attributes },
+        });
+        return resolved;
     }
 
     private loadBase(location: SourceLocation, missingSourceUrl?: string): SourceSnapshot {
@@ -360,7 +359,7 @@ export class ResolverSourceLoader implements SourceLoader {
 
     private loadWithHooks(location: SourceLocation): SourceSnapshot {
         const url = locationUrl(location);
-        const savedContext = this.loadContexts.get(location.specPath);
+        const savedContext = this.loadContexts.get(location);
         const context: ModuleLoadContext = {
             ...(savedContext?.conditions === undefined ? {} : { conditions: [...savedContext.conditions] }),
             ...(savedContext?.importAttributes === undefined ? {} : { importAttributes: { ...savedContext.importAttributes } }),
