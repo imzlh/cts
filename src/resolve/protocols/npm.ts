@@ -6,6 +6,7 @@ import { fileUrlToPath, hasLeadingSlashDrive, joinPaths, dirname, basename, norm
 import { readText, resolveFile, clearNegativeCache, ensureDir } from '../../utils/io';
 import { matchLatestVersion, latestVersion, latestRecordVersion, matchLatestRecordVersion, safeParse, fmtBytes, hashString, matchesIntegrity, hasSupportedIntegrity, isValidNpmPackageName, npmDepTarget, parseNpmAliasDep, errMsg, isDigitCode, hasSemverPrefix, isNpmUrlStoreVersion } from '../../utils/misc';
 import { readPkg, createCtx, resolveSubpath, resolveImports, getBinMap, resolvePackagePath, resolvePackageBinPath, isPackageSubpathBlockedByExports, isRootExportRuntimeless, packagePathNotExportedError, packageImportNotDefinedError, type ResolvedPath } from '../pkg';
+import { loadNpmConfig, npmAuthHeaders, type NpmConfig } from '../npm-config';
 import { collectDeclaredDeps } from '../dependencies';
 import { err, ErrorKind } from '../../errors';
 import { log } from '../../utils/log';
@@ -43,63 +44,6 @@ function symlinkDir(target: string, linkPath: string): void {
 function symlinkFile(target: string, linkPath: string): void {
     if (isWindows) fs.symlink(target, linkPath, 'file');
     else fs.symlink(target, linkPath);
-}
-
-function normalizeNpmrcValue(raw: string): string {
-    let value = raw.trim();
-    for (let i = 0; i < value.length; i++) {
-        const c = value.charCodeAt(i);
-        if ((c === 35 || c === 59) && i > 0 && value.charCodeAt(i - 1) <= 32) {
-            value = value.slice(0, i).trimEnd();
-            break;
-        }
-    }
-    const first = value.charCodeAt(0);
-    const last = value.charCodeAt(value.length - 1);
-    return value.length >= 2 && (first === 34 || first === 39) && last === first
-        ? value.slice(1, -1)
-        : value;
-}
-
-interface NpmConfig {
-    registry: string;
-    authToken?: string;
-    scopeRegistries: Record<string, string>;
-    scopeTokens: Record<string, string>;
-}
-
-function loadNpmConfig(projectDir: string): NpmConfig {
-    const cfg: NpmConfig = { registry: 'https://registry.npmjs.org', scopeRegistries: {}, scopeTokens: {} };
-    const parse = (txt: string, override: boolean) => {
-        for (const raw of txt.split('\n')) {
-            const line = raw.trim();
-            if (!line || line[0] === '#' || line[0] === ';') continue;
-            const eq = line.indexOf('='); if (eq === -1) continue;
-            const k = line.slice(0, eq).trim();
-            const v = normalizeNpmrcValue(line.slice(eq + 1));
-            if (k === 'registry' && (override || cfg.registry === 'https://registry.npmjs.org'))
-                cfg.registry = trimRegistry(v);
-            else if ((k === '_authToken' || k === 'authToken') && (override || !cfg.authToken))
-                cfg.authToken = v;
-            else if (k.startsWith('@') && k.endsWith(':registry'))
-                cfg.scopeRegistries[k.slice(0, -9)] ??= trimRegistry(v);
-            else if (k.includes(':_authToken') || k.includes(':authToken'))
-                cfg.scopeTokens[k] ??= v;
-        }
-    };
-    try {
-        const p = joinPaths(projectDir, '.npmrc');
-        if (fs.exists(p)) parse(readText(p), true);
-    } catch {}
-    try {
-        const p = joinPaths(toPosixPath(String(os.homeDir ?? '/root')), '.npmrc');
-        if (fs.exists(p)) parse(readText(p), false);
-    } catch {}
-    const registry = readEnv('NPM_CONFIG_REGISTRY');
-    if (registry) cfg.registry = trimRegistry(registry);
-    const token = readEnv('NPM_TOKEN') ?? readEnv('NODE_AUTH_TOKEN');
-    if (token) cfg.authToken = token;
-    return cfg;
 }
 
 interface ParsedNpmSpec { name: string; version: string; subpath: string }
@@ -435,59 +379,10 @@ function startsWithVersionish(value: string): boolean {
     return i > 0 && (i === value.length || value.charCodeAt(i) === 46);
 }
 
-function trimRegistry(value: string): string {
-    return value.endsWith('/') ? value.slice(0, -1) : value;
-}
-
 function packageScope(name: string): string | undefined {
     if (!name.startsWith('@')) return undefined;
     const slash = name.indexOf('/');
     return slash === -1 ? name : name.slice(0, slash);
-}
-
-/** Drop the scheme, keeping the nerf-dart `//host/path` form npm tokens key on. */
-function stripUrlScheme(u: string): string {
-    const i = u.indexOf('://');
-    return i === -1 ? u : u.slice(i + 1);
-}
-
-/** True when `target` is the base registry itself or a path beneath it. */
-function urlUnderBase(target: string, base: string): boolean {
-    let b = base.endsWith('/') ? base.slice(0, -1) : base;
-    if (!target.startsWith(b)) return false;
-    const rest = target.slice(b.length);
-    return rest === '' || rest.charCodeAt(0) === 47;
-}
-
-/**
- * Authorization header for a registry request — only when the URL targets a
- * configured registry host. Scoped/registry tokens (nerf-dart keys) win; the
- * default `authToken` applies solely to the configured default registry.
- * Tokens are never sent to arbitrary third-party hosts.
- */
-function npmAuthHeaders(url: string, cfg: NpmConfig): Record<string, string> {
-    const target = stripUrlScheme(url);
-    let token: string | undefined;
-    let longest = 0;
-    for (const key in cfg.scopeTokens) {
-        const suffix = key.endsWith(':_authToken') ? ':_authToken'
-            : key.endsWith(':authToken') ? ':authToken' : null;
-        if (!suffix) continue;
-        const ref = trimRegistry(key.slice(0, -suffix.length));
-        if (!ref.startsWith('//')) continue;
-        if (ref.length > longest && urlUnderBase(target, ref)) {
-            longest = ref.length;
-            token = cfg.scopeTokens[key];
-        }
-    }
-    if (token !== undefined) return { Authorization: `Bearer ${token}` };
-    if (cfg.authToken) {
-        const base = stripUrlScheme(trimRegistry(cfg.registry));
-        if (urlUnderBase(target, base)) {
-            return { Authorization: `Bearer ${cfg.authToken}` };
-        }
-    }
-    return {};
 }
 
 function isVirtualProjectNodeModules(norm: string): boolean {
