@@ -663,7 +663,7 @@ function hasShebang(bytes: Uint8Array): boolean {
 }
 
 /** Reject malformed source before decoding a transform fallback. */
-function rejectNonUtf8(bytes: Uint8Array, filename: string): void {
+export function rejectNonUtf8(bytes: Uint8Array, filename: string): void {
     const bad = firstInvalidUtf8(bytes);
     if (bad < 0) return;
     let line = 1;

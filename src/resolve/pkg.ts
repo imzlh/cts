@@ -1,5 +1,6 @@
 import { ModuleOperation, type FileKind, type PackageJson } from '../types';
 import { dirname, extname, joinPaths, normalizePath, isPathWithin, toPosixPath, safeParse, LRU, isValidNpmPackageName } from '../utils';
+import { clearResolveCache, isMissingFileError, resolveFile } from '../utils/io';
 import { err, ErrorKind, isResolutionMiss, setErrorCode } from '../errors';
 
 const fs = import.meta.use('fs');
@@ -14,14 +15,6 @@ const PACKAGE_SUBPATH_EXTS = ['.js', '.mjs', '.cjs', '.ts', '.tsx', '.jsx', '.js
 function invalidPackageConfig(packagePath: string, message: string): Error {
     return setErrorCode(err(ErrorKind.InvalidSpecifier,
         `Invalid package config ${packagePath}: ${message}`), 'ERR_INVALID_PACKAGE_CONFIG');
-}
-
-function isMissingPackageError(error: unknown): boolean {
-    if (error === null || (typeof error !== 'object' && typeof error !== 'function')) return false;
-    const code = Reflect.get(error, 'code');
-    if (code === 'ENOENT' || code === 'ENOTDIR' || code === -2 || code === -20) return true;
-    const errno = Reflect.get(error, 'errno');
-    return errno === -2 || errno === -20;
 }
 
 function packageFromText(text: string, packagePath: string): PackageJson {
@@ -59,7 +52,7 @@ export function readPkgFresh(dir: string): PackageJson | null {
     try {
         return packageFromText(engine.decodeString(fs.readFile(pkgPath)), pkgPath);
     } catch (error) {
-        if (isMissingPackageError(error)) return null;
+        if (isMissingFileError(error)) return null;
         throw error;
     }
 }
@@ -67,6 +60,7 @@ export function readPkgFresh(dir: string): PackageJson | null {
 export function clearPkgCache(): void {
     pkgCache.clear();
     exportsCache.clear();
+    clearResolveCache(readDirectoryMain);
 }
 
 /** npm: string `bin` → command is unscoped leaf (`@babel/parser` → `parser`). */
@@ -297,52 +291,25 @@ function externalImportTarget(ctx: ResolveCtx, target: string): ResolvedPath {
     return { path: target, externalSpecifier: true };
 }
 
-function tryPackageFile(base: string, exts: readonly string[]): string | null {
-    if (isRegularFile(base)) return base;
-    for (const ext of exts) {
-        const path = base + ext;
-        if (isRegularFile(path)) return path;
-    }
-    return null;
-}
-
-function tryPackageIndex(dir: string, exts: readonly string[]): string | null {
-    const base = joinPaths(dir, 'index');
-    for (const ext of exts) {
-        const path = base + ext;
-        if (isRegularFile(path)) return path;
-    }
-    return null;
-}
-
 function isRegularFile(path: string): boolean {
     try {
         return fs.stat(path).isFile;
     } catch (error) {
-        if (!isMissingPackageError(error)) throw error;
+        if (!isMissingFileError(error)) throw error;
         return false;
     }
 }
 
-export function resolvePackagePath(base: string, exts: readonly string[] = PACKAGE_SUBPATH_EXTS): string {
-    const file = tryPackageFile(base, exts);
-    if (file) return file;
+function readDirectoryMain(base: string): string | null {
     const pkg = readPkg(base);
     if (typeof pkg?.main === 'string' && pkg.main) {
-        const main = packageLocalPath({ pkgDir: base, pkg }, pkg.main);
-        if (main) {
-            // A main target probes files and its index, never another manifest.
-            const target = tryPackageFile(main, exts) ?? tryPackageIndex(main, exts);
-            if (target) return target;
-        }
+        return packageLocalPath({ pkgDir: base, pkg }, pkg.main);
     }
-    const index = tryPackageIndex(base, exts);
-    if (index) return index;
-    for (const ext of exts) {
-        const index = tryPackageIndex(base + ext, exts);
-        if (index) return index;
-    }
-    throw err(ErrorKind.FileNotFound, `Cannot resolve: ${base}`);
+    return null;
+}
+
+export function resolvePackagePath(base: string, exts: readonly string[] = PACKAGE_SUBPATH_EXTS): string {
+    return resolveFile(base, exts, readDirectoryMain);
 }
 
 function resolveTargetOutcome(

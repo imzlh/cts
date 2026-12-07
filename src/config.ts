@@ -363,6 +363,7 @@ export function createConfig(userConfig: Partial<ConfigOptions> = {}, argv: stri
     // Freeze cache ownership at runtime construction. Relative cache paths must
     // not drift if a worker or embedder changes cwd after setup/resolution.
     cfg.cacheDir = resolvePath(toPosixPath(cfg.cacheDir));
+    cfg.npmConfigDir = resolvePath(toPosixPath(cfg.npmConfigDir ?? '.'));
     verifyCacheDir(cfg.cacheDir);
 
     // Apply tier defaults unless explicitly overridden by CLI or env.

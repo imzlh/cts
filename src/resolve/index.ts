@@ -1,7 +1,7 @@
 import { MODULE_CONDITIONS_ATTRIBUTE, ModuleOperation, requestOperation, effectiveConditions, moduleRef, moduleViewRef, type RuntimeConfig, type ModuleInfo, type NodeBuiltinResolver, type LifecycleScriptEntry } from '../types';
 import type { ProtocolHandler } from './protocols/base';
 import type { Flow, ProgressCallback } from '../flow';
-import { err, ErrorKind } from '../errors';
+import { err, ErrorKind, isResolutionMiss } from '../errors';
 import { FileHandler } from './protocols/file';
 import { HttpHandler }  from './protocols/http';
 import { JsrHandler }   from './protocols/jsr';
@@ -15,9 +15,9 @@ import { PackHandler } from './protocols/pack';
 import { LockStore }    from '../lock';
 import { isBuiltinSpecifier } from './builtins';
 import { runAsync, runSync } from '../flow';
-import { fileUrlToPath, normalizePath, joinPaths, isAbsolute, dirname, resolvePath, isRelative, canonicalizePath, resolveFile, clearNegativeCache, assert, LRU, log, schemeId, toFileUrl } from '../utils';
+import { fileUrlToPath, normalizePath, joinPaths, isAbsolute, dirname, resolvePath, isRelative, canonicalizePath, FILE_EXTENSIONS, clearNegativeCache, assert, LRU, log, schemeId, toFileUrl } from '../utils';
 import { getActiveFileStore, setActiveFileStore, type VirtualFileStore } from '../utils/memfs';
-import { clearPkgCache } from './pkg';
+import { clearPkgCache, resolvePackagePath } from './pkg';
 import { guessFileKind, applyAttrType, validateAttrType } from './protocols/base';
 
 const engine = import.meta.use('engine');
@@ -43,8 +43,9 @@ function isBunInternalSpecifier(spec: string): boolean {
 function resolveLocalFilePath(path: string): string {
     let resolutionError: unknown;
     try {
-        return resolveFile(path);
+        return resolvePackagePath(path, FILE_EXTENSIONS);
     } catch (error) {
+        if (!isResolutionMiss(error)) throw error;
         resolutionError = error;
     }
 
@@ -70,8 +71,10 @@ function resolveLocalFilePath(path: string): string {
         for (const fallback of fallbacks) {
             const alternate = path.slice(0, extensionStart) + fallback;
             try {
-                return resolveFile(alternate);
-            } catch {}
+                return resolvePackagePath(alternate, FILE_EXTENSIONS);
+            } catch (error) {
+                if (!isResolutionMiss(error)) throw error;
+            }
         }
     }
     throw resolutionError;
@@ -109,6 +112,7 @@ function resolveLocalFile(path: string): string {
     try {
         return resolveLocalFilePath(path);
     } catch (e) {
+        if (!isResolutionMiss(e)) throw e;
         if (path.indexOf('%') === -1) throw e;
         let decoded: string;
         try {
@@ -119,7 +123,8 @@ function resolveLocalFile(path: string): string {
         if (decoded === path) throw e;
         try {
             return resolveLocalFilePath(decoded);
-        } catch {
+        } catch (error) {
+            if (!isResolutionMiss(error)) throw error;
             throw e;
         }
     }
@@ -1052,8 +1057,9 @@ export class ModuleResolver {
         let lastError: unknown;
         for (const aliased of candidates) {
             try {
-                return { aliased, localPath: resolveFile(normalizePath(aliased)) };
+                return { aliased, localPath: resolveLocalFilePath(normalizePath(aliased)) };
             } catch (e) {
+                if (!isResolutionMiss(e)) throw e;
                 lastError = e;
             }
         }

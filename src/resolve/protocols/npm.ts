@@ -68,7 +68,7 @@ interface NpmConfig {
     scopeTokens: Record<string, string>;
 }
 
-function loadNpmConfig(): NpmConfig {
+function loadNpmConfig(projectDir: string): NpmConfig {
     const cfg: NpmConfig = { registry: 'https://registry.npmjs.org', scopeRegistries: {}, scopeTokens: {} };
     const parse = (txt: string, override: boolean) => {
         for (const raw of txt.split('\n')) {
@@ -88,7 +88,7 @@ function loadNpmConfig(): NpmConfig {
         }
     };
     try {
-        const p = joinPaths(cwd(), '.npmrc');
+        const p = joinPaths(projectDir, '.npmrc');
         if (fs.exists(p)) parse(readText(p), true);
     } catch {}
     try {
@@ -518,6 +518,7 @@ type PackageImportResolver = (
 export class NpmHandler implements ProtocolHandler {
     readonly protocols = ['npm'];
     private readonly cacheDir: string;
+    private readonly npmConfigDir: string;
     private npmCfg: NpmConfig | null = null;
     private readonly verCache = new Map<string, string>();
     /** Cache findLocal results per package name + lookup origin. */
@@ -572,6 +573,7 @@ export class NpmHandler implements ProtocolHandler {
         private readonly parentLocalPath?: (parent: string) => string | undefined,
     ) {
         this.cacheDir = joinPaths(cfg.cacheDir, 'npm');
+        this.npmConfigDir = cfg.npmConfigDir;
     }
 
     clearCache(): void {
@@ -1335,7 +1337,7 @@ export class NpmHandler implements ProtocolHandler {
     }
 
     private getNpmCfg(): NpmConfig {
-        return (this.npmCfg ??= loadNpmConfig());
+        return (this.npmCfg ??= loadNpmConfig(this.npmConfigDir));
     }
 
     /**

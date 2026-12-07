@@ -166,6 +166,7 @@ export interface LifecycleScriptEntry {
 
 export interface ConfigOptions {
     cacheDir?:      string;
+    npmConfigDir?:  string;
     enableHttp?:    boolean;
     enableJsr?:     boolean;
     enableNode?:    boolean;
@@ -204,6 +205,7 @@ export interface ConfigOptions {
 export interface RuntimeConfig extends ConfigOptions {
     // Always set by createConfig() (see config.ts DEFAULTS)
     cacheDir:       string;
+    npmConfigDir:   string;
     enableHttp:     boolean;
     enableJsr:      boolean;
     enableNode:     boolean;

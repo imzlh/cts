@@ -1,6 +1,6 @@
 import { dirname, isAbsolute, joinPaths } from './path';
 import { LRU } from './lru';
-import { err, ErrorKind } from '../errors';
+import { err, ErrorKind, isResolutionMiss } from '../errors';
 import { getMemoryFile } from './memfs';
 import { isWindows } from './platform';
 import { yieldEventLoop } from './yield';
@@ -93,28 +93,36 @@ export async function ensureDirAsync(dir: string): Promise<void> {
 
 // resolveFile — LRU(2048); try/stat candidates; dirs recurse index.
 
-const EXTS = ['.ts', '.tsx', '.js', '.jsx', '.mjs', '.cjs', '.json', '.node', '.wasm'];
+export const FILE_EXTENSIONS = ['.ts', '.tsx', '.js', '.jsx', '.mjs', '.cjs', '.json', '.node', '.wasm'];
 const cache = new LRU<string, string>(2048);
 // Bounded so a long session cannot grow it without limit.
 const negCache = new LRU<string, boolean>(4096);
 const resolveNegCache = new LRU<string, boolean>(4096);
+type DirectoryMain = (directory: string) => string | null;
+const directoryMainIds = new WeakMap<DirectoryMain, number>();
+let nextDirectoryMainId = 1;
 
-function resolveCacheKey(base: string, exts: readonly string[]): string {
-    return `${base}\0${exts.join('\0')}`;
+function resolveCacheKey(base: string, exts: readonly string[], directoryMain?: DirectoryMain): string {
+    let strategy = 0;
+    if (directoryMain) {
+        strategy = directoryMainIds.get(directoryMain) ?? nextDirectoryMainId++;
+        directoryMainIds.set(directoryMain, strategy);
+    }
+    return `${base}\0${exts.join('\0')}\0${strategy}`;
 }
 
-export function resolveFile(base: string, exts = EXTS): string {
-    const key = resolveCacheKey(base, exts);
+export function resolveFile(base: string, exts: readonly string[] = FILE_EXTENSIONS, directoryMain?: DirectoryMain): string {
+    const key = resolveCacheKey(base, exts, directoryMain);
     const hit = cache.get(key);
     if (hit) return hit;
     if (resolveNegCache.has(key)) throw err(ErrorKind.FileNotFound, `Cannot resolve: ${base}`);
     try {
-        const found = _resolve(base, exts);
+        const found = _resolve(base, exts, directoryMain);
         cache.set(key, found);
-        if (found !== base) cache.set(resolveCacheKey(found, exts), found); // identity shortcut
+        if (found !== base) cache.set(resolveCacheKey(found, exts, directoryMain), found); // identity shortcut
         return found;
     } catch (error) {
-        resolveNegCache.set(key, true);
+        if (isResolutionMiss(error)) resolveNegCache.set(key, true);
         throw error;
     }
 }
@@ -127,56 +135,82 @@ export function clearNegativeCache(): void {
     resolveNegCache.clear();
 }
 
-function tryIndex(base: string, exts: string[]): string | null {
+export function isMissingFileError(error: unknown): boolean {
+    if (error === null || (typeof error !== 'object' && typeof error !== 'function')) return false;
+    const code = Reflect.get(error, 'code');
+    if (code === 'ENOENT' || code === 'ENOTDIR' || code === -2 || code === -20) return true;
+    const errno = Reflect.get(error, 'errno');
+    return errno === -2 || errno === -20;
+}
+
+function tryIndex(base: string, exts: readonly string[]): string | null {
     for (const e of exts) {
         const p = base + e;
         if (negCache.has(p)) continue;
         try {
             if (fs.stat(p).isFile) return p;
-        } catch { markMissing(p); }
+        } catch (error) {
+            if (!isMissingFileError(error)) throw error;
+            markMissing(p);
+        }
     }
     return null;
 }
 
 /** Single stat, classified. Directories are never added to negCache. */
-function statKind(p: string): 'file' | 'dir' | 'missing' {
-    if (negCache.has(p)) return 'missing';
+enum PathKind { Missing, File, Directory }
+
+function statKind(p: string): PathKind {
+    if (negCache.has(p)) return PathKind.Missing;
     try {
         const st = fs.stat(p);
-        if (st.isFile) return 'file';
-        if (st.isDirectory) return 'dir';
-        return 'missing';
-    } catch {
+        if (st.isFile) return PathKind.File;
+        if (st.isDirectory) return PathKind.Directory;
+        return PathKind.Missing;
+    } catch (error) {
+        if (!isMissingFileError(error)) throw error;
         markMissing(p);
-        return 'missing';
+        return PathKind.Missing;
     }
 }
 
-function _resolve(base: string, exts: string[]): string {
+function _resolve(base: string, exts: readonly string[], directoryMain?: DirectoryMain): string {
     // Node LOAD_AS_FILE runs to completion before LOAD_AS_DIRECTORY, so a real
     // file must beat a same-named directory's index: with both `x.js` and
     // `x/index.js` on disk, `require('./x')` is `x.js`. Probing the directory
     // first (the previous behaviour) silently returned the wrong module.
     const dirCandidates: string[] = [];
     const baseKind = statKind(base);
-    if (baseKind === 'file') return base;
-    if (baseKind === 'dir') dirCandidates.push(base);
+    if (baseKind === PathKind.File) return base;
+    if (baseKind === PathKind.Directory) dirCandidates.push(base);
     for (const e of exts) {
         const p = base + e;
         const kind = statKind(p);
-        if (kind === 'file') return p;
-        if (kind === 'dir') dirCandidates.push(p);
+        if (kind === PathKind.File) return p;
+        if (kind === PathKind.Directory) dirCandidates.push(p);
     }
-    // Node LOAD_AS_DIRECTORY: index.<ext> (always the full extension list).
+    if (baseKind === PathKind.Directory && directoryMain) {
+        const main = directoryMain(base);
+        if (main) {
+            if (statKind(main) === PathKind.File) return main;
+            const target = tryIndex(main, exts) ?? tryIndex(joinPaths(main, 'index'), exts);
+            if (target) return target;
+        }
+    }
+    const indexExtensions = directoryMain ? exts : FILE_EXTENSIONS;
     for (const dir of dirCandidates) {
-        const idx = tryIndex(joinPaths(dir, 'index'), EXTS);
+        const idx = tryIndex(joinPaths(dir, 'index'), indexExtensions);
         if (idx) return idx;
     }
-    markMissing(base);
     throw err(ErrorKind.FileNotFound, `Cannot resolve: ${base}`);
 }
 
-export function clearResolveCache(): void {
+export function clearResolveCache(directoryMain?: DirectoryMain): void {
+    if (directoryMain) {
+        directoryMainIds.delete(directoryMain);
+        clearNegativeCache();
+        return;
+    }
     cache.clear();
     negCache.clear();
     resolveNegCache.clear();
