@@ -1,5 +1,6 @@
 import { ModuleOperation } from '../types';
 import { PayloadKind } from '../model/module';
+import { isBuiltinSpecifier } from '../resolve/builtins';
 import { errMsg, isRecord } from '../utils/misc';
 
 const engine = import.meta.use('engine');
@@ -580,7 +581,7 @@ function validateManifest(value: unknown, blobLength: number, requireDigests: bo
                 }
             }
             if (rawEdge.target.includes('\\') || (!Object.prototype.hasOwnProperty.call(modules, rawEdge.target) &&
-                !(rawEdge.target.startsWith('node:') && rawEdge.target.length > 5) && rawEdge.target !== 'bun' &&
+                !(rawEdge.target.startsWith('node:') && isBuiltinSpecifier(rawEdge.target)) && rawEdge.target !== 'bun' &&
                 !(rawEdge.target.startsWith('bun:') && rawEdge.target.length > 4))) {
                 throw new Error(`Invalid .jspack file: edge target is not packed from "${parent}"`);
             }

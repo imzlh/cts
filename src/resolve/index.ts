@@ -913,11 +913,11 @@ export class ModuleResolver {
     private resolvePackTarget(spec: string, parent: string, attr?: Record<string, unknown>): ModuleInfo {
         const handler = this.packHandler();
         const target = handler.resolveEdge(spec, parent, attr).target;
-        if (target.startsWith('node:') || isBunSpecifier(target)) {
-            return this.dispatch(target, parent, attr);
-        }
         const info = handler.getModuleInfo(target);
         if (info) return info;
+        if ((target.startsWith('node:') && isBuiltinSpecifier(target)) || isBunSpecifier(target)) {
+            return this.dispatch(target, parent, attr);
+        }
         throw err(ErrorKind.ModuleNotFound,
             `Pack manifest is missing recorded target "${target}" for "${spec}" from "${parent}"`);
     }
@@ -930,11 +930,11 @@ export class ModuleResolver {
     ): Promise<ModuleInfo> {
         const handler = this.packHandler();
         const target = handler.resolveEdge(spec, parent, attr).target;
-        if (target.startsWith('node:') || isBunSpecifier(target)) {
-            return await this.dispatchAsync(target, parent, attr, onProgress);
-        }
         const info = handler.getModuleInfo(target);
         if (info) return info;
+        if ((target.startsWith('node:') && isBuiltinSpecifier(target)) || isBunSpecifier(target)) {
+            return await this.dispatchAsync(target, parent, attr, onProgress);
+        }
         throw err(ErrorKind.ModuleNotFound,
             `Pack manifest is missing recorded target "${target}" for "${spec}" from "${parent}"`);
     }

@@ -88,7 +88,9 @@ unknown edge and causes packing to fail closed; it must never be represented
 by an empty or fabricated specifier. At runtime a missing, ambiguous, or
 malformed edge is an error. Pack resolution never falls through to the host
 filesystem, npm, network protocols, or newly registered loader extensions.
-Only runtime-provided `node:` and `bun:` targets may remain outside `modules`.
+Only public Node builtins and runtime-provided `bun:` targets may remain outside
+`modules`. Private Node implementation paths and traversal paths are rejected
+when encoding, decoding, or resolving a recorded edge.
 
 ## Validation and integrity
 
