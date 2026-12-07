@@ -466,16 +466,20 @@ function urlUnderBase(target: string, base: string): boolean {
  */
 function npmAuthHeaders(url: string, cfg: NpmConfig): Record<string, string> {
     const target = stripUrlScheme(url);
+    let token: string | undefined;
+    let longest = 0;
     for (const key in cfg.scopeTokens) {
         const suffix = key.endsWith(':_authToken') ? ':_authToken'
             : key.endsWith(':authToken') ? ':authToken' : null;
         if (!suffix) continue;
-        const ref = key.slice(0, -suffix.length);
+        const ref = trimRegistry(key.slice(0, -suffix.length));
         if (!ref.startsWith('//')) continue;
-        if (urlUnderBase(target, ref)) {
-            return { Authorization: `Bearer ${cfg.scopeTokens[key]}` };
+        if (ref.length > longest && urlUnderBase(target, ref)) {
+            longest = ref.length;
+            token = cfg.scopeTokens[key];
         }
     }
+    if (token !== undefined) return { Authorization: `Bearer ${token}` };
     if (cfg.authToken) {
         const base = stripUrlScheme(trimRegistry(cfg.registry));
         if (urlUnderBase(target, base)) {
