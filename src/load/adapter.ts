@@ -132,13 +132,13 @@ function payloadHint(format: string | null | undefined): PayloadKind | undefined
     }
 }
 
-function hookFormat(kind: PayloadKind): string {
+function hookFormat(kind: PayloadKind, lang?: string): string {
     switch (kind) {
         case PayloadKind.Json: return 'json';
         case PayloadKind.Wasm: return 'wasm';
         case PayloadKind.Text: return 'text';
         case PayloadKind.Bytes: return 'bytes';
-        default: return 'module';
+        default: return lang === 'ts' ? 'module-typescript' : 'module';
     }
 }
 
@@ -364,7 +364,7 @@ export class ResolverSourceLoader implements SourceLoader {
         const context: ModuleLoadContext = {
             ...(savedContext?.conditions === undefined ? {} : { conditions: [...savedContext.conditions] }),
             ...(savedContext?.importAttributes === undefined ? {} : { importAttributes: { ...savedContext.importAttributes } }),
-            format: hookFormat(location.payloadKind),
+            format: hookFormat(location.payloadKind, location.lang),
         };
         let terminalSnapshot: SourceSnapshot | undefined;
         const result = runModuleLoadHooks(url, context, (nextUrl, nextContext) => {
@@ -376,7 +376,12 @@ export class ResolverSourceLoader implements SourceLoader {
             const snapshot = nextUrl === url
                 ? terminalSnapshot ??= this.loadBase(target, url)
                 : this.loadBase(target);
-            return { format: hookFormat(target.payloadKind), source: snapshot.source, shortCircuit: true };
+            const format = nextContext.format ?? hookFormat(target.payloadKind, snapshot.descriptor.lang ?? target.lang);
+            const kind = payloadHint(format);
+            if (kind !== undefined && kind !== target.payloadKind) {
+                throw new TypeError(`Module load hook cannot change the resolved payload kind for '${nextUrl}'`);
+            }
+            return { format, source: snapshot.source, shortCircuit: true };
         });
         if (result === null || typeof result !== 'object' || typeof Reflect.get(result, 'then') === 'function') {
             throw new TypeError(`Module load hook must return source for '${url}'`);
