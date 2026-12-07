@@ -226,13 +226,12 @@ export class LoaderExtensions {
         const scheme = schemeOf(location.specPath);
         if (scheme !== null && PACK_SCHEMES.has(scheme)) return fallback(input);
         const transforms = [...this.transforms];
-        let index = transforms.length - 1;
-        const dispatch = (current: TransformInput): TransformInput => {
+        const dispatch = (current: TransformInput, index: number): TransformInput => {
             if (index < 0) return fallback(current);
-            const { hook } = transforms[index--]!;
-            return hook(current, location, next => dispatch(next ?? current));
+            const { hook } = transforms[index]!;
+            return hook(current, location, next => dispatch(next ?? current, index - 1));
         };
-        return dispatch(input);
+        return dispatch(input, transforms.length - 1);
     }
 
     dispose(): void {

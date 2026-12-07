@@ -188,6 +188,7 @@ Deno.test('cts transformers preserve registration ownership and dispatch snapsho
     const extensions = new LoaderExtensions();
     let changed = false;
     extensions.registerTransformer((input, location, next) => {
+        const first = appendFirst(input, location, next);
         if (!changed) {
             changed = true;
             second.dispose();
@@ -195,13 +196,14 @@ Deno.test('cts transformers preserve registration ownership and dispatch snapsho
         } else {
             extensions.dispose();
         }
-        return appendFirst(input, location, next);
+        const retry = appendFirst({ ...input, source: `${input.source}retry:` }, location, next);
+        return { ...input, source: `${first.source}|${retry.source}` };
     });
     const second = extensions.registerTransformer(append('B'));
     extensions.registerTransformer(append('C'));
     try {
-        strictEqual(transform(extensions), 'ABC');
-        strictEqual(transform(extensions), 'ACD');
+        strictEqual(transform(extensions), 'ABC|retry:ABC');
+        strictEqual(transform(extensions), 'ACD|retry:ACD');
         throws(() => transform(extensions), { code: ExtensionErrorCode.Closed });
     } finally {
         extensions.dispose();
