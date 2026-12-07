@@ -911,12 +911,12 @@ export class NpmHandler implements ProtocolHandler {
 
         /* Root parent: resolve relative from pkg.dir, not main entry dir. */
         let baseDir: string;
+        let parentLocal: string | null = null;
         if (!subpath || subpath === '.' || subpath === './') {
             baseDir = pkg.dir;
         } else {
             // Node never applies "exports" to a package's own internal relative imports,
             // so the parent's path is just its subpath. Trust it when it is a real file.
-            let parentLocal: string | null = null;
             const direct = normalizePath(joinPaths(pkg.dir, subpath));
             try {
                 if (fs.stat(direct).isFile) parentLocal = direct;
@@ -932,8 +932,15 @@ export class NpmHandler implements ProtocolHandler {
         }
 
         const targetLocal = normalizePath(joinPaths(baseDir, spec));
-        const resolvedLocal = resolveFile(targetLocal);
-        if (!resolvedLocal) throw err(ErrorKind.FileNotFound, `Cannot resolve "${spec}" from "${parent}": file not found at ${targetLocal}`);
+        let resolvedLocal: string;
+        try {
+            resolvedLocal = resolveFile(targetLocal);
+        } catch (error) {
+            if (error instanceof Error && error.kind === ErrorKind.FileNotFound) {
+                error.message = `Cannot resolve "${spec}" from "${parent}"${parentLocal ? ` (${parentLocal})` : ''}: ${error.message}`;
+            }
+            throw error;
+        }
         return this.toPackageModuleInfo(name, pkg.resolvedVer, pkg.dir, {
             path: resolvedLocal,
         });

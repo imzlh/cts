@@ -954,7 +954,15 @@ export class ModuleResolver {
         base = dirname(base);
         const specParts = splitLocalSpecifier(spec);
         const joined = joinPaths(base, specParts.path);
-        const localPath = resolveLocalFile(normalizePath(joined));
+        let localPath: string;
+        try {
+            localPath = resolveLocalFile(normalizePath(joined));
+        } catch (error) {
+            if (error instanceof Error && error.kind === ErrorKind.FileNotFound) {
+                error.message = `Cannot resolve "${spec}" from "${parent}": ${error.message}`;
+            }
+            throw error;
+        }
         const specPath = toFileUrl(localPath) + specParts.suffix;
         const localNpm = this.canonicalizeLocalNpmFile(localPath);
         if (localNpm && !specParts.suffix) return localNpm;
