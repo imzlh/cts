@@ -290,7 +290,7 @@ export class LockStore {
                     this.db = null;
                     if (!this.recoveredInvalidLock) {
                         this.recoveredInvalidLock = true;
-                        this.backupInvalidLock();
+                        if (!this.backupInvalidLock()) return;
                         this.load();
                         return;
                     }
@@ -311,7 +311,7 @@ export class LockStore {
             this.db = null;
             if (!this.readOnly && !this.recoveredInvalidLock && isCorruptLock(e)) {
                 this.recoveredInvalidLock = true;
-                this.backupInvalidLock();
+                if (!this.backupInvalidLock()) return;
                 this.load();
                 return;
             }
@@ -323,15 +323,17 @@ export class LockStore {
         log.debug('lock', () => `opened ${this.dbPath}`);
     }
 
-    private backupInvalidLock(): void {
+    private backupInvalidLock(): boolean {
         const bak = `${this.dbPath}.bak`;
-        unlinkIfExists(bak);
         try {
-            if (fs.exists(this.dbPath)) fs.rename(this.dbPath, bak);
-        } catch {
-            unlinkIfExists(this.dbPath);
+            fs.rename(this.dbPath, bak);
+        } catch (error) {
+            this.loadError = new Error(`Cannot back up lock at ${this.dbPath} to ${bak}: ${errMsg(error)}`, { cause: error });
+            log.warn('lock', this.loadError.message);
+            return false;
         }
         this.cleanupSidecars();
+        return true;
     }
 
     private readSchemaVersion(db: CModuleSQLite3.Sqlite3Handle): number {
