@@ -1,4 +1,4 @@
-import { createConfig, loadConfigFile, parseSize } from './src/config';
+import { createConfig, findProjectRoot, loadConfigFile, parseSize } from './src/config';
 import { err, ErrorKind, fatal, formatError } from './src/errors';
 import { installEventReceiver, PRIORITY_FALLBACK } from './src/runtime/event-mux';
 import { resources } from './src/runtime/resources';
@@ -115,7 +115,12 @@ async function run(invocation: Invocation): Promise<void> {
         throw err(ErrorKind.InvalidSpecifier, `cts ${action} requires ${action === 'eval' ? 'code' : 'an entry'}; use cts --help`);
     }
     const entry = action === 'eval' ? joinPaths(cwd(), '<eval>.ts') : entryPath(input);
-    const config = createConfig({ ...loadConfigFile(entryDirectory(entry)), ...invocation.config });
+    const directory = entryDirectory(entry);
+    const config = createConfig({
+        ...loadConfigFile(directory),
+        npmConfigDir: findProjectRoot(directory) ?? directory,
+        ...invocation.config,
+    });
     const loader = createStandaloneLoader(config);
     const stopEvents = installEventReceiver('cts-standalone', (name, data, context) => {
         if (name === engine.EventType.EXIT) {

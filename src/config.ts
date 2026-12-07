@@ -376,6 +376,18 @@ export function createConfig(userConfig: Partial<ConfigOptions> = {}, argv: stri
     return cfg;
 }
 
+export function findProjectRoot(start: string): string | undefined {
+    let directory = resolvePath(toPosixPath(start));
+    for (;;) {
+        for (const name of ['deno.json', 'deno.jsonc', 'package.json']) {
+            if (fs.exists(joinPaths(directory, name))) return directory;
+        }
+        const parent = dirname(directory);
+        if (parent === directory) return undefined;
+        directory = parent;
+    }
+}
+
 export function loadConfigFile(dir: string): Partial<ConfigOptions> {
     const cfg: Partial<ConfigOptions> = {};
     const dirs: string[] = [dir];
