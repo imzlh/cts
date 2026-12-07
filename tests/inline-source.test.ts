@@ -1,9 +1,10 @@
 import { deepStrictEqual, rejects, strictEqual, throws } from 'node:assert';
-import { ExtensionErrorCode, LoaderExtensions } from '../src/extensions/registry.ts';
+import { ExtensionErrorCode, LoaderExtensions, sourceRequest } from '../src/extensions/registry.ts';
 import { SourceCacheMode, type SourceLoader, type SourceLocation, type TransformHook } from '../src/load/providers.ts';
 import { PayloadKind } from '../src/model/module.ts';
 import { V4Runtime } from '../src/runtime/v4.ts';
 import type { ArtifactCache, CompiledArtifact } from '../src/source/artifact.ts';
+import { ModuleOperation } from '../src/types.ts';
 
 const engine = import.meta.use('engine');
 
@@ -121,6 +122,39 @@ Deno.test('cts inline registration keeps identity reserved until each disposer r
         unregisterReplacement();
     } finally {
         runtime.dispose();
+    }
+});
+
+Deno.test('cts protocol registrations retain provider instances and method snapshots', async () => {
+    const location: SourceLocation = { specPath: 'provider:entry', payloadKind: PayloadKind.JavaScript };
+    const request = sourceRequest(location.specPath, 'provider:parent', ModuleOperation.StaticImport);
+    class Provider {
+        #location = location;
+        #snapshot = {
+            source: 'export const value = 42;',
+            descriptor: { payloadKind: PayloadKind.JavaScript, sourceDigest: 'provider-source' },
+            cacheMode: SourceCacheMode.Runtime,
+        };
+        resolve() { return this.#location; }
+        async resolveAsync() { await Promise.resolve(); return this.#location; }
+        load() { return this.#snapshot; }
+        async loadAsync() { await Promise.resolve(); return this.#snapshot; }
+    }
+    const provider = new Provider();
+    const extensions = new LoaderExtensions();
+    const registration = extensions.registerProtocol('provider', provider);
+    const unexpected = (): never => { throw new Error('Protocol registration lost its provider'); };
+    Object.assign(provider, { resolve: unexpected, resolveAsync: unexpected, load: unexpected, loadAsync: unexpected });
+    try {
+        strictEqual(extensions.resolve(request, unexpected).specPath, location.specPath);
+        strictEqual((await extensions.resolveAsync(request, unexpected)).specPath, location.specPath);
+        strictEqual(extensions.loadSync(location, unexpected).source, 'export const value = 42;');
+        strictEqual((await extensions.load(location, unexpected)).source, 'export const value = 42;');
+        registration.dispose();
+        strictEqual(extensions.resolve(request, () => location), location);
+        registration.dispose();
+    } finally {
+        extensions.dispose();
     }
 });
 

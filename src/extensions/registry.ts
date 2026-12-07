@@ -117,11 +117,12 @@ export class LoaderExtensions {
         if (this.protocols.has(scheme)) {
             throw new ExtensionError(ExtensionErrorCode.DuplicateScheme, `Protocol "${scheme}:" is already registered`);
         }
+        const { resolve, resolveAsync, load, loadAsync } = extension;
         const value: LoaderExtension = Object.freeze({
-            ...(extension.resolve === undefined ? {} : { resolve: extension.resolve }),
-            ...(extension.resolveAsync === undefined ? {} : { resolveAsync: extension.resolveAsync }),
-            ...(extension.load === undefined ? {} : { load: extension.load }),
-            ...(extension.loadAsync === undefined ? {} : { loadAsync: extension.loadAsync }),
+            resolve: resolve?.bind(extension),
+            resolveAsync: resolveAsync?.bind(extension),
+            load: load?.bind(extension),
+            loadAsync: loadAsync?.bind(extension),
         });
         if (!value.resolve && !value.resolveAsync) {
             throw new TypeError(`Protocol "${scheme}:" must provide a resolver`);
