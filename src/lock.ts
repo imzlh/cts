@@ -1,5 +1,5 @@
 import { ModuleOperation, freezeImportRequest, type ImportRequest, type ModuleInfo, type FileKind, type ResolvedImportEdge, type ResolvedImportEdgeKey, type ResolvedImportEdgeQuery } from './types';
-import { joinPaths, dirname, resolvePath, toPosixPath, ensureDir, errMsg, log, getMemoryTier } from './utils';
+import { joinPaths, dirname, resolvePath, toPosixPath, ensureDir, errMsg, isRecord, log, getMemoryTier } from './utils';
 
 const sqlite3 = import.meta.use('sqlite3');
 const fs = import.meta.use('fs');
@@ -124,6 +124,12 @@ function closeDbQuietly(db: CModuleSQLite3.Sqlite3Handle): void {
     try {
         db.close();
     } catch {}
+}
+
+function isCorruptLock(error: unknown): boolean {
+    if (!isRecord(error) || typeof error.errno !== 'number') return false;
+    const code = error.errno & 0xff;
+    return code === 11 || code === 26; // SQLITE_CORRUPT / SQLITE_NOTADB
 }
 
 const SCHEMA = `
@@ -253,13 +259,13 @@ export class LockStore {
             try {
                 ensureDir(dirname(this.dbPath));
             } catch {}
-            this.cleanupSidecars();
         }
 
         try {
             if (this.readOnly) {
                 if (fs.exists(this.dbPath)) {
                     this.db = sqlite3.open(this.dbPath, sqlite3.O_READONLY);
+                    this.db.busyTimeout(3000);
                     const schemaVersion = this.readSchemaVersion(this.db);
                     if (schemaVersion !== LOCK_SCHEMA_VERSION) {
                         const lockDir = resolvePath(dirname(this.dbPath));
@@ -274,10 +280,10 @@ export class LockStore {
                     return;
                 }
                 this.db = sqlite3.open('', sqlite3.O_CREATE | sqlite3.O_READWRITE | sqlite3.O_MEMORY);
-                this.markOpen();
             } else {
                 const existed = fs.exists(this.dbPath);
                 this.db = sqlite3.open(this.dbPath, sqlite3.O_CREATE | sqlite3.O_READWRITE);
+                this.db.busyTimeout(3000);
                 if (existed && this.readSchemaVersion(this.db) !== LOCK_SCHEMA_VERSION) {
                     closeDbQuietly(this.db);
                     this.db = null;
@@ -291,26 +297,18 @@ export class LockStore {
                     return;
                 }
             }
-        } catch (e) {
-            log.warn('lock', `open failed: ${errMsg(e)}`);
-            this.loadFailed = true;
-            return;
-        }
 
-        const db = this.db;
-
-        try {
+            const db = this.db;
             db.exec('PRAGMA journal_mode = DELETE');
             db.exec('PRAGMA synchronous = NORMAL');
             db.exec(`PRAGMA cache_size = ${{ low: -256, normal: -2000, high: -8000 }[getMemoryTier()] ?? -2000}`);
             db.exec('PRAGMA temp_store = MEMORY');
-            db.exec('PRAGMA busy_timeout = 3000');
             db.exec(SCHEMA);
         } catch (e) {
-            log.warn('lock', `schema init failed: ${errMsg(e)}`);
-            closeDbQuietly(db);
+            log.warn('lock', `open failed: ${errMsg(e)}`);
+            if (this.db) closeDbQuietly(this.db);
             this.db = null;
-            if (!this.readOnly && !this.recoveredInvalidLock) {
+            if (!this.readOnly && !this.recoveredInvalidLock && isCorruptLock(e)) {
                 this.recoveredInvalidLock = true;
                 this.backupInvalidLock();
                 this.loadFailed = false;
@@ -337,11 +335,12 @@ export class LockStore {
     }
 
     private readSchemaVersion(db: CModuleSQLite3.Sqlite3Handle): number {
+        const statement = db.prepare('PRAGMA user_version');
         try {
-            const rows = db.prepare('PRAGMA user_version').all();
+            const rows = statement.all();
             return Number(rows[0]?.user_version ?? -1);
-        } catch {
-            return -1;
+        } finally {
+            statement.finalize();
         }
     }
 
@@ -788,7 +787,6 @@ export class LockStore {
             this.db = null;
             this.clearPendingWrites();
             this.clearReadCaches();
-            if (db && !this.readOnly) this.cleanupSidecars();
             LockStore.openStores.delete(this);
         }
     }
