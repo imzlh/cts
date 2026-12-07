@@ -355,6 +355,18 @@ export class ModuleResolver {
 
     /** Register a `pack:` handler for an active .jspack container run (see pack/reader.ts). */
     registerPackHandler(h: ProtocolHandler, fileStore?: VirtualFileStore): void {
+        const registered = this.handlers.get('pack');
+        if (registered !== undefined) {
+            const sameRegistration = fileStore === undefined
+                ? this.packFileStore === null && registered === h
+                : this.packFileStore === fileStore;
+            if (sameRegistration) {
+                if (fileStore !== undefined) setActiveFileStore(fileStore);
+                return;
+            }
+            throw err(ErrorKind.Generic,
+                'This resolver already has a pack container; create a new loader/resolver to load another container.');
+        }
         this.reg(h);
         if (fileStore !== undefined) {
             this.packFileStore = fileStore;

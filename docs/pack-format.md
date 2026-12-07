@@ -111,3 +111,7 @@ returns zero-copy views of source and payload ranges; matching bytecode is
 also loaded as a zero-copy view. `PackHandler` resolves only manifest edges,
 so relocation and worker loading use the same canonical graph and remain
 offline and deterministic.
+
+A resolver binds one container for its lifetime. Reinstalling the same session
+is safe; loading another container requires a new resolver and runtime so module
+identities, resolution caches and source views cannot mix across containers.
