@@ -751,7 +751,7 @@ export class NpmHandler implements ProtocolHandler {
 
     *resolve(spec: string, parent: string, attr?: Record<string, unknown>, onProgress?: ProgressCallback): Flow<ModuleInfo> {
         const operation = requestOperation(attr);
-        if ((spec === '.' || spec.startsWith('./') || spec.startsWith('../')) && parent.startsWith('npm:')) {
+        if ((spec === '.' || spec === '..' || spec.startsWith('./') || spec.startsWith('../')) && parent.startsWith('npm:')) {
             return yield* this.resolveRelative(spec, parent, operation, attr, onProgress);
         }
         if (spec.startsWith('#') && parent.startsWith('npm:')) {
