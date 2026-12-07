@@ -208,6 +208,10 @@ export class Transformer {
     }
 
     transformCaptureBytes(bytes: Uint8Array, filename: string, lang?: string, mapKey?: string, inputMap?: SourceMapInput): TransformCaptureResult<string | Uint8Array> | null {
+        const initialKind = sourceKind(filename, lang);
+        if ((initialKind === KIND_OTHER || initialKind === KIND_JSX) && !algorithm.bytesIsUtf8(bytes)) {
+            return null;
+        }
         const analysis = this.analyzeTransform(bytes, filename, lang);
         const kind = analysis.kind;
         switch (kind) {
@@ -242,6 +246,10 @@ export class Transformer {
 
     /** transform from file bytes; prefer no JS string. Sucrase/shebang fall back. */
     transformBytes(bytes: Uint8Array, filename: string, lang?: string, mapKey?: string, inputMap?: SourceMapInput): string | Uint8Array {
+        const initialKind = sourceKind(filename, lang);
+        if ((initialKind === KIND_OTHER || initialKind === KIND_JSX) && !algorithm.bytesIsUtf8(bytes)) {
+            return this.transformDecodedBytes(bytes, filename, lang, mapKey, inputMap);
+        }
         const analysis = this.analyzeTransform(bytes, filename, lang);
         const kind = analysis.kind;
         switch (kind) {
@@ -251,10 +259,8 @@ export class Transformer {
             case KIND_JS_TRANSFORM:
             case KIND_JSX: {
                 if (bytes.byteLength >= 2 && bytes[0] === 35 && bytes[1] === 33) {
-                    const decoded = engine.decodeString(bytes);
-                    // The string transform cannot resolve file-backed annotations.
-                    if (inputMap === undefined) this.loadInlineSourceMap(mapKey ?? filename, filename, decoded);
-                    return this.transform(decoded, filename, lang, mapKey, inputMap);
+                    rejectNonUtf8(bytes, filename);
+                    return this.transformDecodedBytes(bytes, filename, lang, mapKey, inputMap);
                 }
                 const oxc = this.getOxc();
                 if (oxc) {
@@ -267,9 +273,9 @@ export class Transformer {
                         }
                         return result.code;
                     }
-                    rejectNonUtf8(bytes, filename);
                     log.debug('transformer', () => `oxc fallback to sucrase: ${filename}`);
                 }
+                rejectNonUtf8(bytes, filename);
                 const decoded = engine.decodeString(bytes);
                 rejectBundleTransformFallback(decoded, filename, kind, analysis.hasBundleImport);
                 return this.run(
@@ -301,6 +307,18 @@ export class Transformer {
             return stripShebang(engine.decodeString(bytes));
         }
         return bytes;
+    }
+
+    private transformDecodedBytes(
+        bytes: Uint8Array,
+        filename: string,
+        lang?: string,
+        mapKey?: string,
+        inputMap?: SourceMapInput,
+    ): string {
+        const decoded = engine.decodeString(bytes);
+        if (inputMap === undefined) this.loadInlineSourceMap(mapKey ?? filename, filename, decoded);
+        return this.transform(decoded, filename, lang, mapKey, inputMap);
     }
 
     private registerSourceMap(name: string, sourceMap: string | Uint8Array | object, strict = false): void {
@@ -644,10 +662,7 @@ function hasShebang(bytes: Uint8Array): boolean {
     return bytes.byteLength >= 2 && bytes[0] === 35 && bytes[1] === 33;
 }
 
-/**
- * Throw a located TransformError when `bytes` is not valid UTF-8; only the
- * oxc-declined path calls this, so well-formed sources are unaffected.
- */
+/** Reject malformed source before decoding a transform fallback. */
 function rejectNonUtf8(bytes: Uint8Array, filename: string): void {
     const bad = firstInvalidUtf8(bytes);
     if (bad < 0) return;
@@ -665,10 +680,9 @@ function rejectNonUtf8(bytes: Uint8Array, filename: string): void {
 }
 
 /**
- * Byte offset of the first invalid UTF-8 sequence, or -1. Must fail loudly:
- * oxc returns null on non-UTF-8 (looks like "declined") and the Sucrase
- * fallback could erase namespaces silently. A false positive here
- * is untestable end to end, hence exported for unit tests. */
+ * Byte offset of the first invalid UTF-8 sequence, or -1. Valid OXC input
+ * bypasses this validator, so it is exported for direct tests.
+ */
 export function firstInvalidUtf8(bytes: Uint8Array): number {
     const len = bytes.byteLength;
     let i = 0;
