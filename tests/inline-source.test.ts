@@ -525,3 +525,34 @@ Deno.test('cts runtime export accessors stay lazy across shared namespace cells'
         runtime.dispose();
     }
 });
+
+Deno.test({ name: 'cts runtime preserves large primitive module replacements without synthetic names', timeout: 20000 }, async () => {
+    const runtime = new V4Runtime({ loader });
+    const location: SourceLocation = {
+        specPath: 'inline:large-string-result',
+        payloadKind: PayloadKind.JavaScript,
+    };
+    const payload = 'A'.repeat(73_956);
+    try {
+        const namespace = await runtime.evaluateSource(`
+            export const fixed = 'static';
+            exports.stale = 1;
+            module.exports = '${payload}';
+        `, location.specPath);
+        strictEqual(namespace.default, payload);
+        strictEqual(namespace.stale, undefined);
+        strictEqual(namespace.fixed, 'static');
+        strictEqual(Object.keys(namespace).some(name => /^\d+$/.test(name)), false);
+        strictEqual(runtime.requireLocation(location), payload);
+        const boxedLocation: SourceLocation = {
+            specPath: 'inline:boxed-string-result',
+            payloadKind: PayloadKind.JavaScript,
+        };
+        const boxed = await runtime.evaluateSource("module.exports = new String('ab');", boxedLocation.specPath);
+        strictEqual(boxed['0'], 'a');
+        strictEqual(boxed['1'], 'b');
+        strictEqual(runtime.requireLocation(boxedLocation), boxed.default);
+    } finally {
+        runtime.dispose();
+    }
+});

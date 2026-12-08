@@ -80,8 +80,8 @@ export function createModuleHosts(
             result.replace(value);
             const namespace = engine.isModuleNamespaceObject(value);
             if (!namespace) result.export('default', value);
-            const properties = value === null || value === undefined
-                ? undefined : Object(value) as Record<string, unknown>;
+            const properties = value !== null && (typeof value === 'object' || typeof value === 'function')
+                ? value as Record<string, unknown> : undefined;
             const keys = properties ? Object.keys(properties) : [];
             if (revision !== currentRevision) return;
             const descriptors = namespace ? keys.map(key => [key,
