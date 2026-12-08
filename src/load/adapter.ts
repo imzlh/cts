@@ -98,11 +98,15 @@ function requestOf(
 }
 
 function locationOf(info: ModuleInfo): SourceLocation {
-    return Object.freeze({
-        specPath: moduleRef(info),
+    const location: SourceLocation = {
+        specPath: info.specPath,
         payloadKind: payloadKind(info.fileKind),
         localPath: info.localPath,
         ...(info.lang === undefined ? {} : { lang: info.lang }),
+    };
+    const specPath = moduleRef(info);
+    return Object.freeze(specPath === location.specPath ? location : {
+        ...location, specPath, url: locationUrl(location),
     });
 }
 
