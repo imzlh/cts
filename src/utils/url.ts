@@ -449,28 +449,17 @@ export class URL {
 
         if (!path) return;
 
-        const trailingSlash = path.endsWith('/');
         const segments = path.split('/');
-        for (const segment of segments) {
-            if (segment === '' || segment === '.') {
-                continue;
-            }
-            if (segment === '..') {
-                if (isSpecial) {
-                    if (this.#path.length > 0 && this.#path[this.#path.length - 1] !== '..') {
-                        this.#path.pop();
-                    }
-                } else {
-                    this.#path.push('..');
+        for (let index = 0; index < segments.length; index++) {
+            const segment = segments[index]!;
+            if (segment === '.' || (segment === '..' && isSpecial)) {
+                if (segment === '..' && this.#path.length > 0) {
+                    this.#path.pop();
                 }
+                if (index === segments.length - 1) this.#path.push('');
             } else {
                 this.#path.push(segment);
             }
-        }
-
-        // Preserve trailing slash: /vip/ → ['vip', ''] → pathname '/vip/'
-        if (trailingSlash) {
-            this.#path.push('');
         }
     }
 
