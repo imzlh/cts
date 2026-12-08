@@ -461,8 +461,7 @@ export class ModuleResolver {
         const work = engine.runOutsideEvaluation(() => Promise.resolve()
             .then(() => this.resolveAsyncUncached(spec, parent, attr, onProgress))
             .catch(error => {
-                if (missKey !== null) this.rememberResolutionMiss(missKey, error);
-                throw error;
+                throw this.resolutionError(error, requestOperation(attr), missKey);
             })
             .finally(() => {
                 if (pendingKey !== null && this.pendingResolutions.get(pendingKey) === work) {
@@ -608,8 +607,7 @@ export class ModuleResolver {
         try {
             return this.resolveUncached(spec, parent, attr);
         } catch (error) {
-            if (missKey !== null) this.rememberResolutionMiss(missKey, error);
-            throw error;
+            throw this.resolutionError(error, requestOperation(attr), missKey);
         }
     }
 
@@ -1180,11 +1178,16 @@ export class ModuleResolver {
         return this.sourceCacheKey(spec, this.normalizeParentRef(parent), attr);
     }
 
-    private rememberResolutionMiss(key: string, error: unknown): void {
-        if (error instanceof Error
+    private resolutionError(error: unknown, operation: ModuleOperation, key: string | null): unknown {
+        if (error instanceof Error && error.kind === ErrorKind.FileNotFound &&
+            operation === ModuleOperation.Require && Reflect.get(error, 'code') === 'ENOENT') {
+            error = err(ErrorKind.ModuleNotFound, error.message, error);
+        }
+        if (key !== null && error instanceof Error
             && (error.kind === ErrorKind.FileNotFound || error.kind === ErrorKind.ModuleNotFound)) {
             this.resolutionMissCache.set(key, error);
         }
+        return error;
     }
 
     private canUseCachedInfo(info: ModuleInfo): boolean {
