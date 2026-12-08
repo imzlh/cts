@@ -1116,8 +1116,14 @@ export class ModuleResolver {
         }
 
         // Keep request conditions in the cache key; module identity is canonical.
-        if (!transient) this.sourceInfoCache.set(sourceKey, resolved);
-        if (!transient) this.rememberRuntimeInfo(resolved);
+        if (!transient) {
+            if (this.cfg.frozen) {
+                const npm = this.handlers.get('npm');
+                if (npm instanceof NpmHandler) npm.captureLockedLifecycle(canonical);
+            }
+            this.sourceInfoCache.set(sourceKey, resolved);
+            this.rememberRuntimeInfo(resolved);
+        }
 
         // Node and Bun builtins are setup-managed sources, not lock entries.
         const cacheLockEntry = !isBunSpecifier(canonical.specPath)
@@ -1182,7 +1188,7 @@ export class ModuleResolver {
     }
 
     private canUseCachedInfo(info: ModuleInfo): boolean {
-        return !(this.cfg.persistLock && !this.cfg.ignoreScripts && protoOf(info.specPath) === 'npm');
+        return !(this.cfg.persistLock && !this.cfg.frozen && !this.cfg.ignoreScripts && protoOf(info.specPath) === 'npm');
     }
 
     private sourceCacheKey(spec: string, parent: string, attr?: Record<string, unknown>): string {

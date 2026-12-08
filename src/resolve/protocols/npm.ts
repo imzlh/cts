@@ -499,6 +499,33 @@ export class NpmHandler implements ProtocolHandler {
         return this.pendingLifecycle.splice(0);
     }
 
+    captureLockedLifecycle(info: ModuleInfo): void {
+        if (!this.cfg.persistLock || this.cfg.ignoreScripts || !info.specPath.startsWith('npm:')) return;
+        const suffixStart = info.specPath.search(/[?#]/);
+        const { name, version, subpath } = parseNpmSpec(suffixStart === -1
+            ? info.specPath : info.specPath.slice(0, suffixStart));
+        const localPath = normalizePath(info.localPath);
+        let dir: string | null = null;
+        if (subpath) {
+            const suffix = `/${subpath}`;
+            if (localPath.endsWith(suffix)) dir = localPath.slice(0, -suffix.length);
+        } else {
+            let candidate = dirname(localPath);
+            for (;;) {
+                const manifest = readPkg(candidate);
+                if (candidate.endsWith(`/${name}@${version}`) ||
+                    (manifest?.name === name && manifest.version === version)) {
+                    dir = candidate;
+                    break;
+                }
+                const parent = dirname(candidate);
+                if (parent === candidate) break;
+                candidate = parent;
+            }
+        }
+        if (dir) this.queueLifecycleScripts(name, version, dir);
+    }
+
     /**
      * Populate the flat store with required package.json deps/peers for the
      * install-view graph (scan seeds + BFS). Soft/hard materialize needs these
