@@ -537,14 +537,14 @@ export class UnifiedCompiler {
             this.options.artifactCache?.invalidate(cacheKey!);
             throw new ArtifactRestoreError(`Cannot restore '${location.specPath}'`, { cause: error });
         }
-        if (artifact) {
-            try {
-                this.validateArtifactRequestMetadata(requests);
-                this.validateNativeRequests(record, requests);
-            } catch (error) {
-                this.options.artifactCache?.invalidate(cacheKey!);
-                throw new ArtifactRestoreError(`Cannot restore '${location.specPath}'`, { cause: error });
-            }
+        let nativeIndices: Map<number, number>;
+        try {
+            if (artifact) this.validateArtifactRequestMetadata(requests);
+            nativeIndices = this.validateNativeRequests(record, requests);
+        } catch (error) {
+            if (!artifact) throw error;
+            this.options.artifactCache?.invalidate(cacheKey!);
+            throw new ArtifactRestoreError(`Cannot restore '${location.specPath}'`, { cause: error });
         }
         context.records.set(location.specPath, record);
 
@@ -608,8 +608,7 @@ export class UnifiedCompiler {
                 );
             }
             const child = yield* this.stage(childLocation, context);
-            const nativeIndex = this.nativeRequestIndex(record, request);
-            context.transaction.connect(record, moduleRequest, child, nativeIndex);
+            context.transaction.connect(record, moduleRequest, child, nativeIndices.get(ordinal)!);
         }
         return record;
     }
@@ -716,39 +715,32 @@ export class UnifiedCompiler {
         });
     }
 
-    private nativeRequestIndex(record: ModuleRecord, request: ImportRequest): number {
-        for (let index = 0; index < record.nativeRequests.length; index++) {
-            const native = record.nativeRequests[index]!;
-            if (native.specifier !== request.specifier) continue;
-            const left = native.attributes ?? {};
-            const right = request.attributes ?? {};
-            const keys = Object.keys(left);
-            if (keys.length !== Object.keys(right).length) continue;
-            if (keys.every(key => left[key] === right[key])) {
-                return index;
-            }
-        }
-        throw new UnifiedCompilerError(
-            'ERR_NATIVE_REQUEST_MISSING',
-            `Static request '${request.specifier}' is absent from the compiled module`,
-        );
-    }
-
-    private validateNativeRequests(record: ModuleRecord, requests: readonly ImportRequest[]): void {
-        const matched = new Set<number>();
-        for (const request of requests) {
-            if (request.operation === ModuleOperation.StaticImport) {
-                matched.add(this.nativeRequestIndex(record, request));
-            }
-        }
-        for (let index = 0; index < record.nativeRequests.length; index++) {
-            if (!matched.has(index)) {
+    private validateNativeRequests(record: ModuleRecord, requests: readonly ImportRequest[]): Map<number, number> {
+        const indices = new Map<number, number>();
+        let nativeIndex = 0;
+        for (let ordinal = 0; ordinal < requests.length; ordinal++) {
+            const request = requests[ordinal]!;
+            if (request.operation !== ModuleOperation.StaticImport) continue;
+            const native = record.nativeRequests[nativeIndex];
+            const attributes = request.attributes ?? {};
+            const keys = Object.keys(attributes);
+            if (!native || native.specifier !== request.specifier ||
+                keys.length !== Object.keys(native.attributes ?? {}).length ||
+                keys.some(key => attributes[key] !== native.attributes?.[key])) {
                 throw new UnifiedCompilerError(
-                    'ERR_MODULE_EDGE_MISSING',
-                    `Missing dependency ${index} in ${record.id}`,
+                    'ERR_NATIVE_REQUEST_MISSING',
+                    `Static request '${request.specifier}' does not match dependency ${nativeIndex} in ${record.id}`,
                 );
             }
+            indices.set(ordinal, nativeIndex++);
         }
+        if (nativeIndex !== record.nativeRequests.length) {
+            throw new UnifiedCompilerError(
+                'ERR_MODULE_EDGE_MISSING',
+                `Missing dependency ${nativeIndex} in ${record.id}`,
+            );
+        }
+        return indices;
     }
 
     private scanRequests(location: SourceLocation, prepared: PreparedSource): readonly ImportRequest[] {
@@ -857,31 +849,31 @@ export class UnifiedCompiler {
             request.attributesKnown !== false,
             Object.keys(request.attributes ?? {}).sort().map(key => [key, request.attributes![key]]),
         ]);
-        const rawSignatures = original.map(signatures);
+        const rawIndices = new Map<string, number[]>();
+        original.forEach((request, index) => {
+            const signature = signatures(request);
+            const indices = rawIndices.get(signature);
+            if (indices) indices.push(index);
+            else rawIndices.set(signature, [index]);
+        });
         const generatedSignatures = generated.map(signatures);
-        const counts = (values: readonly string[]): Map<string, number> => {
-            const result = new Map<string, number>();
-            for (const value of values) result.set(value, (result.get(value) ?? 0) + 1);
-            return result;
-        };
-        const rawCounts = counts(rawSignatures);
-        const generatedCounts = counts(generatedSignatures);
-        const rawIndices = new Map<string, number>();
-        for (let index = 0; index < rawSignatures.length; index++) {
-            rawIndices.set(rawSignatures[index]!, index);
+        const generatedCounts = new Map<string, number>();
+        for (const signature of generatedSignatures) {
+            generatedCounts.set(signature, (generatedCounts.get(signature) ?? 0) + 1);
         }
-        const exactOrder = rawSignatures.length === generatedSignatures.length &&
-            rawSignatures.every((value, index) => value === generatedSignatures[index]);
-        const unique = (value: string): boolean => rawCounts.get(value) === 1 && generatedCounts.get(value) === 1;
-        const mapped = exactOrder
-            ? generated.map((_, index) => index)
-            : generatedSignatures.map((signature) => unique(signature)
-                ? rawIndices.get(signature)!
-                : null);
-        return generated.map((request, index) => Object.freeze({
-            ...request,
-            sourceOccurrence: mapped[index] ?? null,
-        }));
+        const consumed = new Map<string, number>();
+        return generated.map((request, index) => {
+            const signature = generatedSignatures[index]!;
+            const indices = rawIndices.get(signature);
+            const position = consumed.get(signature) ?? 0;
+            consumed.set(signature, position + 1);
+            return Object.freeze({
+                ...request,
+                sourceOccurrence: indices && indices.length === generatedCounts.get(signature)
+                    ? indices[position]!
+                    : null,
+            });
+        });
     }
 
     private artifactKey(location: SourceLocation, snapshot: SourceSnapshot): string | undefined {

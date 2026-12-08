@@ -36,6 +36,35 @@ Deno.test('import request spans retain raw literals with cooked specifiers', () 
     ]);
 });
 
+Deno.test('import requests stop at static clause boundaries with ASI and repeated edges', () => {
+    const source = `
+        export function helper() { return 1 }
+        export class Example {}
+        export const local = helper()
+        export default { local }
+        export { local }
+        const meta = import.meta
+        const methods = { import() {}, export() {} }
+        import defaultValue, { value as first, "quoted-value" as quoted } from './same'
+        export { first }
+        import { value as second } from './same'
+        import from from './same'
+        import * as importedNamespace from './same'
+        export { value as forwarded } from './same'
+        export * as "quoted-namespace" from './same'
+        export * from './same'
+        export { "quoted-value" as "renamed-value" } from './quoted'
+    `;
+    const expected = [...Array<string>(7).fill('./same'), './quoted'];
+    for (const isTs of [false, true]) {
+        const requests = extractImportRequests(source, isTs, true);
+        deepStrictEqual(requests.map(({ specifier, operation }) => [specifier, operation]),
+            expected.map(specifier => [specifier, ModuleOperation.StaticImport]));
+        deepStrictEqual(requests.map(({ specifierStart, specifierEnd }) =>
+            source.slice(specifierStart, specifierEnd)), expected.map(specifier => `'${specifier}'`));
+    }
+});
+
 Deno.test('import requests omit type-only calls and retain unknown runtime requests', () => {
     const source = `
         type Imported = import('./type-only.js').Value;

@@ -105,7 +105,7 @@ export function extractImportRequestsFromFile(
             if (!options.includeTypeOnlyImports &&
                 next.type === tt.name && next.contextualKeyword === ContextualKeyword._type &&
                 next.identifierRole !== IdentifierRole.ImportDeclaration) continue;
-            const si = findFromString(tokens, tokenIndex + 1);
+            const si = findFromString(tokens, tokenIndex + 1, true);
             if (si !== -1 && (options.includeTypeOnlyImports || options.keepUnusedImports ||
                 hasRuntimeImportSpecifier(tokens, tokenIndex + 1, si))) {
                 const specToken = tokens[si];
@@ -753,27 +753,28 @@ function importEqualsRequireRequest(tokens: Tokens, source: string, start: numbe
 function findFromString(
     tokens: Tokens,
     start: number,
+    isImport = false,
 ): number {
-    // No token cap on named imports — short windows drop edges (pack fails later).
-    let braceDepth = 0;
-    for (let i = start; i < tokens.length; i++) {
-        const t = tokens[i];
-        if (!t) continue;
-        if (t.type === tt.braceL) {
-            braceDepth++;
-            continue;
-        }
-        if (t.type === tt.braceR) {
-            braceDepth--;
-            continue;
-        }
-        if (braceDepth > 0) continue;
-        if (t.type === tt.semi) break;
-        if (t.type === tt.name &&
-            t.contextualKeyword === ContextualKeyword._from) {
-            const next = tokens[i + 1];
-            if (next && next.type === tt.string) return i + 1;
+    let index = start;
+    if (isImport) {
+        if (tokens[index]?.contextualKeyword === ContextualKeyword._type &&
+            tokens[index]?.identifierRole !== IdentifierRole.ImportDeclaration) index++;
+        if (tokens[index]?.contextualKeyword === ContextualKeyword._module &&
+            tokens[index]?.identifierRole !== IdentifierRole.ImportDeclaration) index++;
+        if (tokens[index]?.identifierRole === IdentifierRole.ImportDeclaration) {
+            index++;
+            if (tokens[index]?.type === tt.comma) index++;
         }
     }
-    return -1;
+    if (tokens[index]?.type === tt.braceL) {
+        while (index < tokens.length && tokens[index]?.type !== tt.braceR) index++;
+        index++;
+    } else if (tokens[index]?.type === tt.star) {
+        index++;
+        if (tokens[index]?.type === tt._as ||
+            tokens[index]?.contextualKeyword === ContextualKeyword._as) index += 2;
+    } else if (!isImport) return -1;
+    return tokens[index]?.type === tt.name &&
+        tokens[index]?.contextualKeyword === ContextualKeyword._from &&
+        tokens[index + 1]?.type === tt.string ? index + 1 : -1;
 }
