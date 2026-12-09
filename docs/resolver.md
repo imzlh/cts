@@ -32,8 +32,9 @@ peer/optional link-if-present paths.
   suggestion; `isOpaqueVersionRange` keeps `https://…tgz` / `github:owner/repo`
   ranges from being split on `/`.
 - Lock entries are prior resolved decisions and outrank dist-tags.
-- `.meta/` (not `<cacheDir>/<name>`) holds registry metadata: the latter is an
-  alias symlink target.
+- `.meta/<registry-sha256>/<name>/` holds registry metadata, including stale
+  version attestation. Cache entries from another registry are never reused;
+  package bodies remain in the flat store.
 - Preparation is cycle-guarded by the call-stack `cyclePath` set only; prepare
   must never be coalesced under a FLOW key (FLOW_ALL of mutual deps would
   cross-await and hang).

@@ -1657,12 +1657,15 @@ export class NpmHandler implements ProtocolHandler {
     private *fetchMeta(name: string, onProgress?: ProgressCallback): Flow<NpmMeta> {
         const mem = this.metaMem.get(name);
         if (mem) return mem;
-        // Coalesce concurrent registry GETs for the same package name.
+        const { cacheFile } = this.metaCachePaths(name);
         yield {
             type: StepType.FLOW,
-            key: `npm-meta:${name}`,
+            key: `npm-meta:${cacheFile}`,
             flow: this.fetchMetaBody(name, onProgress),
         };
+        if (!this.metaMem.has(name) && !this.pendingMeta.has(name)) {
+            yield* this.fetchMetaBody(name, onProgress);
+        }
         const after = this.metaMem.get(name) ?? this.pendingMeta.get(name);
         if (!after) throw err(ErrorKind.Generic, `Failed to fetch npm metadata for ${name}`);
         return after;
@@ -1673,17 +1676,19 @@ export class NpmHandler implements ProtocolHandler {
      * is the alias symlink target — writing meta there lands inside a store
      * package body (or blocks the alias).
      */
-    private metaCachePaths(name: string): { cacheFile: string; cacheTs: string } {
-        const cacheFile = joinPaths(this.cacheDir, '.meta', name, 'meta.json');
-        return { cacheFile, cacheTs: cacheFile + '.ts' };
+    private metaCachePaths(name: string): { registry: string; cacheFile: string; cacheTs: string } {
+        const cfg = this.getNpmCfg();
+        const scope = packageScope(name);
+        const registry = scope ? cfg.scopeRegistries[scope] ?? cfg.registry : cfg.registry;
+        const registryKey = crypto.hexEncode(crypto.sha256(engine.encodeString(registry)));
+        const cacheFile = joinPaths(this.cacheDir, '.meta', registryKey, name, 'meta.json');
+        return { registry, cacheFile, cacheTs: cacheFile + '.ts' };
     }
 
     private *fetchMetaBody(name: string, onProgress?: ProgressCallback): Flow<void> {
         if (this.metaMem.has(name)) return;
         const cfg = this.getNpmCfg();
-        const scope = packageScope(name);
-        const registry = scope ? cfg.scopeRegistries[scope] ?? cfg.registry : cfg.registry;
-        const { cacheFile, cacheTs } = this.metaCachePaths(name);
+        const { registry, cacheFile, cacheTs } = this.metaCachePaths(name);
         const hasMeta = yield { type: StepType.FS_EXISTS, path: cacheFile };
         const hasTs = yield { type: StepType.FS_EXISTS, path: cacheTs };
         if (hasMeta && hasTs) {

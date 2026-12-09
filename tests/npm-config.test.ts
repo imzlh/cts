@@ -2,16 +2,21 @@ import { deepStrictEqual, strictEqual } from 'node:assert';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { createConfig } from '../src/config.ts';
+import { runAsync, runSync, StepType, type Flow, type StepResult } from '../src/flow.ts';
 import { loadNpmConfig, npmAuthHeaders, parseNpmrc } from '../src/resolve/npm-config.ts';
+import { NpmHandler } from '../src/resolve/protocols/npm.ts';
 
-function withEnvironment(values: Record<string, string | undefined>, run: () => void): void {
+const engine = import.meta.use('engine');
+
+async function withEnvironment(values: Record<string, string | undefined>, run: () => void | Promise<void>): Promise<void> {
     const previous = Object.fromEntries(Object.keys(values).map(name => [name, Deno.env.get(name)]));
     try {
         for (const [name, value] of Object.entries(values)) {
             if (value === undefined) Deno.env.delete(name);
             else Deno.env.set(name, value);
         }
-        run();
+        await run();
     } finally {
         for (const [name, value] of Object.entries(previous)) {
             if (value === undefined) Deno.env.delete(name);
@@ -20,8 +25,8 @@ function withEnvironment(values: Record<string, string | undefined>, run: () => 
     }
 }
 
-Deno.test('npmrc scalars preserve last values and apply INI escapes before environment expansion', () => {
-    withEnvironment({
+Deno.test('npmrc scalars preserve last values and apply INI escapes before environment expansion', async () => {
+    await withEnvironment({
         CTS_NPMRC_REGISTRY: 'https://registry.example.test',
         CTS_NPMRC_TOKEN: 'fake-token',
         CTS_NPMRC_HOST: 'registry.example.test',
@@ -61,7 +66,7 @@ Deno.test('npmrc scalars preserve last values and apply INI escapes before envir
     });
 });
 
-Deno.test('npmrc layers merge equivalent token keys and keep authentication within registry paths', () => {
+Deno.test('npmrc layers merge equivalent token keys and keep authentication within registry paths', async () => {
     const root = mkdtempSync(join(tmpdir(), 'cts-npm-config-'));
     const home = join(root, 'home');
     const project = join(root, 'project');
@@ -87,7 +92,7 @@ Deno.test('npmrc layers merge equivalent token keys and keep authentication with
             '//same-key.example.test/:_authToken=project-same',
             '//registry.example.test/disabled/:_authToken=',
         ].join('\n'));
-        withEnvironment({
+        await withEnvironment({
             HOME: home, USERPROFILE: home,
             NPM_CONFIG_REGISTRY: undefined, NPM_TOKEN: undefined, NODE_AUTH_TOKEN: undefined,
         }, () => {
@@ -125,6 +130,96 @@ Deno.test('npmrc layers merge equivalent token keys and keep authentication with
             strictEqual(loadNpmConfig(project).authToken, '');
             Deno.env.delete('NPM_TOKEN');
             strictEqual(loadNpmConfig(project).authToken, 'env-fallback');
+        });
+    } finally {
+        rmSync(root, { recursive: true, force: true });
+    }
+});
+
+Deno.test('npm metadata follows default and scoped registry changes in a shared cache', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'cts-npm-registry-cache-'));
+    const home = join(root, 'home');
+    const cacheDir = join(root, 'cache');
+    mkdirSync(home);
+    try {
+        await withEnvironment({
+            HOME: home, USERPROFILE: home,
+            NPM_CONFIG_REGISTRY: undefined, NPM_TOKEN: undefined, NODE_AUTH_TOKEN: undefined,
+        }, async () => {
+            const actual: unknown[] = [];
+            const expected: unknown[] = [];
+            for (const scope of [undefined, '@registry-fixture']) {
+                const projects = new Map<string, string>();
+                for (const registryName of ['a', 'b']) {
+                    const npmConfigDir = join(root, `${scope ? 'scoped' : 'default'}-${registryName}`);
+                    mkdirSync(npmConfigDir, { recursive: true });
+                    writeFileSync(join(npmConfigDir, '.npmrc'),
+                        `${scope ? `${scope}:registry` : 'registry'}=https://registry.example.test/${registryName}/\n`);
+                    projects.set(registryName, npmConfigDir);
+                }
+                for (const scenario of ['concurrent-same', 'concurrent-different', 'sequential']) {
+                    const name = scope ? `${scope}/${scenario}` : `registry-fixture-${scenario}`;
+                    for (const version of ['1.0.0', '2.0.0']) {
+                        const directory = join(cacheDir, 'npm', `${name}@${version}`);
+                        mkdirSync(directory, { recursive: true });
+                        writeFileSync(join(directory, 'package.json'), JSON.stringify({ name, version, main: 'index.js' }));
+                        writeFileSync(join(directory, 'index.js'), `export const version = ${JSON.stringify(version)};`);
+                    }
+                    const requests: string[] = [];
+                    function* mockRegistry<T>(flow: Flow<T>, registryName: string): Flow<T> {
+                        const registry = `https://registry.example.test/${registryName}`;
+                        const version = registryName === 'a' ? '1.0.0' : '2.0.0';
+                        let state = flow.next();
+                        while (!state.done) {
+                            const step = state.value;
+                            let result: StepResult = undefined;
+                            if (step.type === StepType.NET_FETCH) {
+                                strictEqual(step.url, `${registry}/${name}`);
+                                requests.push(step.url);
+                                result = {
+                                    status: 200, headers: [], body: engine.encodeString(JSON.stringify({
+                                        versions: { [version]: { version } },
+                                        'dist-tags': { latest: version, 'registry-tag': version },
+                                    })),
+                                };
+                            } else if (step.type === StepType.FLOW) {
+                                result = yield { ...step, flow: mockRegistry(step.flow, registryName) };
+                            } else if (step.type === StepType.FLOW_ALL) {
+                                result = yield { ...step, flows: step.flows.map(nested => mockRegistry(nested, registryName)) };
+                            } else {
+                                result = yield step;
+                            }
+                            state = flow.next(result);
+                        }
+                        return state.value;
+                    }
+                    const resolve = (registryName: string, tag: string) => {
+                        const npmConfigDir = projects.get(registryName)!;
+                        const handler = new NpmHandler(createConfig({
+                            cacheDir, npmConfigDir, silent: true, ignoreScripts: true, disableLock: true,
+                        }));
+                        return mockRegistry(handler.resolve(`npm:${name}@${tag}`, join(npmConfigDir, 'entry.ts')), registryName);
+                    };
+                    let identities: string[];
+                    if (scenario === 'sequential') {
+                        identities = ['a', 'b', 'a'].map(registryName => runSync(resolve(registryName, 'latest')).specPath);
+                    } else {
+                        const tag = scenario === 'concurrent-same' ? 'registry-tag' : 'latest';
+                        const registries = scenario === 'concurrent-same' ? ['a', 'a'] : ['a', 'b'];
+                        const results = await Promise.allSettled(registries.map(registryName => runAsync(resolve(registryName, tag))));
+                        identities = results.map(result => result.status === 'fulfilled' ? result.value.specPath : String(result.reason));
+                    }
+                    actual.push({ name, identities, requests: [...requests].sort() });
+                    const versions = scenario === 'sequential' ? ['1.0.0', '2.0.0', '1.0.0']
+                        : scenario === 'concurrent-same' ? ['1.0.0', '1.0.0'] : ['1.0.0', '2.0.0'];
+                    expected.push({
+                        name, identities: versions.map(version => `npm:${name}@${version}/index.js`),
+                        requests: (scenario === 'concurrent-same' ? ['a'] : ['a', 'b'])
+                            .map(registryName => `https://registry.example.test/${registryName}/${name}`),
+                    });
+                }
+            }
+            deepStrictEqual(actual, expected);
         });
     } finally {
         rmSync(root, { recursive: true, force: true });
