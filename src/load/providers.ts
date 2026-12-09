@@ -49,6 +49,7 @@ export interface SourceRequest {
 
 export interface SourceResolveOptions {
     readonly parentURL?: string;
+    readonly parentLocation?: SourceLocation;
     readonly operation?: ModuleOperation;
     readonly occurrence?: number;
     readonly attributes?: Readonly<Record<string, string>>;

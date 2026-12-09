@@ -88,9 +88,15 @@ class LocationLoader implements SourceLoader {
     }
 
     private parentOptions(parent: string, options?: SourceResolveOptions): SourceResolveOptions | undefined {
-        const location = this.locations.get(parent);
-        return options?.parentURL !== undefined || location === undefined ? options
-            : { ...options, parentURL: sourceLocationUrl(location) };
+        const explicitLocation = options?.parentLocation;
+        const location = explicitLocation?.specPath === parent ? explicitLocation : this.locations.get(parent);
+        if (location === undefined) return options;
+        const parentURL = options?.parentURL ?? sourceLocationUrl(location);
+        return {
+            ...options,
+            parentURL,
+            parentLocation: parentURL === sourceLocationUrl(location) ? location : undefined,
+        };
     }
 
     private remember(location: SourceLocation): SourceLocation {

@@ -1,10 +1,19 @@
 import { deepStrictEqual, rejects, strictEqual, throws } from 'node:assert';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, relative } from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { createConfig } from '../src/config.ts';
 import { ExtensionErrorCode, LoaderExtensions, sourceRequest } from '../src/extensions/registry.ts';
+import { ResolverSourceLoader } from '../src/load/adapter.ts';
 import { SourceCacheMode, type SourceLoader, type SourceLocation, type TransformHook } from '../src/load/providers.ts';
 import { PayloadKind } from '../src/model/module.ts';
+import { registerModuleHooks } from '../src/module-hooks.ts';
+import { ModuleResolver } from '../src/resolve/index.ts';
 import { V4Runtime } from '../src/runtime/v4.ts';
 import type { ArtifactCache, CompiledArtifact } from '../src/source/artifact.ts';
 import { ModuleOperation } from '../src/types.ts';
+import { cwd, toPosixPath } from '../src/utils/path.ts';
 
 const engine = import.meta.use('engine');
 
@@ -16,6 +25,179 @@ const loader: SourceLoader = {
     async load(location) { throw new Error(`Unexpected load: ${location.specPath}`); },
     transform(input) { return input; },
 };
+
+Deno.test('cts inline entries resolve dependencies from their local source location', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'cts-inline-parent-'));
+    const config = createConfig({
+        cacheDir: join(root, 'cache'), disableLock: true, enableCache: false, enableOxc: false,
+        cachedOnly: true, silent: true,
+    });
+    const resolver = new ModuleResolver(config, root, true);
+    const runtime = new V4Runtime({ loader: new ResolverSourceLoader(resolver) });
+    const alternate = join(root, 'alternate');
+    const location: SourceLocation = {
+        specPath: 'inline:relative-parent',
+        localPath: toPosixPath(join(root, 'entry.js')),
+        payloadKind: PayloadKind.JavaScript,
+    };
+    try {
+        mkdirSync(alternate);
+        const localPackage = join(root, 'node_modules', 'local-entry');
+        mkdirSync(localPackage, { recursive: true });
+        writeFileSync(join(root, 'package.json'), JSON.stringify({
+            name: 'inline-parent-test', version: '1.0.0', imports: { '#local': './local.js' },
+        }));
+        writeFileSync(join(root, 'entry.js'), '');
+        writeFileSync(join(root, 'local.js'), 'export const url = import.meta.url;');
+        writeFileSync(join(localPackage, 'package.json'), JSON.stringify({
+            name: 'local-entry', version: '1.0.0', main: './index.js',
+        }));
+        writeFileSync(join(localPackage, 'index.js'), 'export const url = import.meta.url;');
+        for (const name of ['static', 'required', 'dynamic', 'meta', 'transparent', 'hooked']) {
+            writeFileSync(join(root, `${name}.js`), 'export const url = import.meta.url;');
+        }
+        writeFileSync(join(alternate, 'hooked.js'), 'export const url = import.meta.url;');
+        runtime.setEntry(location);
+        strictEqual(runtime.resolve('./static.js', location.specPath).specPath,
+            pathToFileURL(join(root, 'static.js')).href);
+        const namespace = await runtime.evaluateSource(`
+            import { url } from './static.js';
+            import { url as localPackageUrl } from 'local-entry';
+            import { url as packageImportUrl } from '#local';
+            export const staticUrl = url;
+            export const packageUrl = localPackageUrl;
+            export const importUrl = packageImportUrl;
+            export const requiredUrl = require('./required.js').url;
+            export const requiredPackageUrl = require('local-entry').url;
+            export const resolveMetaUrl = () => import.meta.resolve('./meta.js');
+        `, location.specPath, { localPath: location.localPath });
+        strictEqual(namespace.staticUrl, pathToFileURL(join(root, 'static.js')).href);
+        strictEqual(namespace.packageUrl, pathToFileURL(join(localPackage, 'index.js')).href);
+        strictEqual(namespace.importUrl, pathToFileURL(join(root, 'local.js')).href);
+        strictEqual(namespace.requiredUrl, pathToFileURL(join(root, 'required.js')).href);
+        strictEqual(namespace.requiredPackageUrl, pathToFileURL(join(localPackage, 'index.js')).href);
+        strictEqual((await runtime.import('./dynamic.js', location.specPath)).url,
+            pathToFileURL(join(root, 'dynamic.js')).href);
+        strictEqual((await runtime.import('#local', location.specPath)).url,
+            pathToFileURL(join(root, 'local.js')).href);
+        strictEqual((await runtime.import('local-entry', location.specPath)).url,
+            pathToFileURL(join(localPackage, 'index.js')).href);
+        strictEqual((namespace.resolveMetaUrl as () => string)(), pathToFileURL(join(root, 'meta.js')).href);
+
+        const hook = registerModuleHooks({
+            resolve(specifier, context, next) {
+                if (specifier !== './hooked.js') return next(specifier, context);
+                return next(specifier, { ...context, parentURL: pathToFileURL(join(alternate, 'entry.js')).href });
+            },
+        });
+        try {
+            strictEqual(runtime.resolve('./transparent.js', location.specPath).specPath,
+                pathToFileURL(join(root, 'transparent.js')).href);
+            strictEqual(runtime.resolve('./hooked.js', location.specPath).specPath,
+                pathToFileURL(join(alternate, 'hooked.js')).href);
+        } finally {
+            hook.deregister();
+        }
+
+        const directLoader = new ResolverSourceLoader(resolver);
+        let observedParentURL: string | undefined;
+        const directHook = registerModuleHooks({
+            resolve(specifier, context, next) {
+                observedParentURL = context.parentURL;
+                return next(specifier, context);
+            },
+        });
+        try {
+            directLoader.resolve('./transparent.js', location.specPath, { parentLocation: location });
+            strictEqual(observedParentURL, location.specPath);
+
+            const explicitParentURL = pathToFileURL(join(alternate, 'entry.js')).href;
+            const explicitLocation = directLoader.resolve('./hooked.js', location.specPath, {
+                parentURL: explicitParentURL,
+                parentLocation: location,
+            });
+            strictEqual(observedParentURL, explicitParentURL);
+            strictEqual(explicitLocation.specPath, pathToFileURL(join(alternate, 'hooked.js')).href);
+
+            const canonicalParent = directLoader.resolve(pathToFileURL(location.localPath).href, location.specPath);
+            const mismatchedLocation = { ...location, specPath: 'inline:wrong-parent' };
+            const fallbackLocation = directLoader.resolve('./transparent.js', canonicalParent.specPath, {
+                parentLocation: mismatchedLocation,
+            });
+            strictEqual(observedParentURL, canonicalParent.specPath);
+            strictEqual(fallbackLocation.specPath, pathToFileURL(join(root, 'transparent.js')).href);
+
+            const inspectedLocation = directLoader.resolveForInspection('./transparent.js', location.specPath, {
+                parentLocation: location,
+            });
+            strictEqual(inspectedLocation.specPath, pathToFileURL(join(root, 'transparent.js')).href);
+
+            const runtimeFallback = runtime.resolve('./transparent.js', location.specPath, {
+                parentLocation: mismatchedLocation,
+            });
+            strictEqual(observedParentURL, location.specPath);
+            strictEqual(runtimeFallback.specPath, pathToFileURL(join(root, 'transparent.js')).href);
+        } finally {
+            directHook.deregister();
+        }
+
+        const secondDir = join(root, 'second');
+        mkdirSync(secondDir);
+        const retryLocation = { ...location, specPath: 'inline:relative-parent-retry' };
+        const retrySource = `
+            export { url as knownUrl } from './static.js';
+            export { url as lateUrl } from './late.js';
+        `;
+        const unregisterFirst = runtime.inline.register(retryLocation, retrySource);
+        try {
+            for (let attempt = 0; attempt < 2; attempt++) {
+                await rejects(runtime.compiler.loadAsync(retryLocation), { code: 'ENOENT' });
+                strictEqual(runtime.graph.get(retryLocation.specPath), undefined);
+            }
+        } finally {
+            unregisterFirst();
+        }
+        for (const name of ['static', 'late']) {
+            writeFileSync(join(secondDir, `${name}.js`), 'export const url = import.meta.url;');
+        }
+        const secondLocation = {
+            ...retryLocation,
+            localPath: toPosixPath(join(secondDir, 'entry.js')),
+        };
+        const unregisterSecond = runtime.inline.register(secondLocation, retrySource);
+        try {
+            const retried = await runtime.evaluate(secondLocation);
+            strictEqual(retried.knownUrl, pathToFileURL(join(secondDir, 'static.js')).href);
+            strictEqual(retried.lateUrl, pathToFileURL(join(secondDir, 'late.js')).href);
+        } finally {
+            unregisterSecond();
+        }
+    } finally {
+        runtime.dispose();
+        resolver.close();
+        rmSync(root, { recursive: true, force: true });
+    }
+});
+
+Deno.test('cts resolver resolves relative source paths from cwd and ignores protocol paths', () => {
+    const root = mkdtempSync(join(tmpdir(), 'cts-relative-parent-'));
+    const config = createConfig({
+        cacheDir: join(root, 'cache'), disableLock: true, enableCache: false, enableOxc: false,
+        cachedOnly: true, silent: true,
+    });
+    const resolver = new ModuleResolver(config, root, true);
+    const dependency = join(root, 'dependency.js');
+    const relativeEntry = toPosixPath(relative(cwd(), join(root, 'entry.js')));
+    try {
+        writeFileSync(dependency, 'export const value = 1;');
+        const resolved = resolver.resolve('./dependency.js', 'inline:relative-parent', undefined, relativeEntry);
+        strictEqual(resolved.localPath, toPosixPath(dependency));
+        throws(() => resolver.resolve('./missing.js', 'inline:protocol-parent', undefined, `pack:${relativeEntry}`));
+    } finally {
+        resolver.close();
+        rmSync(root, { recursive: true, force: true });
+    }
+});
 
 Deno.test({ name: 'cts inline registrations survive pending evaluation and caller cancellation', timeout: 15000 }, async () => {
     const gate = () => {

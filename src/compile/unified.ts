@@ -240,9 +240,10 @@ export class UnifiedCompiler {
         return this.options.graph.evaluate(record);
     }
 
-    require(specifier: string, parent: string, parentURL?: string): unknown {
+    require(specifier: string, parent: string, parentURL?: string, parentLocation?: SourceLocation): unknown {
         const location = this.options.loader.resolve(specifier, parent, {
             parentURL,
+            parentLocation,
             operation: ModuleOperation.Require,
             conditions: this.conditions,
         });
@@ -431,6 +432,7 @@ export class UnifiedCompiler {
                             location.specPath,
                             {
                                 parentURL: sourceLocationUrl(location),
+                                parentLocation: location,
                                 operation: request.operation,
                                 occurrence: sourceOccurrence(request, ordinal),
                                 attributes: request.attributes,
@@ -560,9 +562,10 @@ export class UnifiedCompiler {
         const result = context.transaction.result(record);
         result.enableOpenExports();
         const hosts = createModuleHosts(location, record, result,
-            specifier => this.require(specifier, location.specPath, sourceLocationUrl(location)),
+            specifier => this.require(specifier, location.specPath, sourceLocationUrl(location), location),
             specifier => this.options.loader.resolve(specifier, location.specPath, {
                 parentURL: sourceLocationUrl(location),
+                parentLocation: location,
                 operation: ModuleOperation.Require,
                 conditions: this.conditions,
             }).specPath,
@@ -660,6 +663,7 @@ export class UnifiedCompiler {
     private resolveRequest(parent: SourceLocation, request: ImportRequest, occurrence?: number): SourceLocation {
         return this.options.loader.resolve(this.requestSpecifier(parent, request), parent.specPath, {
             parentURL: sourceLocationUrl(parent),
+            parentLocation: parent,
             operation: request.operation,
             occurrence,
             attributes: request.attributes,
