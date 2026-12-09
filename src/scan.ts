@@ -517,6 +517,9 @@ export function isWasmPath(filename: string): boolean {
 }
 
 function isRequireToken(source: string, start: number, end: number): boolean {
+    if (end - start > 7 && (source.charCodeAt(start) === 114 || source.charCodeAt(start) === 92)) {
+        return getIdentifierName(source, { start, end }) === 'require';
+    }
     return end - start === 7 &&
         source.charCodeAt(start) === 114 &&
         source.charCodeAt(start + 1) === 101 &&

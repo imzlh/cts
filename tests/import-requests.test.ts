@@ -24,15 +24,27 @@ Deno.test('import requests preserve operation and occurrence order', () => {
 });
 
 Deno.test('import request spans retain raw literals with cooked specifiers', () => {
-    const source = "import './\\u0061.js';\nconst dynamic = import(`./😀.js`);\nconst required = require(\"./\\x62.js\");";
+    const source = [
+        "import './\\u0061.js';",
+        'const dynamic = import(`./😀.js`);',
+        'const required = require("./\\x62.js");',
+        "const fixed = requ\\u0069re('./fixed.js');",
+        "const braced = re\\u{71}uire('./braced.js');",
+        "const escapedHead = \\u0072equire('./escaped-head.js');",
+    ].join('\n');
     const requests = extractImportRequests(source);
 
-    deepStrictEqual(requests.map(({ specifier }) => specifier), ['./a.js', './😀.js', './b.js']);
+    deepStrictEqual(requests.map(({ specifier }) => specifier), [
+        './a.js', './😀.js', './b.js', './fixed.js', './braced.js', './escaped-head.js',
+    ]);
     deepStrictEqual(requests.map(({ specifierStart, specifierEnd }) =>
         source.slice(specifierStart, specifierEnd)), [
         "'./\\u0061.js'",
         '`./😀.js`',
         '"./\\x62.js"',
+        "'./fixed.js'",
+        "'./braced.js'",
+        "'./escaped-head.js'",
     ]);
 });
 
@@ -76,6 +88,14 @@ Deno.test('import requests omit type-only calls and retain unknown runtime reque
         const computedRequire = require(prefix + './computed-require.js');
         function local(require: (specifier: string) => unknown) {
             require('./parameter-shadow.js');
+            requ\\u0069re('./escaped-call-shadow.js');
+        }
+        function escapedParameter(requ\\u0069re: (specifier: string) => unknown) {
+            require('./escaped-parameter-shadow.js');
+        }
+        {
+            const re\\u{71}uire = (specifier: string) => specifier;
+            require('./escaped-block-shadow.js');
         }
         {
             const require = (specifier: string) => specifier;
