@@ -794,17 +794,19 @@ export class UnifiedCompiler {
                 }
                 const fallbackMap = this.transformer.takeSourceMap(location.specPath);
                 sourceMap ??= fallbackMap;
+                const sourceUnchanged = sameSource(rawInput, transformed.source);
+                const codeUnchanged = sameSource(code, transformed.source);
                 let generated: readonly ImportRequest[];
-                if (capturedRequests !== undefined && sameSource(code, transformed.source)) {
+                if (capturedRequests !== undefined && codeUnchanged) {
                     generated = capturedRequests;
                 } else if (typeof code === 'string') {
                     generated = this.importScanner.scanRequests(code, filename, 'js', true);
                 } else {
                     generated = this.importScanner.scanRequestsBytes(code, filename, 'js', true);
                 }
-                const requests = !sameSource(rawInput, transformed.source)
+                const requests = !sourceUnchanged
                     ? generated.map(request => Object.freeze({ ...request, sourceOccurrence: null }))
-                    : sameSource(code, transformed.source)
+                    : codeUnchanged
                     ? generated.map((request, sourceOccurrence) => Object.freeze({ ...request, sourceOccurrence }))
                     : this.withSourceOccurrences(
                         typeof rawInput === 'string'
@@ -913,6 +915,7 @@ function sourceInput(source: string | Uint8Array | ArrayBuffer): string | Uint8A
 }
 
 function sameSource(left: string | Uint8Array, right: string | Uint8Array): boolean {
+    if (left === right) return true;
     if (typeof left !== typeof right) return false;
     if (typeof left === 'string' || typeof right === 'string') return left === right;
     if (left.byteLength !== right.byteLength) return false;
