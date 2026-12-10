@@ -30,6 +30,7 @@ export { createConfig, loadConfigFile, importMapFromFile, parseSize } from '../c
 export { Transformer } from '../source/transform';
 export type { TransformerOptions } from '../source/transform';
 export { ImportScanner } from '../import-scanner';
+export type { SourceAnalysis, SourceAnalysisHint } from '../import-scanner';
 export { ArtifactCache } from '../source/artifact';
 export type { CompiledArtifact } from '../source/artifact';
 export { registerModuleHooks } from '../module-hooks';

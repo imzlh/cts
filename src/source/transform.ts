@@ -4,7 +4,8 @@ import { dirname, joinPaths, hasSchemeId, isAbsolute, normalizePath, toPosixPath
 import { err, ErrorKind, TransformError } from '../errors';
 import { OxcSourceFeature, type OxcTranspiler } from '../oxc';
 import { decodeStringToken, extractImportRequestsFromFile } from '../scan';
-import type { SourceRequest } from '../types';
+import type { ImportRequest, SourceRequest } from '../types';
+import type { SourceAnalysis } from '../import-scanner';
 import { parse } from '../../deps/sucrase/src/parser';
 import { TokenType } from '../../deps/sucrase/src/parser/tokenizer/types';
 import { composeSourceMaps, validateSourceMap, type SourceMapInput } from './source-map';
@@ -36,7 +37,7 @@ export interface TransformerOptions {
 interface TransformCaptureResult<Code extends string | Uint8Array> {
     code: Code;
     sourceMap?: SourceMapInput;
-    requests?: readonly SourceRequest[];
+    requests?: readonly ImportRequest[];
     originalRequests?: readonly SourceRequest[];
 }
 
@@ -44,7 +45,7 @@ interface TransformAnalysis {
     kind: number;
     hasDecorators?: boolean;
     hasBundleImport?: boolean;
-    requests?: readonly SourceRequest[];
+    requests?: readonly ImportRequest[];
 }
 
 interface SucraseInput {
@@ -115,9 +116,10 @@ export class Transformer {
         return this.oxc;
     }
 
-    private analyzeTransform(source: string | Uint8Array, filename: string, lang?: string): TransformAnalysis {
+    private analyzeTransform(source: string | Uint8Array, filename: string, lang?: string, analysis?: SourceAnalysis): TransformAnalysis {
         const kind = sourceKind(filename, lang);
         if (kind !== KIND_OTHER) return { kind };
+        if (analysis?.featureFlags === 0) return { kind, requests: analysis.requests };
         const decoratorCandidate = typeof source === 'string'
             ? source.includes('@')
             : algorithm.bytesIndexOf(source, DECORATOR_BYTE) !== -1;
@@ -167,10 +169,10 @@ export class Transformer {
     }
 
     /** Like transform(); return sourcemap for remote JSContext. */
-    transformCapture(code: string, filename: string, lang?: string, mapKey?: string, inputMap?: SourceMapInput): TransformCaptureResult<string> {
+    transformCapture(code: string, filename: string, lang?: string, mapKey?: string, inputMap?: SourceMapInput, sourceAnalysis?: SourceAnalysis): TransformCaptureResult<string> {
         const originalCode = code;
         code = stripShebang(code);
-        const analysis = this.analyzeTransform(code, filename, lang);
+        const analysis = this.analyzeTransform(code, filename, lang, code === originalCode ? sourceAnalysis : undefined);
         const kind = analysis.kind;
         switch (kind) {
             case KIND_TS:
@@ -217,12 +219,12 @@ export class Transformer {
         }
     }
 
-    transformCaptureBytes(bytes: Uint8Array, filename: string, lang?: string, mapKey?: string, inputMap?: SourceMapInput): TransformCaptureResult<string | Uint8Array> | null {
+    transformCaptureBytes(bytes: Uint8Array, filename: string, lang?: string, mapKey?: string, inputMap?: SourceMapInput, sourceAnalysis?: SourceAnalysis): TransformCaptureResult<string | Uint8Array> | null {
         const initialKind = sourceKind(filename, lang);
         if ((initialKind === KIND_OTHER || initialKind === KIND_JSX) && !algorithm.bytesIsUtf8(bytes)) {
             return null;
         }
-        const analysis = this.analyzeTransform(bytes, filename, lang);
+        const analysis = this.analyzeTransform(bytes, filename, lang, hasShebang(bytes) ? undefined : sourceAnalysis);
         const kind = analysis.kind;
         switch (kind) {
             case KIND_TS:

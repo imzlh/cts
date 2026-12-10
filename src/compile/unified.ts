@@ -25,7 +25,7 @@ import { prepareWasmPayload } from './wasm-payload';
 import { Transformer } from '../source/transform';
 import type { SourceMapInput } from '../source/source-map';
 import type { ArtifactCache, CompiledArtifact } from '../source/artifact';
-import { ImportScanner } from '../import-scanner';
+import { ImportScanner, type SourceAnalysisHint } from '../import-scanner';
 import { tryLoadOxc } from '../oxc';
 
 const engine = import.meta.use('engine');
@@ -156,34 +156,34 @@ export class UnifiedCompiler {
             .then(record => this.options.graph.module(record)));
     }
 
-    prepare(location: SourceLocation): void {
+    prepare(location: SourceLocation, analysis?: SourceAnalysisHint): void {
         this.assertActive();
         if (this.options.graph.get(location.specPath)) return;
         const snapshot = this.options.loader.loadSync(location);
-        this.prepareArtifact(location, snapshot);
+        this.prepareArtifact(location, snapshot, analysis);
     }
 
-    async prepareAsync(location: SourceLocation): Promise<void> {
+    async prepareAsync(location: SourceLocation, analysis?: SourceAnalysisHint): Promise<void> {
         this.assertActive();
         if (this.options.graph.get(location.specPath)) return;
         return engine.runOutsideEvaluation(async () => {
             const snapshot = await this.options.loader.load(location);
-            this.prepareArtifact(location, snapshot);
+            this.prepareArtifact(location, snapshot, analysis);
         });
     }
 
-    private prepareArtifact(location: SourceLocation, snapshot: SourceSnapshot): void {
+    private prepareArtifact(location: SourceLocation, snapshot: SourceSnapshot, analysis?: SourceAnalysisHint): void {
         this.assertActive();
         this.assertSnapshot(location, snapshot);
         if (this.options.graph.get(location.specPath)) return;
         const cacheKey = this.artifactKey(location, snapshot);
         const artifact = cacheKey ? this.options.artifactCache?.load(cacheKey) : undefined;
         try {
-            this.prepareArtifactOnce(location, snapshot, cacheKey, artifact);
+            this.prepareArtifactOnce(location, snapshot, cacheKey, artifact, analysis);
         } catch (error) {
             if (!(error instanceof ArtifactRestoreError)) throw error;
             this.options.artifactCache?.invalidate(cacheKey!);
-            this.prepareArtifactOnce(location, snapshot, cacheKey);
+            this.prepareArtifactOnce(location, snapshot, cacheKey, undefined, analysis);
         }
     }
 
@@ -192,8 +192,9 @@ export class UnifiedCompiler {
         snapshot: SourceSnapshot,
         cacheKey: string | undefined,
         artifact?: CompiledArtifact,
+        analysis?: SourceAnalysisHint,
     ): void {
-        const source = artifact ? undefined : this.prepareSource(location, snapshot);
+        const source = artifact ? undefined : this.prepareSource(location, snapshot, analysis);
         const requests = artifact?.requests ?? this.scanRequests(location, source!);
         const hostNames = moduleHostNames(location.payloadKind, source?.bindings);
         const transaction = this.options.graph.begin();
@@ -755,7 +756,7 @@ export class UnifiedCompiler {
             : this.importScanner.scanRequestsBytes(prepared.source, filename, 'js', true);
     }
 
-    private prepareSource(location: SourceLocation, snapshot: SourceSnapshot): PreparedSource {
+    private prepareSource(location: SourceLocation, snapshot: SourceSnapshot, analysis?: SourceAnalysisHint): PreparedSource {
         this.transformer.takeSourceMap(location.specPath);
         const input: TransformInput = { source: sourceInput(snapshot.source) };
         const transformed = this.options.loader.transform(input, location);
@@ -768,13 +769,18 @@ export class UnifiedCompiler {
         switch (location.payloadKind) {
             case PayloadKind.JavaScript: {
                 const rawInput = sourceInput(snapshot.source);
+                const sourceAnalysis = analysis?.featureFlags === 0 && analysis.lang === lang &&
+                    analysis.sourceDigest === snapshot.descriptor.sourceDigest &&
+                    crypto.hexEncode(crypto.sha256(typeof transformed.source === 'string'
+                        ? engine.encodeString(transformed.source) : transformed.source)) === analysis.sourceDigest
+                    ? analysis : undefined;
                 let code: string | Uint8Array;
                 let sourceMap: SourceMapInput | undefined;
-                let capturedRequests: readonly SourceRequest[] | undefined;
+                let capturedRequests: readonly ImportRequest[] | undefined;
                 let originalRequests: readonly SourceRequest[] | undefined;
                 if (typeof transformed.source === 'string') {
                     const captured = this.transformer.transformCapture(
-                        transformed.source, filename, lang, location.specPath, transformed.sourceMap,
+                        transformed.source, filename, lang, location.specPath, transformed.sourceMap, sourceAnalysis,
                     );
                     code = captured.code;
                     sourceMap = captured.sourceMap;
@@ -782,7 +788,7 @@ export class UnifiedCompiler {
                     originalRequests = captured.originalRequests;
                 } else {
                     const captured = this.transformer.transformCaptureBytes(
-                        transformed.source, filename, lang, location.specPath, transformed.sourceMap,
+                        transformed.source, filename, lang, location.specPath, transformed.sourceMap, sourceAnalysis,
                     );
                     if (captured === null) {
                         code = this.transformer.transformBytes(
