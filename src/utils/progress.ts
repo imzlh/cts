@@ -94,7 +94,11 @@ export class PrecacheProgress {
     }
 
     startResolve(spec: string): void {
-        this.addItem(spec, `resolve ${short(spec)}`, 0, false);
+        this.startTask(spec, `resolve ${short(spec)}`);
+    }
+
+    startTask(key: string, label: string): void {
+        this.addItem(key, label, 0, false);
     }
 
     onDownloadProgress(spec: string): (now: number, total: number) => void {
@@ -111,7 +115,7 @@ export class PrecacheProgress {
         };
     }
 
-    finishDownload(key: string, error?: string): void {
+    finishTask(key: string, error?: string): void {
         const item = this.items.get(key);
         if (!item || item.finished) return;
         item.finished = true;
