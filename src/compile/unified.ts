@@ -771,6 +771,7 @@ export class UnifiedCompiler {
                 let code: string | Uint8Array;
                 let sourceMap: SourceMapInput | undefined;
                 let capturedRequests: readonly SourceRequest[] | undefined;
+                let originalRequests: readonly SourceRequest[] | undefined;
                 if (typeof transformed.source === 'string') {
                     const captured = this.transformer.transformCapture(
                         transformed.source, filename, lang, location.specPath, transformed.sourceMap,
@@ -778,6 +779,7 @@ export class UnifiedCompiler {
                     code = captured.code;
                     sourceMap = captured.sourceMap;
                     capturedRequests = captured.requests;
+                    originalRequests = captured.originalRequests;
                 } else {
                     const captured = this.transformer.transformCaptureBytes(
                         transformed.source, filename, lang, location.specPath, transformed.sourceMap,
@@ -790,6 +792,7 @@ export class UnifiedCompiler {
                         code = captured.code;
                         sourceMap = captured.sourceMap;
                         capturedRequests = captured.requests;
+                        originalRequests = captured.originalRequests;
                     }
                 }
                 const fallbackMap = this.transformer.takeSourceMap(location.specPath);
@@ -810,8 +813,8 @@ export class UnifiedCompiler {
                     ? generated.map((request, sourceOccurrence) => Object.freeze({ ...request, sourceOccurrence }))
                     : this.withSourceOccurrences(
                         typeof rawInput === 'string'
-                            ? this.importScanner.scanRequests(rawInput, filename, lang, true)
-                            : this.importScanner.scanRequestsBytes(rawInput, filename, lang, true),
+                            ? this.importScanner.scanRequests(rawInput, filename, lang, true, originalRequests)
+                            : this.importScanner.scanRequestsBytes(rawInput, filename, lang, true, originalRequests),
                         generated,
                     );
                 return { source: code, sourceMap, requests };

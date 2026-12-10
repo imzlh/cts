@@ -244,3 +244,113 @@ Deno.test('cts byte analysis does not reuse request ranges across a stripped she
     const requests = scanner.scanRequests(String(captured?.code), 'subject.js', 'js', true);
     strictEqual(String(captured?.code).slice(requests[0]?.specifierStart, requests[0]?.specifierEnd), "'./dependency.js'");
 });
+
+Deno.test('cts Sucrase capture keeps original UTF-16 requests across TypeScript erasure', () => {
+    const source = `const emoji = '😀';
+import type { TypeOnly } from './type-only.js';
+import { type Erased } from './erased.js';
+import { value } from './runtime.js';
+const first = require('./same.js');
+const second = require('./same.js');
+export const result = value + first + second;`;
+    const transformer = new Transformer({ sourceMaps: false });
+    transformer.setOxcLoader(() => null);
+    const captured = transformer.transformCapture(source, 'subject.ts');
+
+    deepStrictEqual(captured.originalRequests?.map(request => [
+        request.specifier, request.operation,
+        source.slice(request.specifierStart, request.specifierEnd),
+    ]), [
+        ['./runtime.js', ModuleOperation.StaticImport, "'./runtime.js'"],
+        ['./same.js', ModuleOperation.Require, "'./same.js'"],
+        ['./same.js', ModuleOperation.Require, "'./same.js'"],
+    ]);
+    strictEqual(captured.originalRequests?.[0]?.specifierStart, source.indexOf("'./runtime.js'"));
+    strictEqual(captured.originalRequests?.some(request =>
+        request.specifier === './type-only.js' || request.specifier === './erased.js'), false);
+    strictEqual(captured.requests, undefined);
+
+    const bytesCapture = transformer.transformCaptureBytes(engine.encodeString(source), 'subject.ts', 'ts');
+    strictEqual(bytesCapture?.code instanceof Uint8Array, false);
+    deepStrictEqual(bytesCapture?.originalRequests?.map(request => request.specifier), [
+        './runtime.js', './same.js', './same.js',
+    ]);
+    strictEqual(bytesCapture?.originalRequests?.[0]?.specifierStart, source.indexOf("'./runtime.js'"));
+
+    const jsxSource = `const emoji = '😀';
+import type { TypeOnly } from './type-only.js';
+import { value } from './runtime.js';
+const view = <Widget value={value} />;`;
+    const jsxCapture = transformer.transformCaptureBytes(
+        engine.encodeString(jsxSource), 'subject.tsx', 'tsx',
+    );
+    strictEqual(jsxCapture === null, false);
+    strictEqual(typeof jsxCapture?.code, 'string');
+    deepStrictEqual(jsxCapture?.originalRequests?.map(request => request.specifier), ['./runtime.js']);
+});
+
+Deno.test('cts compiler maps .cts byte fallback requests to original occurrences', async () => {
+    const entry: SourceLocation = {
+        specPath: 'sucrase:entry', localPath: '/virtual/entry.cts',
+        payloadKind: PayloadKind.JavaScript, lang: 'cts',
+    };
+    const erased: SourceLocation = {
+        specPath: 'sucrase:erased', localPath: '/virtual/erased.js',
+        payloadKind: PayloadKind.JavaScript, lang: 'js',
+    };
+    const dependency: SourceLocation = {
+        specPath: 'sucrase:dependency', localPath: '/virtual/dependency.js',
+        payloadKind: PayloadKind.JavaScript, lang: 'js',
+    };
+    const same: SourceLocation = {
+        specPath: 'sucrase:same', localPath: '/virtual/same.js',
+        payloadKind: PayloadKind.JavaScript, lang: 'js',
+    };
+    const entrySource = `const emoji = '😀';
+import { type Erased } from './erased.js';
+import { value } from './dependency.js';
+const first = require('./same.js');
+const second = require('./same.js');
+export const result = value + first.value + second.value;`;
+    const sources = new Map<string, string | Uint8Array>([
+        [entry.specPath, engine.encodeString(entrySource)],
+        [erased.specPath, 'export const value = 0;'],
+        [dependency.specPath, 'export const value = 1;'],
+        [same.specPath, 'export const value = 2;'],
+    ]);
+    const occurrences: number[] = [];
+    const loader: SourceLoader = {
+        cacheKey: 'sucrase-byte-occurrence-test',
+        resolve(specifier, parent, options) {
+            const location = specifier === './erased.js' ? erased
+                : specifier === './dependency.js' ? dependency
+                : specifier === './same.js' ? same : undefined;
+            if (location && parent === entry.specPath) {
+                occurrences.push(options?.occurrence ?? -1);
+                return location;
+            }
+            throw new Error(`Unexpected resolution: ${specifier} from ${parent}`);
+        },
+        async resolveAsync(specifier, parent, options) { return this.resolve(specifier, parent, options); },
+        loadSync(location) {
+            const source = sources.get(location.specPath);
+            if (source === undefined) throw new Error(`Unexpected load: ${location.specPath}`);
+            return {
+                source,
+                descriptor: { payloadKind: PayloadKind.JavaScript, sourceDigest: location.specPath, lang: location.lang },
+                cacheMode: SourceCacheMode.Runtime,
+            };
+        },
+        async load(location) { return this.loadSync(location); },
+        transform(input) { return input; },
+    };
+    const transformer = new Transformer({ sourceMaps: false });
+    transformer.setOxcLoader(() => null);
+    const runtime = new V4Runtime({ loader, transformer, importScanner: new ImportScanner(null) });
+    try {
+        strictEqual((await runtime.evaluate(entry)).result, 5);
+        deepStrictEqual(occurrences, [0, 1, -1, -1]);
+    } finally {
+        runtime.dispose();
+    }
+});
