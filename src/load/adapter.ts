@@ -142,7 +142,7 @@ function hookFormat(kind: PayloadKind, lang?: string): string {
         case PayloadKind.Wasm: return 'wasm';
         case PayloadKind.Text: return 'text';
         case PayloadKind.Bytes: return 'bytes';
-        default: return lang === 'ts' ? 'module-typescript' : 'module';
+        default: return lang?.toLowerCase() === 'ts' ? 'module-typescript' : 'module';
     }
 }
 
