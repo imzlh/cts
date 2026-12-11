@@ -1,6 +1,6 @@
 import type { ModuleInfo, FileKind } from '../../types';
 import type { Flow, ProgressCallback } from '../../flow';
-import { extname } from '../../utils/path';
+import { moduleExtension } from '../../utils/path';
 import { setErrorCode } from '../../errors';
 
 export type { ModuleInfo };
@@ -17,7 +17,7 @@ export interface ProtocolHandler {
 const TEXT_EXTS = new Set(['.ts', '.tsx', '.cts', '.mts', '.js', '.jsx', '.mjs', '.cjs', '.json', '.jsonc']);
 
 export function guessFileKind(localPath: string): FileKind {
-    const ext = extname(localPath);
+    const ext = moduleExtension(localPath);
     if (!ext)                                 return 'binary';
     if (ext === '.wasm')                      return 'wasm';
     if (ext === '.json' || ext === '.jsonc')  return 'json';

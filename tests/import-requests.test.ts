@@ -147,6 +147,7 @@ Deno.test('import requests omit type-only calls and retain unknown runtime reque
     const bytes = engine.encodeString(declarations);
     for (const [filename, lang, keep] of [
         ['subject.cts', undefined, true],
+        ['subject.CTS', undefined, true],
         ['subject.ts', 'cts', true],
         ['inline:opaque', 'cts', true],
         ['subject.cts', 'ts', false],

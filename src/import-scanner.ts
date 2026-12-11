@@ -6,6 +6,7 @@ import { errMsg, log, readBytes, readText } from './utils';
 import { ErrorKind } from './errors';
 import { parse } from '../deps/sucrase/src/parser';
 import { TokenType } from '../deps/sucrase/src/parser/tokenizer/types';
+import { moduleExtension } from './utils/path';
 
 const engine = import.meta.use('engine');
 
@@ -81,7 +82,7 @@ export class ImportScanner {
         return fallbackRequests ?? extractImportRequests(source, isTypeScriptLanguage(lang, localPath), strict, {
             keepUnusedImports: lang
                 ? (lang.startsWith('.') ? lang.slice(1) : lang).toLowerCase() === 'cts'
-                : localPath.endsWith('.cts'),
+                : moduleExtension(localPath) === '.cts',
         });
     }
 
@@ -112,7 +113,7 @@ export class ImportScanner {
 
     analyzeRequestsBytes(bytes: Uint8Array, localPath: string, lang?: string, strict = false): SourceAnalysis {
         const jsx = lang ? (lang.startsWith('.') ? lang.slice(1) : lang).toLowerCase() === 'jsx'
-            : localPath.endsWith('.jsx');
+            : moduleExtension(localPath) === '.jsx';
         if (isTypeScriptLanguage(lang, localPath) || jsx || isWasmPath(localPath)) {
             return { requests: this.scanRequestsBytes(bytes, localPath, lang, strict) };
         }

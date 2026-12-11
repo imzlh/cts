@@ -1,6 +1,6 @@
 import { transformCnoCode } from '../../deps/sucrase/src/cno';
 import { transformCnoCapture } from '../../deps/sucrase/src/cnoCapture';
-import { dirname, joinPaths, hasSchemeId, isAbsolute, normalizePath, toPosixPath, readText, errMsg, log } from '../utils';
+import { dirname, joinPaths, hasSchemeId, isAbsolute, normalizePath, toPosixPath, readText, errMsg, log, moduleExtension } from '../utils';
 import { err, ErrorKind, TransformError } from '../errors';
 import { OxcSourceFeature, type OxcTranspiler } from '../oxc';
 import { decodeStringToken, extractImportRequestsFromFile } from '../scan';
@@ -615,7 +615,7 @@ function codeAt(source: string | Uint8Array, index: number): number {
 
 function sourceKind(filename: string, lang?: string): number {
     if (lang) {
-        switch (lang) {
+        switch (lang.toLowerCase()) {
             case 'ts':
             case 'mts': return KIND_TS;
             case 'tsx': return KIND_TSX;
@@ -625,49 +625,15 @@ function sourceKind(filename: string, lang?: string): number {
             default: return KIND_OTHER;
         }
     }
-    // Pack module local paths retain query/hash identity suffixes. They are
-    // not part of the language extension used by the fallback transformer.
-    const length = sourcePathLength(filename);
-    if (length < 3) return KIND_OTHER;
-    const last = filename.charCodeAt(length - 1);
-    if (last === 115) {
-        if (filename.charCodeAt(length - 2) !== 116) return KIND_OTHER;
-        const third = filename.charCodeAt(length - 3);
-        if (third === 46) return KIND_TS;
-        if (third === 109 && length >= 4 && filename.charCodeAt(length - 4) === 46) {
-            return KIND_TS;
-        }
-        if (third === 99 && length >= 4 && filename.charCodeAt(length - 4) === 46) {
-            return KIND_CTS;
-        }
-        return KIND_OTHER;
+    switch (moduleExtension(filename)) {
+        case '.ts':
+        case '.mts': return KIND_TS;
+        case '.cts': return KIND_CTS;
+        case '.tsx': return KIND_TSX;
+        case '.jsx': return KIND_JSX;
+        case '.json': return KIND_JSON;
+        default: return KIND_OTHER;
     }
-    if (last === 120 && length >= 4) {
-        const third = filename.charCodeAt(length - 3);
-        if (filename.charCodeAt(length - 2) !== 115 ||
-            filename.charCodeAt(length - 4) !== 46) {
-            return KIND_OTHER;
-        }
-        if (third === 116) return KIND_TSX;
-        if (third === 106) return KIND_JSX;
-        return KIND_OTHER;
-    }
-    if (last === 110 && length >= 5 &&
-        filename.charCodeAt(length - 2) === 111 &&
-        filename.charCodeAt(length - 3) === 115 &&
-        filename.charCodeAt(length - 4) === 106 &&
-        filename.charCodeAt(length - 5) === 46) {
-        return KIND_JSON;
-    }
-    return KIND_OTHER;
-}
-
-function sourcePathLength(filename: string): number {
-    if (!filename.startsWith('pack:')) return filename.length;
-    const query = filename.indexOf('?');
-    const hash = filename.indexOf('#');
-    if (query === -1) return hash === -1 ? filename.length : hash;
-    return hash === -1 ? query : Math.min(query, hash);
 }
 
 function oxcLang(kind: number): string {

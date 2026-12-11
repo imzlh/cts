@@ -245,6 +245,18 @@ export function extname(p: string): string {
     return dot <= slash + 1 ? '' : p.slice(dot, end);
 }
 
+export function moduleExtension(p: string): string {
+    let end = p.length;
+    if (p.startsWith('pack:')) {
+        const query = p.indexOf('?');
+        const hash = p.indexOf('#');
+        if (query !== -1) end = Math.min(end, query);
+        if (hash !== -1) end = Math.min(end, hash);
+    }
+    return extname(end === p.length ? p : p.slice(0, end))
+        .replace(/[A-Z]/g, character => String.fromCharCode(character.charCodeAt(0) + 32));
+}
+
 export function joinPaths(...parts: string[]): string {
     let out = '';
     for (let p of parts) {

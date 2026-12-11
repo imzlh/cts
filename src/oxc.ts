@@ -1,5 +1,6 @@
 import { log, errMsg } from './utils';
 import { readEnv } from './utils/env';
+import { moduleExtension } from './utils/path';
 import { err, ErrorKind, TransformError } from './errors';
 import type { SourceImportRequest, SourceRequest, SourceUnknownRuntimeImportRequest } from './types';
 
@@ -328,15 +329,17 @@ function parseLocatedDecoratorError(message: string, filename: string): Transfor
 }
 
 function kindFromFilename(filename: string, lang?: string): OxcKind {
-    if (lang === 'cts') return OXC_KIND_CTS;
-    if (lang === 'ts' || lang === 'mts') return OXC_KIND_TS;
-    if (lang === 'tsx') return OXC_KIND_TSX;
-    if (lang === 'jsx') return OXC_KIND_JSX;
-    if (lang === 'js') return OXC_KIND_JS;
-    if (filename.endsWith('.cts')) return OXC_KIND_CTS;
-    if (filename.endsWith('.ts') || filename.endsWith('.mts')) return OXC_KIND_TS;
-    if (filename.endsWith('.tsx')) return OXC_KIND_TSX;
-    if (filename.endsWith('.jsx')) return OXC_KIND_JSX;
+    const normalizedLang = lang?.toLowerCase();
+    if (normalizedLang === 'cts') return OXC_KIND_CTS;
+    if (normalizedLang === 'ts' || normalizedLang === 'mts') return OXC_KIND_TS;
+    if (normalizedLang === 'tsx') return OXC_KIND_TSX;
+    if (normalizedLang === 'jsx') return OXC_KIND_JSX;
+    if (normalizedLang === 'js') return OXC_KIND_JS;
+    const ext = moduleExtension(filename);
+    if (ext === '.cts') return OXC_KIND_CTS;
+    if (ext === '.ts' || ext === '.mts') return OXC_KIND_TS;
+    if (ext === '.tsx') return OXC_KIND_TSX;
+    if (ext === '.jsx') return OXC_KIND_JSX;
     return OXC_KIND_JS;
 }
 

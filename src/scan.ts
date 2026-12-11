@@ -9,6 +9,7 @@ import {
 import { TokenType as tt } from '../deps/sucrase/src/parser/tokenizer/types';
 import { ContextualKeyword } from '../deps/sucrase/src/parser/tokenizer/keywords';
 import { getIdentifierName } from '../deps/sucrase/src/util/getLiteralName';
+import { moduleExtension } from './utils/path';
 
 /** Per-statement window for hasImportAttributes (was 4000 — too small for minified bundles). */
 const STATEMENT_SCAN_CAP = 64 * 1024;
@@ -450,70 +451,20 @@ function hexDigit(code: number): number {
 }
 
 export function isTsLikePath(filename: string): boolean {
-    const length = filename.length;
-    if (length < 3) return false;
-    const last = filename.charCodeAt(length - 1);
-    if (last === 115) {
-        if (filename.charCodeAt(length - 2) !== 116) return false;
-        const third = filename.charCodeAt(length - 3);
-        if (third === 46) return true;
-        if (length >= 4 &&
-            (third === 109 || third === 99) &&
-            filename.charCodeAt(length - 4) === 46) {
-            return true;
-        }
-        return false;
-    }
-    if (last !== 120 || length < 4) return false;
-    if (filename.charCodeAt(length - 2) !== 115 ||
-        filename.charCodeAt(length - 3) !== 116) {
-        return false;
-    }
-    const fourth = filename.charCodeAt(length - 4);
-    return fourth === 46 ||
-        (length >= 5 &&
-            (fourth === 109 || fourth === 99) &&
-            filename.charCodeAt(length - 5) === 46);
+    const ext = moduleExtension(filename);
+    return ext === '.ts' || ext === '.mts' || ext === '.cts' ||
+        ext === '.tsx' || ext === '.mtsx' || ext === '.ctsx';
 }
 
 export function isScannablePath(filename: string): boolean {
-    const length = filename.length;
-    if (length < 3) return false;
-    const last = filename.charCodeAt(length - 1);
-    if (last === 115) {
-        const prev = filename.charCodeAt(length - 2);
-        // .ts / .mts / .cts (same family as isTsLikePath, plus JS below)
-        if (prev === 116) {
-            const third = filename.charCodeAt(length - 3);
-            if (third === 46) return true;
-            return length >= 4 &&
-                (third === 109 || third === 99) &&
-                filename.charCodeAt(length - 4) === 46;
-        }
-        // .js / .mjs / .cjs
-        if (prev !== 106) return false;
-        const third = filename.charCodeAt(length - 3);
-        return third === 46 ||
-            (length >= 4 &&
-                (third === 109 || third === 99) &&
-                filename.charCodeAt(length - 4) === 46);
-    }
-    if (last !== 120 || length < 4) return false;
-    const prev = filename.charCodeAt(length - 2);
-    if (prev !== 115) return false;
-    const third = filename.charCodeAt(length - 3);
-    return (third === 116 || third === 106) &&
-        filename.charCodeAt(length - 4) === 46;
+    const ext = moduleExtension(filename);
+    return ext === '.ts' || ext === '.mts' || ext === '.cts' ||
+        ext === '.js' || ext === '.mjs' || ext === '.cjs' ||
+        ext === '.tsx' || ext === '.jsx';
 }
 
 export function isWasmPath(filename: string): boolean {
-    const length = filename.length;
-    return length >= 5 &&
-        filename.charCodeAt(length - 1) === 109 &&
-        filename.charCodeAt(length - 2) === 115 &&
-        filename.charCodeAt(length - 3) === 97 &&
-        filename.charCodeAt(length - 4) === 119 &&
-        filename.charCodeAt(length - 5) === 46;
+    return moduleExtension(filename) === '.wasm';
 }
 
 function isRequireToken(source: string, start: number, end: number): boolean {
