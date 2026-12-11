@@ -26,7 +26,12 @@ Deno.test('import requests preserve operation and occurrence order', () => {
 Deno.test('import request spans retain raw literals with cooked specifiers', () => {
     const source = [
         "import './\\u0061.js';",
+        "import '\\u002e/leading.js';",
         'const dynamic = import(`./😀.js`);',
+        'const newline = import(`./line\r\nbreak.js`);',
+        'const mixed = require(`./raw\rline\\u{1F600}.js`);',
+        'const continued = require("./line\\\r\nbreak.js");',
+        'const empty = require("");',
         'const required = require("./\\x62.js");',
         "const fixed = requ\\u0069re('./fixed.js');",
         "const braced = re\\u{71}uire('./braced.js');",
@@ -35,12 +40,18 @@ Deno.test('import request spans retain raw literals with cooked specifiers', () 
     const requests = extractImportRequests(source);
 
     deepStrictEqual(requests.map(({ specifier }) => specifier), [
-        './a.js', './😀.js', './b.js', './fixed.js', './braced.js', './escaped-head.js',
+        './a.js', './leading.js', './😀.js', './line\nbreak.js', './raw\nline😀.js',
+        './linebreak.js', '', './b.js', './fixed.js', './braced.js', './escaped-head.js',
     ]);
     deepStrictEqual(requests.map(({ specifierStart, specifierEnd }) =>
         source.slice(specifierStart, specifierEnd)), [
         "'./\\u0061.js'",
+        "'\\u002e/leading.js'",
         '`./😀.js`',
+        '`./line\r\nbreak.js`',
+        '`./raw\rline\\u{1F600}.js`',
+        '"./line\\\r\nbreak.js"',
+        '""',
         '"./\\x62.js"',
         "'./fixed.js'",
         "'./braced.js'",

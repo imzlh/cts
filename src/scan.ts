@@ -336,15 +336,13 @@ export function decodeStringToken(source: string, start: number, end: number): s
     const contentStart = start + 1;
     const contentEnd = end - 1;
     const isTemplate = source.charCodeAt(start) === 96;
-    const firstSlash = source.indexOf('\\', contentStart);
-    if (firstSlash === -1 || firstSlash >= contentEnd) {
-        const value = source.slice(contentStart, contentEnd);
-        return isTemplate ? value.replace(/\r\n?/g, '\n') : value;
-    }
+    const content = source.slice(contentStart, contentEnd);
+    const firstSlash = content.indexOf('\\');
+    if (firstSlash === -1) return isTemplate ? content.replace(/\r\n?/g, '\n') : content;
 
-    let value = source.slice(contentStart, firstSlash);
+    let value = content.slice(0, firstSlash);
     if (isTemplate) value = value.replace(/\r\n?/g, '\n');
-    let i = firstSlash;
+    let i = contentStart + firstSlash;
     while (i < contentEnd) {
         const code = source.charCodeAt(i++);
         if (code !== 92) {
@@ -398,13 +396,14 @@ export function decodeStringToken(source: string, start: number, end: number): s
             }
             case 117: {
                 if (source.charCodeAt(i) === 123) {
-                    const close = source.indexOf('}', i + 1);
-                    const raw = close === -1 || close >= contentEnd ? '' : source.slice(i + 1, close);
+                    const escapeStart = i + 1 - contentStart;
+                    const close = content.indexOf('}', escapeStart);
+                    const raw = close === -1 ? '' : content.slice(escapeStart, close);
                     const decoded = raw.length > 0 ? decodeHex(raw) : null;
                     if (decoded === null || decoded > 0x10ffff) value += '\\u';
                     else {
                         value += String.fromCodePoint(decoded);
-                        i = close + 1;
+                        i = contentStart + close + 1;
                     }
                 } else {
                     const decoded = decodeFixedHex(source, i, 4, contentEnd);
