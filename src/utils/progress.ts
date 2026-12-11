@@ -46,6 +46,7 @@ interface DownloadItem {
     done: number;
     finished: boolean;
     downloaded: boolean;
+    retainFinished: boolean;
     error?: string;
     startedMs: number;
 }
@@ -59,6 +60,7 @@ export class PrecacheProgress {
     private compileTotal = 0;
 
     private items  = new Map<string, DownloadItem>();
+    private retainedFinished: DownloadItem[] = [];
     private lastFinished: DownloadItem | null = null;
 
     private lastBytes    = 0;
@@ -97,8 +99,8 @@ export class PrecacheProgress {
         this.startTask(spec, `resolve ${short(spec)}`);
     }
 
-    startTask(key: string, label: string): void {
-        this.addItem(key, label, 0, false);
+    startTask(key: string, label: string, retainFinished = false): void {
+        this.addItem(key, label, 0, false, retainFinished);
     }
 
     onDownloadProgress(spec: string): (now: number, total: number) => void {
@@ -121,7 +123,12 @@ export class PrecacheProgress {
         item.finished = true;
         item.error = error;
         if (item.downloaded) this.downloaded++;
-        this.lastFinished = item;
+        if (item.retainFinished) {
+            this.retainedFinished.push(item);
+            if (this.retainedFinished.length > this.maxLines) this.retainedFinished.shift();
+        } else {
+            this.lastFinished = item;
+        }
         this.items.delete(key);
         this.ensureTimer();
     }
@@ -150,6 +157,7 @@ export class PrecacheProgress {
         this.drawn = 0;
         // Drop scan/download rows so the next phase does not show stale ✓ lines.
         this.items.clear();
+        this.retainedFinished = [];
         this.lastFinished = null;
         this.activity = null;
     }
@@ -173,7 +181,7 @@ export class PrecacheProgress {
         this.timer = setInterval(() => this.render(), PAINT_MS);
     }
 
-    private addItem(key: string, label: string, totalBytes: number, downloaded: boolean): void {
+    private addItem(key: string, label: string, totalBytes: number, downloaded: boolean, retainFinished = false): void {
         if (this.items.has(key)) return;
         this.items.set(key, {
             label,
@@ -181,6 +189,7 @@ export class PrecacheProgress {
             done: 0,
             finished: false,
             downloaded,
+            retainFinished,
             startedMs: Date.now(),
         });
         this.ensureTimer();
@@ -239,8 +248,10 @@ export class PrecacheProgress {
         }
         active.sort((a, b) => b.age - a.age);
 
-        let room = this.maxLines - (this.activity ? 1 : 0);
-        if (this.lastFinished) room = Math.max(0, room - 1);
+        const finished = this.lastFinished
+            ? [this.lastFinished, ...this.retainedFinished]
+            : this.retainedFinished;
+        const room = Math.max(0, this.maxLines - (this.activity ? 1 : 0) - (finished.length ? 1 : 0));
         for (let i = 0; i < active.length && i < room; i++) {
             const { item, age } = active[i]!;
             const ageStr = age >= 2000 ? C.yellow(` ${Math.floor(age / 1000)}s`) : '';
@@ -250,10 +261,10 @@ export class PrecacheProgress {
             const size = item.downloaded ? ` ${C.dim(fmtBytes(item.done))}` : '';
             lines.push(`  ${C.cyan(spin)} ${lbl}${ageStr} ${C.green(bar)}${pct}${size}`);
         }
-        if (this.lastFinished && lines.length <= this.maxLines) {
-            const item = this.lastFinished;
+        for (const item of finished) {
+            if (lines.length > this.maxLines) break;
             const lbl = truncate(item.label, termWidth - 30);
-            if (item.error) lines.push(`  ${C.red('✗')} ${lbl} ${C.red(item.error)}`);
+            if (item.error !== undefined) lines.push(`  ${C.red('✗')} ${lbl} ${C.red(item.error)}`);
             else lines.push(`  ${C.green('✓')} ${lbl} ${item.total ? C.dim(fmtBytes(item.total)) : ''}`);
         }
 
