@@ -248,10 +248,7 @@ export class PrecacheProgress {
         }
         active.sort((a, b) => b.age - a.age);
 
-        const finished = this.lastFinished
-            ? [this.lastFinished, ...this.retainedFinished]
-            : this.retainedFinished;
-        const room = Math.max(0, this.maxLines - (this.activity ? 1 : 0) - (finished.length ? 1 : 0));
+        const room = Math.max(0, this.maxLines - (this.activity ? 1 : 0) - (this.lastFinished ? 1 : 0));
         for (let i = 0; i < active.length && i < room; i++) {
             const { item, age } = active[i]!;
             const ageStr = age >= 2000 ? C.yellow(` ${Math.floor(age / 1000)}s`) : '';
@@ -261,7 +258,15 @@ export class PrecacheProgress {
             const size = item.downloaded ? ` ${C.dim(fmtBytes(item.done))}` : '';
             lines.push(`  ${C.cyan(spin)} ${lbl}${ageStr} ${C.green(bar)}${pct}${size}`);
         }
-        for (const item of finished) {
+        if (this.lastFinished) {
+            const item = this.lastFinished;
+            if (lines.length <= this.maxLines) {
+                const lbl = truncate(item.label, termWidth - 30);
+                if (item.error !== undefined) lines.push(`  ${C.red('✗')} ${lbl} ${C.red(item.error)}`);
+                else lines.push(`  ${C.green('✓')} ${lbl} ${item.total ? C.dim(fmtBytes(item.total)) : ''}`);
+            }
+        }
+        for (const item of this.retainedFinished) {
             if (lines.length > this.maxLines) break;
             const lbl = truncate(item.label, termWidth - 30);
             if (item.error !== undefined) lines.push(`  ${C.red('✗')} ${lbl} ${C.red(item.error)}`);
