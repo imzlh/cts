@@ -75,17 +75,17 @@ function resolveConfigDirOption(dir: string, value: string): string {
 
 /** Filter import map entries: keep only string-valued, non-# entries. */
 function filterImports(raw: unknown, baseDir?: string): Record<string, string> {
-    const out: Record<string, string> = {};
-    if (!raw || typeof raw !== 'object') return out;
-    for (const [k, v] of Object.entries(raw)) {
-        if (!k.startsWith('#') && typeof v === 'string') out[k] = resolveImportMapTarget(v, baseDir);
-    }
-    return out;
+    if (!raw || typeof raw !== 'object') return {};
+    return Object.fromEntries(
+        Object.entries(raw)
+            .filter(([key, value]) => !key.startsWith('#') && typeof value === 'string')
+            .map(([key, value]) => [key, resolveImportMapTarget(value as string, baseDir)]),
+    );
 }
 
 function filterImportMapScopes(raw: unknown, baseDir: string): Record<string, Record<string, string>> {
-    const out: Record<string, Record<string, string>> = {};
-    if (!raw || typeof raw !== 'object') return out;
+    if (!raw || typeof raw !== 'object') return {};
+    const entries: Array<[string, Record<string, string>]> = [];
     for (const [scope, mappings] of Object.entries(raw)) {
         const filtered = filterImports(mappings, baseDir);
         if (Object.keys(filtered).length === 0) continue;
@@ -94,9 +94,9 @@ function filterImportMapScopes(raw: unknown, baseDir: string): Record<string, Re
         const scopePath = suffixStart === -1 ? scope : scope.slice(0, suffixStart);
         const suffix = suffixStart === -1 ? '' : scope.slice(suffixStart);
         const scopeRef = isRelative(scope) ? new URL(toPosixPath(scopePath), baseURL).href + suffix : scope;
-        out[scopeRef] = filtered;
+        entries.push([scopeRef, filtered]);
     }
-    return out;
+    return Object.fromEntries(entries);
 }
 
 function mergeImportMapScopes(
@@ -104,11 +104,16 @@ function mergeImportMapScopes(
     next: Record<string, Record<string, string>>,
 ): Record<string, Record<string, string>> | undefined {
     if (Object.keys(next).length === 0) return current;
-    const merged = { ...current };
+    const entries = new Map<string, Record<string, string>>();
+    for (const [scope, mappings] of Object.entries(current ?? {})) entries.set(scope, mappings);
     for (const [scope, mappings] of Object.entries(next)) {
-        merged[scope] = { ...merged[scope], ...mappings };
+        const previous = entries.get(scope);
+        entries.set(scope, Object.fromEntries([
+            ...Object.entries(previous ?? {}),
+            ...Object.entries(mappings),
+        ]));
     }
-    return merged;
+    return Object.fromEntries(entries);
 }
 
 /**
@@ -153,8 +158,7 @@ interface ConfigJson {
 
 function filterPathAliases(raw: unknown): Record<string, string[]> | undefined {
     if (!raw || typeof raw !== 'object') return undefined;
-    const out: Record<string, string[]> = {};
-    let hasEntries = false;
+    const entries: Array<[string, string[]]> = [];
     for (const [key, value] of Object.entries(raw)) {
         if (!Array.isArray(value)) continue;
         const targets: string[] = [];
@@ -163,11 +167,10 @@ function filterPathAliases(raw: unknown): Record<string, string[]> | undefined {
             if (typeof item === 'string') targets.push(item);
         }
         if (targets.length > 0) {
-            out[key] = targets;
-            hasEntries = true;
+            entries.push([key, targets]);
         }
     }
-    return hasEntries ? out : undefined;
+    return entries.length > 0 ? Object.fromEntries(entries) : undefined;
 }
 
 function envConfig(): Partial<ConfigOptions> {
