@@ -177,3 +177,59 @@ Deno.test('import requests preserve non-strict and strict parse error behavior',
     deepStrictEqual(extractImportRequests('import {'), []);
     throws(() => extractImportRequests('import {', true, true));
 });
+
+Deno.test('require requests respect lexical and hoisted scope boundaries', () => {
+    const source = `
+        require('./entry.js');
+        {
+            require('./outer-block.js');
+            {
+                require('./block-tdz.js');
+                const require = () => {};
+                require('./block-local.js');
+            }
+            require('./after-block.js');
+        }
+        function hoisted() {
+            require('./before-var.js');
+            { var require = () => {}; require('./nested-var.js'); }
+            require('./after-var.js');
+        }
+        function defaults(value = require('./parameter-default.js')) {
+            var require = () => {};
+            require('./function-var.js');
+        }
+        try {} catch ({ require }) { require('./catch-local.js'); }
+        require('./after-catch.js');
+        for (const require of [0]) require('./for-local.js');
+        require('./after-for.js');
+        const named = function require() { require('./function-name.js'); };
+        require('./after-function.js');
+        const namedClass = class require { method() { require('./class-name.js'); } };
+        require('./after-class.js');
+        const arrow = (require) => require('./arrow-local.js');
+        const openArrow = () => require('./arrow-open.js');
+        require('./after-arrow.js');
+    `;
+    const expected = [
+        './entry.js', './outer-block.js', './after-block.js', './parameter-default.js',
+        './after-catch.js', './after-for.js', './after-function.js', './after-class.js',
+        './arrow-open.js', './after-arrow.js',
+    ];
+    for (const isTs of [false, true]) {
+        const requests = extractImportRequests(source, isTs, true);
+        deepStrictEqual(requests.map(({ specifier }) => specifier), expected);
+        deepStrictEqual(requests.map(({ operation }) => operation),
+            expected.map(() => ModuleOperation.Require));
+        deepStrictEqual(extractImportRequests(`
+            require('./before.js');
+            { var require = () => {}; }
+            require('./after.js');
+        `, isTs, true), []);
+        deepStrictEqual(extractImportRequests(`
+            require('./before.js');
+            const require = () => {};
+            require('./after.js');
+        `, isTs, true), []);
+    }
+});

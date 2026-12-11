@@ -72,6 +72,8 @@ export function extractImportRequestsFromFile(
     const requests: SourceRequest[] = [];
 
     const tokenCount = tokens.length;
+    let shadowIndex = 0;
+    let shadowEnd = 0;
     for (let tokenIndex = 0; tokenIndex < tokenCount; tokenIndex++) {
         const tok = tokens[tokenIndex];
         if (!tok) continue;
@@ -146,9 +148,13 @@ export function extractImportRequestsFromFile(
         if (tok.type === tt.name &&
             tok.identifierRole === IdentifierRole.Access &&
             isRequireToken(source, tok.start, tok.end) &&
-            !isShadowedRequire(tokenIndex, requireShadowScopes) &&
             parenToken && parenToken.type === tt.parenL)
         {
+            while (shadowIndex < requireShadowScopes.length &&
+                requireShadowScopes[shadowIndex].startTokenIndex <= tokenIndex) {
+                shadowEnd = Math.max(shadowEnd, requireShadowScopes[shadowIndex++].endTokenIndex);
+            }
+            if (tokenIndex < shadowEnd) continue;
             const request = callImportRequestAt(tokens, source, parenIndex, ModuleOperation.Require, tok.start);
             if (request !== null) requests.push(request);
         }
@@ -293,9 +299,13 @@ interface TokenRange {
 }
 
 function findRequireShadowScopes(source: string, tokens: Tokens, scopes: Scopes): TokenRange[] {
-    const ranges: TokenRange[] = [];
-    for (let i = 0; i < tokens.length; i++) {
-        const token = tokens[i];
+    const ranges = new Set<TokenRange>();
+    const scopeStack: Scopes = [];
+    const functionScopes: Scopes = [];
+    let scopeIndex = scopes.length - 1;
+    // Scopes are appended on close, so reverse traversal visits enclosing ranges first.
+    for (let tokenIndex = tokens.length - 1; tokenIndex >= 0; tokenIndex--) {
+        const token = tokens[tokenIndex];
         if (!token || token.type !== tt.name || token.isType ||
             !isRequireToken(source, token.start, token.end)) {
             continue;
@@ -306,30 +316,21 @@ function findRequireShadowScopes(source: string, tokens: Tokens, scopes: Scopes)
         const functionScoped = isFunctionScopedDeclaration(token);
         if (!functionScoped && !isBlockScopedDeclaration(token)) continue;
 
-        let best: TokenRange | null = null;
-        for (const scope of scopes) {
-            if (scope.startTokenIndex > i || i >= scope.endTokenIndex ||
-                (functionScoped && !scope.isFunctionScope)) {
-                continue;
-            }
-            if (!best ||
-                scope.endTokenIndex - scope.startTokenIndex <
-                    best.endTokenIndex - best.startTokenIndex) {
-                best = scope;
-            }
+        while (scopeStack.length > 0 &&
+            scopeStack[scopeStack.length - 1].startTokenIndex > tokenIndex) {
+            if (scopeStack.pop()!.isFunctionScope) functionScopes.pop();
         }
-        if (best && !ranges.some(range =>
-            range.startTokenIndex === best.startTokenIndex &&
-            range.endTokenIndex === best.endTokenIndex)) {
-            ranges.push(best);
+        while (scopeIndex >= 0 && scopes[scopeIndex].endTokenIndex > tokenIndex) {
+            const scope = scopes[scopeIndex--];
+            if (scope.startTokenIndex > tokenIndex) continue;
+            scopeStack.push(scope);
+            if (scope.isFunctionScope) functionScopes.push(scope);
         }
+        const candidates = functionScoped ? functionScopes : scopeStack;
+        const scope = candidates[candidates.length - 1];
+        if (scope) ranges.add(scope);
     }
-    return ranges;
-}
-
-function isShadowedRequire(tokenIndex: number, ranges: TokenRange[]): boolean {
-    return ranges.some(range =>
-        range.startTokenIndex <= tokenIndex && tokenIndex < range.endTokenIndex);
+    return [...ranges].sort((first, second) => first.startTokenIndex - second.startTokenIndex);
 }
 
 export function decodeStringToken(source: string, start: number, end: number): string {
