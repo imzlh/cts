@@ -48,6 +48,7 @@ interface DownloadItem {
     downloaded: boolean;
     retainFinished: boolean;
     error?: string;
+    detail?: string;
     startedMs: number;
 }
 
@@ -76,10 +77,12 @@ export class PrecacheProgress {
 
     readonly maxLines: number;
     private readonly title: string;
+    private readonly printTaskDetails: boolean;
 
-    constructor(maxLines = 5, title = 'Precaching') {
+    constructor(maxLines = 5, title = 'Precaching', printTaskDetails = false) {
         this.maxLines = maxLines;
         this.title = title;
+        this.printTaskDetails = printTaskDetails;
         this.ensureTimer();
     }
 
@@ -117,11 +120,16 @@ export class PrecacheProgress {
         };
     }
 
-    finishTask(key: string, error?: string): void {
+    finishTask(key: string, error?: string, detail?: string): void {
         const item = this.items.get(key);
         if (!item || item.finished) return;
         item.finished = true;
         item.error = error;
+        item.detail = detail;
+        if (!isatty && this.printTaskDetails && detail !== undefined) {
+            const label = formatFinishedItem(item.label, detail, termWidth - 4);
+            write(`${error === undefined ? '✓' : '✗'} ${label}${error === undefined ? '' : ` ${error}`}\n`);
+        }
         if (item.downloaded) this.downloaded++;
         if (item.retainFinished) {
             this.retainedFinished.push(item);
@@ -130,7 +138,23 @@ export class PrecacheProgress {
             this.lastFinished = item;
         }
         this.items.delete(key);
+        if (isatty && this.printTaskDetails && detail !== undefined) this.render();
         this.ensureTimer();
+    }
+
+    collapseRetained(label: string, detail: string): void {
+        if (this.retainedFinished.length === 0) return;
+        this.retainedFinished = [{
+            label,
+            total: 0,
+            done: 0,
+            finished: true,
+            downloaded: false,
+            retainFinished: true,
+            detail,
+            startedMs: Date.now(),
+        }];
+        if (isatty) this.render();
     }
 
     setLinkProgress(done: number, total: number): void {
@@ -248,7 +272,10 @@ export class PrecacheProgress {
         }
         active.sort((a, b) => b.age - a.age);
 
-        const room = Math.max(0, this.maxLines - (this.activity ? 1 : 0) - (this.lastFinished ? 1 : 0));
+        const room = Math.max(0, this.maxLines
+            - (this.activity ? 1 : 0)
+            - (this.lastFinished ? 1 : 0)
+            - this.retainedFinished.length);
         for (let i = 0; i < active.length && i < room; i++) {
             const { item, age } = active[i]!;
             const ageStr = age >= 2000 ? C.yellow(` ${Math.floor(age / 1000)}s`) : '';
@@ -261,14 +288,14 @@ export class PrecacheProgress {
         if (this.lastFinished) {
             const item = this.lastFinished;
             if (lines.length <= this.maxLines) {
-                const lbl = truncate(item.label, termWidth - 30);
+                const lbl = formatFinishedItem(item.label, item.detail, termWidth - 4);
                 if (item.error !== undefined) lines.push(`  ${C.red('✗')} ${lbl} ${C.red(item.error)}`);
                 else lines.push(`  ${C.green('✓')} ${lbl} ${item.total ? C.dim(fmtBytes(item.total)) : ''}`);
             }
         }
         for (const item of this.retainedFinished) {
             if (lines.length > this.maxLines) break;
-            const lbl = truncate(item.label, termWidth - 30);
+            const lbl = formatFinishedItem(item.label, item.detail, termWidth - 4);
             if (item.error !== undefined) lines.push(`  ${C.red('✗')} ${lbl} ${C.red(item.error)}`);
             else lines.push(`  ${C.green('✓')} ${lbl} ${item.total ? C.dim(fmtBytes(item.total)) : ''}`);
         }
@@ -286,6 +313,23 @@ function renderBar(done: number, total: number, width: number): string {
 
 function truncate(s: string, max: number): string {
     return s.length <= max ? s : s.slice(0, max - 1) + '…';
+}
+
+function truncateMiddle(s: string, max: number): string {
+    if (s.length <= max) return s;
+    const side = Math.floor((max - 1) / 2);
+    return `${s.slice(0, side)}…${s.slice(-(max - side - 1))}`;
+}
+
+function formatFinishedItem(label: string, detail: string | undefined, max: number): string {
+    if (detail === undefined) return truncate(label, max);
+    const arrow = detail.indexOf(' → ');
+    if (arrow < 0) return truncateMiddle(`${label} · ${detail}`, max);
+    const prefix = `${label} · ${detail.slice(0, arrow)}`;
+    const path = detail.slice(arrow + 3);
+    const pathWidth = max - prefix.length - 3;
+    if (pathWidth < 2) return truncate(prefix, max);
+    return `${prefix} → ${truncateMiddle(path, pathWidth)}`;
 }
 
 function short(s: string): string {
