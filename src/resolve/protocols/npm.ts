@@ -499,6 +499,7 @@ export class NpmHandler implements ProtocolHandler {
     clearLocalResolutionCache(): void {
         this.localCache.clear();
         this.ownerDirCache.clear();
+        this.realPathCache.clear();
     }
 
     /** Drain deferred npm lifecycle scripts (called by runtime after scan). */
@@ -720,7 +721,8 @@ export class NpmHandler implements ProtocolHandler {
             : null;
         const name = declared?.name ?? specName;
         const range = declared?.range ?? parsedRange;
-        const pkg = yield* this.ensureInstalled(name, range, parent, onProgress, EMPTY_CYCLE, sourceParentPath);
+        const bareName = spec === specName || spec.startsWith(`${specName}/`) ? specName : undefined;
+        const pkg = yield* this.ensureInstalled(name, range, parent, onProgress, EMPTY_CYCLE, sourceParentPath, bareName);
         return this.resolvePkg(pkg.dir, pkg.resolvedVer, name, subpath, operation, attr);
     }
 
@@ -911,10 +913,11 @@ export class NpmHandler implements ProtocolHandler {
     ): Flow<ModuleInfo> {
         const { name, version } = parseNpmSpec(parent);
         const pkg = yield* this.ensureInstalled(name, version, parent, onProgress);
-        const ctx = createCtx(pkg.dir, this.ctxOptions({ ...attr, operation }));
-        if (!ctx) throw err(ErrorKind.ModuleNotFound, `package.json not found in ${pkg.dir}`);
+        const scope = parent.includes('/node_modules/') ? this.findOwningPackageDir(parent) ?? pkg.dir : pkg.dir;
+        const ctx = createCtx(scope, this.ctxOptions({ ...attr, operation }));
+        if (!ctx) throw err(ErrorKind.ModuleNotFound, `package.json not found in ${scope}`);
         const resolved = resolveImports(ctx, spec);
-        if (!resolved) throw packageImportNotDefinedError(spec, pkg.dir, parent);
+        if (!resolved) throw packageImportNotDefinedError(spec, scope, parent);
         return yield* this.resolvePackageImportResult(
             name, pkg.resolvedVer, pkg.dir, resolved, parent, attr, onProgress);
     }
@@ -933,11 +936,7 @@ export class NpmHandler implements ProtocolHandler {
             if (!subpath) {
                 const pkgJson = joinPaths(dir, 'package.json');
                 log.debug('npm', () => `${name}@${ver}: no entry point, using package.json as install marker`);
-                return {
-                    specPath: NpmHandler.specPath(name, ver, subpath),
-                    localPath: pkgJson,
-                    fileKind: 'json',
-                };
+                return this.toPackageModuleInfo(name, ver, dir, { path: pkgJson, fileKind: 'json' });
             }
             const pkg = ctx.pkg;
             const hint = pkg.exports
@@ -1007,6 +1006,16 @@ export class NpmHandler implements ProtocolHandler {
     }
 
     private toPackageModuleInfo(name: string, version: string, pkgDir: string, resolved: ResolvedPath): ModuleInfo {
+        if (pkgDir.includes('/node_modules/') && isPathWithin(this.cacheDir, pkgDir)) {
+            const owner = this.storeOwnerOf(pkgDir);
+            const real = owner && this.realPath(pkgDir);
+            const root = owner && this.realPath(owner.dir);
+            if (owner && real && root && isPathWithin(root, real)) {
+                name = owner.name;
+                version = owner.version;
+                pkgDir = owner.dir;
+            }
+        }
         const subpath = NpmHandler.canonicalSubpath(pkgDir, resolved.path);
         // Escaped pkgDir (e.g. `../../bar/index.js`): slicing by pkgDir.length
         // would mint a subpath under the wrong package and poison the lock.
@@ -1097,6 +1106,56 @@ export class NpmHandler implements ProtocolHandler {
                 return localPath;
             }
         } catch {}
+        return null;
+    }
+
+    private findBundledPackage(parent: string, linkName: string, name: string, range: string, sourceParentPath?: string) {
+        let root: string;
+        let dir: string;
+        if (parent.startsWith('npm:')) {
+            const entry = parseNpmSpec(parent);
+            if (!isExactSemver(entry.version)) return null;
+            root = joinPaths(this.cacheDir, `${entry.name}@${entry.version}`);
+            const importer = this.specLocalPath.get(parent) ?? this.parentLocalPath?.(parent);
+            dir = importer && isPathWithin(root, importer) ? dirname(importer)
+                : entry.subpath ? dirname(joinPaths(root, entry.subpath)) : root;
+        } else {
+            const importer = this.parentFsPath(parent, sourceParentPath);
+            const owner = this.storeOwnerOf(importer);
+            if (!owner) return null;
+            root = owner.dir;
+            dir = dirname(importer);
+        }
+        while (isPathWithin(root, dir)) {
+            if (basename(dir) !== 'node_modules') {
+                const modules = joinPaths(dir, 'node_modules');
+                if (this.realPath(modules)) {
+                    const candidate = joinPaths(modules, linkName);
+                    const real = this.realPath(candidate);
+                    const realRoot = real && this.realPath(root);
+                    if (real) {
+                        const relative = relativePath(this.realPath(this.cacheDir) ?? this.cacheDir, real);
+                        const id = relative ? this.storePackageId(joinPaths(this.cacheDir, relative)) : null;
+                        const pkg = readPkg(candidate);
+                        if (id?.name === name && pkg?.name === name && pkg.version === id.version
+                            && isExactSemver(id.version) && !isNpmUrlStoreVersion(id.version)) {
+                            if (canUseLocalPackageForRange(range)) return null;
+                            if (localPackageMatchesRange(id.version, range)) {
+                                return { dir: real, resolvedVer: id.version, flat: true };
+                            }
+                        }
+                    }
+                    if (real && realRoot && isPathWithin(realRoot, real)) {
+                        const pkg = readPkg(candidate);
+                        if (pkg?.name === name && pkg.version && localPackageMatchesRange(pkg.version, range)) {
+                            return { dir: candidate, resolvedVer: pkg.version, flat: false };
+                        }
+                    }
+                }
+            }
+            if (dir === root) break;
+            dir = dirname(dir);
+        }
         return null;
     }
 
@@ -1228,11 +1287,11 @@ export class NpmHandler implements ProtocolHandler {
         return lookup;
     }
 
-    private selectLocalPackage(lookup: LocalPackageLookup, name: string, range: string, exactOnly = false) {
+    private selectLocalPackage(lookup: LocalPackageLookup, name: string, range: string) {
         const dir = lookup.packageDir;
         if (!dir) return null;
         const version = readPkg(dir)?.version;
-        if (exactOnly ? version !== range : !localPackageMatchesRange(version, range)) return null;
+        if (!localPackageMatchesRange(version, range)) return null;
         if (!lookup.binsIndexed) {
             this.indexBins(dir, `${name}@local`);
             lookup.binsIndexed = true;
@@ -1254,9 +1313,12 @@ export class NpmHandler implements ProtocolHandler {
         if (parent.startsWith('npm:')) {
             const resolvedLocal = this.resolvedParentLocalPath(parent);
             if (resolvedLocal) return this.findOwningPackageDir(resolvedLocal);
-            const { name, version } = parseNpmSpec(parent);
+            const { name, version, subpath } = parseNpmSpec(parent);
             if (isExactSemver(version)) {
                 const pkgDir = joinPaths(this.cacheDir, `${name}@${version}`);
+                if (subpath.startsWith('node_modules/') || subpath.includes('/node_modules/')) {
+                    return this.findOwningPackageDir(joinPaths(pkgDir, subpath));
+                }
                 if (fs.exists(joinPaths(pkgDir, 'package.json'))) return pkgDir;
             }
             return null;
@@ -1324,6 +1386,7 @@ export class NpmHandler implements ProtocolHandler {
         onProgress?: ProgressCallback,
         cyclePath: ReadonlySet<string> = EMPTY_CYCLE,
         sourceParentPath?: string,
+        bareName?: string,
     ): Flow<{ dir: string; resolvedVer: string }> {
         assertNpmPackageName(name);
         // Direct tarball URL (e.g. sheetjs CDN) — skip registry meta entirely.
@@ -1346,11 +1409,17 @@ export class NpmHandler implements ProtocolHandler {
                 return { dir: lockedDir, resolvedVer: locked };
             }
         }
-        // Parent-local install link (project or package node_modules) wins.
         const exactRange = stripLeadingV(version);
-        if (origin !== 'cache' || isExactSemver(exactRange)) {
+        if (origin === 'cache' && parent && bareName) {
+            const bundled = this.findBundledPackage(parent, bareName, name, exactRange, sourceParentPath);
+            if (bundled?.flat) {
+                yield* this.prepareInstalledPackage(name, bundled.resolvedVer, bundled.dir, onProgress, cyclePath);
+                return bundled;
+            }
+            if (bundled) return bundled;
+        } else if (origin !== 'cache') {
             const lookup = this.findLocal(name, parent, sourceParentPath);
-            const local = this.selectLocalPackage(lookup, name, exactRange, origin === 'cache');
+            const local = this.selectLocalPackage(lookup, name, exactRange);
             if (local) return local;
         }
         // Warm store hit for constrained ranges, without registry meta. `false`
