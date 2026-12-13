@@ -456,7 +456,7 @@ export function resolveMain(ctx: ResolveCtx): ResolvedPath | null {
         : ['index.js', 'index.mjs', 'index.cjs', 'index.ts'];
     for (const f of fallbacks) {
         const p = joinPaths(ctx.pkgDir, f);
-        if (fs.exists(p)) return { path: p };
+        if (isRegularFile(p)) return { path: p };
     }
     return null;
 }

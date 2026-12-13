@@ -8,6 +8,7 @@ import { yieldEventLoop } from './yield';
 const fs = import.meta.use('fs');
 const asyncfs = import.meta.use('asyncfs');
 const engine = import.meta.use('engine');
+const nativeError = import.meta.use('error');
 
 export const readText = (p: string) => {
     const v = getMemoryFile(p);
@@ -138,9 +139,11 @@ export function clearNegativeCache(): void {
 export function isMissingFileError(error: unknown): boolean {
     if (error === null || (typeof error !== 'object' && typeof error !== 'function')) return false;
     const code = Reflect.get(error, 'code');
-    if (code === 'ENOENT' || code === 'ENOTDIR' || code === -2 || code === -20) return true;
+    if (code === 'ENOENT' || code === 'ENOTDIR') return true;
+    const { ENOENT, ENOTDIR } = nativeError.errno;
+    if (code === ENOENT || code === ENOTDIR) return true;
     const errno = Reflect.get(error, 'errno');
-    return errno === -2 || errno === -20;
+    return errno === ENOENT || errno === ENOTDIR;
 }
 
 function tryIndex(base: string, exts: readonly string[]): string | null {

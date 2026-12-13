@@ -46,12 +46,11 @@ peer/optional link-if-present paths.
 (`node_modules/.deno/vite@7.3.6`); the package body one level below owns its
 files.
 
-## Package format classification (`pkg.ts`)
-
-A `.js` file with no manifest anywhere above it is CJS under `require()` and
-ESM under `import`. When the walk finds no package.json or deno.json, caches
-store the `'unresolved'` reason, not a format, so the answer stays
-context-dependent and cannot be poisoned across callers.
+Unversioned bare requests can resolve files in a local directory without a
+`package.json`. Lookup starts at the importer's directory and keeps file URL
+identity for these targets. Explicit `npm:` requests and versioned installs
+still require a manifest. Request operations select package conditions and
+subpath lookup rules. All JavaScript uses the same module pipeline.
 
 The `.bin` symlink writer and lock bin index use `getBinMap()` (safe keys);
 read-only lookups use `getLookupBinMap()` (arbitrary keys, containment enforced
@@ -61,7 +60,7 @@ on the target by `resolvePackageBinPath`).
 
 Only "does not exist" (npm/jsr 404/410, missing local file) is a resolution
 miss (`ErrorKind.ModuleNotFound` / `FileNotFound`, codes `MODULE_NOT_FOUND` /
-`ENOENT`). 5xx/403/429/DNS/TLS failures stay `NetworkError` so the CJS
+`ENOENT`). 5xx/403/429/DNS/TLS failures stay `NetworkError` so the
 resolution walk cannot swallow them.
 
 ## Materialization (`linker.ts`)
@@ -73,7 +72,7 @@ it still satisfies the range.
 
 ## Resolution misses
 
-`isResolutionMiss` distinguishes a true miss (fall through to CJS local FS /
+`isResolutionMiss` distinguishes a true miss (fall through to local FS /
 plain MODULE_NOT_FOUND) from policy or network errors, which must propagate.
 `require.resolve()` goes through `resolveForInspection` (cached-only): its
 store-miss error must be converted to a plain miss, never surfaced as a

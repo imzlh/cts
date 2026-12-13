@@ -2,8 +2,8 @@ import { ModuleOperation, requestOperation, effectiveConditions, type RuntimeCon
 import type { ProtocolHandler } from './base';
 import { guessFileKind } from './base';
 import { expectFetch, expectTarFiles, expectText, StepType, type Flow, type TarFile, type ProgressCallback } from '../../flow';
-import { fileUrlToPath, hasLeadingSlashDrive, joinPaths, dirname, basename, normalizePath, toPosixPath, pathRoot, cwd, schemeId, isPathWithin, relativePath } from '../../utils/path';
-import { readText, resolveFile, clearNegativeCache, ensureDir } from '../../utils/io';
+import { fileUrlToPath, hasLeadingSlashDrive, joinPaths, dirname, basename, normalizePath, toPosixPath, pathRoot, cwd, schemeId, isPathWithin, relativePath, toFileUrl } from '../../utils/path';
+import { readText, resolveFile, clearNegativeCache, ensureDir, isMissingFileError } from '../../utils/io';
 import { matchLatestVersion, latestVersion, latestRecordVersion, matchLatestRecordVersion, safeParse, fmtBytes, hashString, matchesIntegrity, hasSupportedIntegrity, isValidNpmPackageName, npmDepTarget, parseNpmAliasDep, errMsg, isDigitCode, hasSemverPrefix, isNpmUrlStoreVersion } from '../../utils/misc';
 import { readPkg, createCtx, resolveSubpath, resolveImports, getBinMap, resolvePackagePath, resolvePackageBinPath, isPackageSubpathBlockedByExports, isRootExportRuntimeless, packagePathNotExportedError, packageImportNotDefinedError, type ResolvedPath } from '../pkg';
 import { loadNpmConfig, npmAuthHeaders, type NpmConfig } from '../npm-config';
@@ -47,6 +47,12 @@ function symlinkFile(target: string, linkPath: string): void {
 }
 
 interface ParsedNpmSpec { name: string; version: string; subpath: string }
+
+interface LocalPackageLookup {
+    packageDir: string | null;
+    manifestlessDirs?: string[];
+    binsIndexed?: boolean;
+}
 
 function assertNpmPackageName(name: string): void {
     if (!isValidNpmPackageName(name)) {
@@ -418,7 +424,7 @@ export class NpmHandler implements ProtocolHandler {
     private npmCfg: NpmConfig | null = null;
     private readonly verCache = new Map<string, string>();
     /** Cache findLocal results per package name + lookup origin. */
-    private readonly localCache = new Map<string, string | null>();
+    private readonly localCache = new Map<string, LocalPackageLookup>();
     /** Cache findOwningPackageDir results per parent — same parent is looked up
      *  more than once per resolve() call (self-reference check, then local lookup). */
     private readonly ownerDirCache = new Map<string, string | null>();
@@ -741,11 +747,21 @@ export class NpmHandler implements ProtocolHandler {
         const origin = this.parentOrigin(parent, sourceParentPath);
         if (origin === 'cache') return null;
 
-        const local = this.findLocal(parsed.name, parent, sourceParentPath);
+        const lookup = this.findLocal(parsed.name, parent, sourceParentPath);
+        const { manifestlessDirs } = lookup;
+        if (manifestlessDirs && (spec === parsed.name || spec.startsWith(`${parsed.name}/`))) {
+            for (const pkgDir of manifestlessDirs) {
+                const resolved = resolveSubpath({ pkgDir, pkg: {}, operation }, parsed.subpath);
+                if (!resolved) continue;
+                const localPath = resolved.path;
+                return this.tryResolveLocalFile(localPath) ?? {
+                    specPath: toFileUrl(localPath), localPath, fileKind: resolved.fileKind ?? guessFileKind(localPath),
+                };
+            }
+        }
+        const local = this.selectLocalPackage(lookup, parsed.name, parsed.version);
         if (!local) return null;
-        const pkg = readPkg(local);
-        const resolvedVer = pkg?.version ?? parsed.version;
-        return this.resolvePkg(local, resolvedVer, parsed.name, parsed.subpath, operation, attr);
+        return this.resolvePkg(local.dir, local.resolvedVer, parsed.name, parsed.subpath, operation, attr);
     }
 
     tryResolveLocalFile(localPath: string): ModuleInfo | null {
@@ -1043,18 +1059,6 @@ export class NpmHandler implements ProtocolHandler {
         return this.toPackageModuleInfo(name, version, pkgDir, resolved);
     }
 
-    private localCacheKey(name: string, parent?: string, sourceParentPath?: string): string {
-        return `${name}\0${this.localLookupBase(parent, sourceParentPath)}`;
-    }
-
-    private localLookupBase(parent?: string, sourceParentPath?: string): string {
-        if (!parent) return cwd();
-        const owner = this.findOwningPackageDir(parent, sourceParentPath);
-        if (owner) return this.realPath(owner) ?? owner;
-        if (parent.startsWith('npm:')) return parent;
-        return dirname(this.parentFsPath(parent, sourceParentPath));
-    }
-
     private realPath(path: string): string | null {
         const hit = this.realPathCache.get(path);
         if (hit !== undefined) return hit;
@@ -1182,11 +1186,13 @@ export class NpmHandler implements ProtocolHandler {
         return origin;
     }
 
-    private findLocal(name: string, parent?: string, sourceParentPath?: string): string | null {
-        if (!isValidNpmPackageName(name)) return null;
-        const key = this.localCacheKey(name, parent, sourceParentPath);
+    private findLocal(name: string, parent?: string, sourceParentPath?: string): LocalPackageLookup {
+        const importer = parent?.startsWith('npm:') ? this.resolvedParentLocalPath(parent)
+            : parent ? this.parentFsPath(parent, sourceParentPath) : null;
+        const base = importer ? dirname(importer) : parent ? this.findOwningPackageDir(parent) ?? this.cacheDir : cwd();
+        const key = `${name}\0${base}`;
         const cached = this.localCache.get(key);
-        if (cached !== undefined) return cached;
+        if (cached) return cached;
 
         const search: string[] = [];
         const seen = new Set<string>();
@@ -1200,26 +1206,38 @@ export class NpmHandler implements ProtocolHandler {
             }
             this.pushNodeModulesSearchDirs(normBase, search, seen);
         };
-        if (parent) {
-            if (parent.startsWith('npm:')) addSearchBase(this.findOwningPackageDir(parent) ?? this.cacheDir);
-            else {
-                addSearchBase(dirname(this.parentFsPath(parent, sourceParentPath)));
-                addSearchBase(this.findOwningPackageDir(parent, sourceParentPath));
-            }
-        }
+        addSearchBase(base);
+        if (parent && importer) addSearchBase(this.findOwningPackageDir(parent, sourceParentPath));
         addSearchBase(cwd());
-        for (const sp of search) {
-            const p = joinPaths(sp, name);
+        const lookup: LocalPackageLookup = { packageDir: null };
+        for (const searchDir of search) {
+            const dir = joinPaths(searchDir, name);
             try {
-                if (fs.stat(p).isDirectory && fs.exists(joinPaths(p, 'package.json'))) {
-                    this.indexBins(p, `${name}@local`);
-                    this.localCache.set(key, p);
-                    return p;
-                }
-            } catch {}
+                if (!fs.stat(dir).isDirectory) continue;
+            } catch (error) {
+                if (!isMissingFileError(error)) throw error;
+                continue;
+            }
+            if (fs.exists(joinPaths(dir, 'package.json'))) {
+                lookup.packageDir = dir;
+                break;
+            }
+            (lookup.manifestlessDirs ??= []).push(dir);
         }
-        this.localCache.set(key, null);
-        return null;
+        this.localCache.set(key, lookup);
+        return lookup;
+    }
+
+    private selectLocalPackage(lookup: LocalPackageLookup, name: string, range: string, exactOnly = false) {
+        const dir = lookup.packageDir;
+        if (!dir) return null;
+        const version = readPkg(dir)?.version;
+        if (exactOnly ? version !== range : !localPackageMatchesRange(version, range)) return null;
+        if (!lookup.binsIndexed) {
+            this.indexBins(dir, `${name}@local`);
+            lookup.binsIndexed = true;
+        }
+        return { dir, resolvedVer: version ?? range };
     }
 
     private findOwningPackageDir(parent: string, sourceParentPath?: string): string | null {
@@ -1246,12 +1264,13 @@ export class NpmHandler implements ProtocolHandler {
         let dir = dirname(this.parentFsPath(parent, sourceParentPath));
         const root = pathRoot(dir);
         while (dir && dir !== root) {
-            const pkgPath = joinPaths(dir, 'package.json');
-            // Only a dotted store slot itself is disqualified (`.vite/deps`,
-            // `.deno/vite@7.3.6`); the package body one hop below it owns its
-            // files like any other node_modules package.
-            if (!isDotNodeModulesSlot(dir) && fs.exists(pkgPath)) return dir;
             const up = dirname(dir);
+            if (!isDotNodeModulesSlot(dir) && !dir.endsWith('/node_modules')) {
+                const packageRoot = up.endsWith('/node_modules');
+                if (packageRoot && basename(dir).startsWith('@')) return null;
+                if (fs.exists(joinPaths(dir, 'package.json'))) return dir;
+                if (packageRoot) return null;
+            }
             if (up === dir) break;
             dir = up;
         }
@@ -1328,20 +1347,11 @@ export class NpmHandler implements ProtocolHandler {
             }
         }
         // Parent-local install link (project or package node_modules) wins.
-        if (origin !== 'cache') {
-            const local = this.findLocal(name, parent, sourceParentPath);
-            const pkg = local ? readPkg(local) : null;
-            if (local && localPackageMatchesRange(pkg?.version, version)) {
-                return { dir: local, resolvedVer: pkg?.version ?? version };
-            }
-        }
         const exactRange = stripLeadingV(version);
-        if (isExactSemver(exactRange)) {
-            const local = this.findLocal(name, parent, sourceParentPath);
-            const pkg = local ? readPkg(local) : null;
-            if (local && pkg?.version === exactRange) {
-                return { dir: local, resolvedVer: exactRange };
-            }
+        if (origin !== 'cache' || isExactSemver(exactRange)) {
+            const lookup = this.findLocal(name, parent, sourceParentPath);
+            const local = this.selectLocalPackage(lookup, name, exactRange, origin === 'cache');
+            if (local) return local;
         }
         // Warm store hit for constrained ranges, without registry meta. `false`
         // excludes unconstrained ranges; see resolveUnconstrainedVersion().
