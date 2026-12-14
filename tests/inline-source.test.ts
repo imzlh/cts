@@ -609,6 +609,25 @@ Deno.test('cts runtime export accessors stay lazy across shared namespace cells'
             export function remove() { delete exports.value; }
         `],
         ['inline:accessor-replacement', `module.exports = require('inline:accessor-initial');`],
+        ['inline:lazy-result', `
+            export let reads = 0;
+            exports.stale = true;
+            Object.defineProperty(module, 'exports', {
+                configurable: true,
+                get() {
+                    if (this !== module) throw new Error('wrong receiver');
+                    if (++reads === 1) throw new Error('retry');
+                    return bytes ??= Buffer.from('wasm');
+                },
+            });
+            let bytes;
+            exports.stale = 'detached';
+            export const read = () => module.exports;
+            export function replace() {
+                Object.defineProperty(module, 'exports', { value: { first: 1 }, writable: true });
+                module.exports = { last: 2 };
+            }
+        `],
         ['inline:accessor-swap', `
             exports.first = 'first';
             exports.second = 'second';
@@ -642,6 +661,20 @@ Deno.test('cts runtime export accessors stay lazy across shared namespace cells'
     } });
     const unregister = [...sources].map(([specifier, source]) => runtime.inline.register(resolve(specifier), source));
     try {
+        const lazyLocation = resolve('inline:lazy-result');
+        throws(() => runtime.requireLocation(lazyLocation), /retry/);
+        const lazy = await runtime.evaluate(lazyLocation);
+        strictEqual(lazy.reads, 1);
+        strictEqual(lazy.stale, undefined);
+        const bytes = runtime.requireLocation(lazyLocation);
+        strictEqual(Buffer.isBuffer(bytes), true);
+        strictEqual(lazy.default, bytes);
+        strictEqual((lazy.read as () => unknown)(), bytes);
+        strictEqual(lazy.reads, 4);
+        (lazy.replace as () => void)();
+        strictEqual(lazy.first, undefined);
+        strictEqual(lazy.last, 2);
+        strictEqual(runtime.requireLocation(lazyLocation), lazy.default);
         const consumer = await runtime.evaluate(resolve('inline:accessor-consumer'));
         const bundle = await runtime.evaluate(resolve('inline:accessor-bundle'));
         const initial = await runtime.evaluate(resolve('inline:accessor-initial'));

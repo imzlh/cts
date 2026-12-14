@@ -21,7 +21,7 @@ interface ModuleBinding {
 
 export interface ModuleResultCapability {
     initialize(value: unknown): void;
-    replace(value: unknown): void;
+    replace(value: unknown, getter?: () => unknown): void;
     export(name: string, value: unknown): boolean;
     exportGetter(name: string, getter: () => unknown): boolean;
     enableOpenExports(): void;
@@ -39,6 +39,7 @@ export class ModuleRecord {
     #evaluationError: unknown;
     #hasEvaluationError = false;
     #hasResultReplacement = false;
+    #resultGetter: (() => unknown) | undefined;
     #occurrences = new Map<number, ModuleBinding>();
     #nativeTargets = new Map<number, ModuleRecord>();
     #nativeHandle: NativeModuleHandle;
@@ -241,7 +242,7 @@ export class ModuleRecord {
         this.assertUsable(authority);
         return Object.freeze({
             initialize: (value: unknown) => this.initializeResult(authority, value),
-            replace: (value: unknown) => this.replaceResult(authority, value),
+            replace: (value: unknown, getter?: () => unknown) => this.replaceResult(authority, value, getter),
             export: (name: string, value: unknown) => this.publishExport(authority, name, value),
             exportGetter: (name: string, getter: () => unknown) => this.publishExportGetter(authority, name, getter),
             enableOpenExports: () => this.#nativeHandle.enableOpenExports(),
@@ -318,11 +319,11 @@ export class ModuleRecord {
         try {
             this.#nativeHandle.evalSync();
             this.evaluationResult(authority);
-            return this.readResult();
         } catch (error) {
             this.markFailed(authority, error);
             throw error;
         }
+        return this.readResult();
     }
 
     evaluationErrorValue(authority: object): unknown {
@@ -353,6 +354,7 @@ export class ModuleRecord {
     }
 
     private readResult(): unknown {
+        if (this.#resultGetter) return this.#resultGetter();
         if (this.#hasResultReplacement || this.state === ModuleRecordState.Evaluating ||
             this.state === ModuleRecordState.EvaluatingAsync) {
             if (this.#nativeHandle.hasResult) return this.#nativeHandle.result;
@@ -369,10 +371,11 @@ export class ModuleRecord {
         this.#nativeHandle.setResult(value);
     }
 
-    private replaceResult(authority: object, value: unknown): void {
+    private replaceResult(authority: object, value: unknown, getter?: () => unknown): void {
         this.assertAuthority(authority);
         this.assertUsable(authority);
         this.#nativeHandle.setResult(value);
+        this.#resultGetter = getter;
         this.#hasResultReplacement = true;
     }
 
