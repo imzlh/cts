@@ -580,6 +580,7 @@ export class ModuleResolver {
             if (this.disabled.has(proto)) throw err(ErrorKind.ProtocolDisabled, `Protocol "${proto}:" is disabled`);
             const h = this.handlers.get(proto);
             if (!h) throw err(ErrorKind.ProtocolDisabled, `No handler for protocol "${proto}:"`);
+            if (h instanceof BlobHandler) return await h.resolveAsync(spec);
             if (h instanceof NpmHandler && sourceParentPath !== undefined) {
                 return await runAsync(h.resolve(spec, parent, attr, onProgress, sourceParentPath));
             }
