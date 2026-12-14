@@ -1,6 +1,7 @@
 import { readText, readBytes, pathExistsSync, pathExists, ensureDir, ensureDirAsync, writeText, unTarGz, type TarFile, fmtBytes, isEnabled, log, getMemoryFile, errMsg } from './utils';
 import { createCurlTarget, getCurlInitHook } from './utils/curl';
 import { err, ErrorKind, isErrorKind, type CodedError } from './errors';
+import { writeAtomically } from './pack/integrity';
 
 const fs = import.meta.use('fs');
 const engine = import.meta.use('engine');
@@ -47,6 +48,7 @@ export interface FsWriteBytesStep {
     type: StepType.FS_WRITE_BYTES;
     path: string;
     data: Uint8Array | ArrayBuffer;
+    atomic?: boolean;
 }
 
 export interface FsEnsureDirStep {
@@ -275,7 +277,9 @@ function executeSync(step: Step): StepResult {
             writeText(step.path, step.text);
             return undefined;
         case StepType.FS_WRITE_BYTES:
-            fs.writeFile(step.path, step.data);
+            if (step.atomic) {
+                writeAtomically(step.path, step.data instanceof Uint8Array ? step.data : new Uint8Array(step.data), ensureDir);
+            } else fs.writeFile(step.path, step.data);
             return undefined;
         case StepType.FS_ENSURE_DIR:
             ensureDir(step.path);
@@ -297,20 +301,31 @@ function executeSync(step: Step): StepResult {
     }
 }
 
-async function writeFileAsync(path: string, data: Uint8Array | ArrayBuffer): Promise<void> {
+async function writeFileAsync(path: string, data: Uint8Array | ArrayBuffer, atomic = false): Promise<void> {
     const bytes = data instanceof ArrayBuffer
         ? new Uint8Array(data)
         : data.buffer instanceof ArrayBuffer
             ? new Uint8Array(data.buffer, data.byteOffset, data.byteLength)
             : new Uint8Array(data);
-    const file = await asyncfs.open(path, 'w');
+    const file = atomic ? await asyncfs.mkstemp(`${path}.XXXXXX`) : await asyncfs.open(path, 'w');
+    const temporary = atomic ? file.path : undefined;
     try {
-        let off = 0;
-        while (off < bytes.byteLength) {
-            off += await file.write(bytes.subarray(off));
+        try {
+            let offset = 0;
+            while (offset < bytes.byteLength) {
+                const written = await file.write(bytes.subarray(offset));
+                if (!written) throw new Error(`Failed to write ${path}`);
+                offset += written;
+            }
+        } finally {
+            await file.close();
         }
-    } finally {
-        await file.close();
+        if (temporary) await asyncfs.rename(temporary, path);
+    } catch (error) {
+        if (temporary) {
+            try { await asyncfs.unlink(temporary); } catch {}
+        }
+        throw error;
     }
 }
 
@@ -333,7 +348,7 @@ async function executeAsync(step: Step): Promise<StepResult> {
             await writeFileAsync(step.path, engine.encodeString(step.text));
             return undefined;
         case StepType.FS_WRITE_BYTES:
-            await writeFileAsync(step.path, step.data);
+            await writeFileAsync(step.path, step.data, step.atomic);
             return undefined;
         case StepType.FS_ENSURE_DIR:
             await ensureDirAsync(step.path);

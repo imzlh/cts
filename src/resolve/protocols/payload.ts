@@ -57,7 +57,7 @@ function* writePayload(path: string, bytes: PayloadBytes): Flow<string> {
     const exists = yield { type: StepType.FS_EXISTS, path };
     if (!exists) {
         yield { type: StepType.FS_ENSURE_DIR, path: dirname(path) };
-        yield { type: StepType.FS_WRITE_BYTES, path, data: bytes };
+        yield { type: StepType.FS_WRITE_BYTES, path, data: bytes, atomic: true };
     }
     return path;
 }

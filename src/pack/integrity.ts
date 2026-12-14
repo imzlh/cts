@@ -3,9 +3,7 @@
 import { dirname } from '../utils/path';
 
 const fs = import.meta.use('fs');
-const os = import.meta.use('os');
-
-let tempSeq = 0;
+const crypto = import.meta.use('crypto');
 
 export function bytesEqual(actual: Uint8Array, expected: Uint8Array): boolean {
     if (actual.byteLength !== expected.byteLength) return false;
@@ -34,11 +32,6 @@ export function writeAll(fd: number, bytes: Uint8Array): void {
     }
 }
 
-function tempBeside(path: string): string {
-    const pid = typeof os.pid === 'number' || typeof os.pid === 'string' ? String(os.pid) : 'runtime';
-    return `${path}.tmp-${pid}-${Date.now()}-${tempSeq++}`;
-}
-
 /** Keep the previous file intact if native atomic replacement fails. */
 export function writeAtomically(path: string, bytes: Uint8Array, ensureParent: (dir: string) => void): void {
     writeTempAtomically(path, fd => writeAll(fd, bytes), ensureParent, bytes);
@@ -62,7 +55,7 @@ function writeTempAtomically(
 ): void {
     const dir = dirname(path);
     if (dir !== '.') ensureParent(dir);
-    const tempPath = tempBeside(path);
+    const tempPath = `${path}.tmp-${crypto.randomUUID()}`;
     let fd: number | null = fs.open(tempPath, 'wx', 0o600);
     try {
         write(fd);
