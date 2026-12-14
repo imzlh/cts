@@ -492,6 +492,7 @@ export class UnifiedCompiler {
         if (!this.options.onLinked) return;
         const locations = Object.freeze(records.map(record => context.locations.get(record.id)!));
         try { this.options.onLinked(locations); } catch { /* Observers cannot undo publication. */ }
+        this.assertActive();
     }
 
     private ensure(location: SourceLocation): ModuleRecord {
