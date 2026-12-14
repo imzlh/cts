@@ -105,6 +105,7 @@ function importUrlFor(specifier: string, parent: string, runtime: V4Runtime): st
 }
 
 function resolveError(specifier: string, parent: string, cause: unknown, kind: ErrorKind, runtime: V4Runtime): Error {
+    if (kind === ErrorKind.PermissionError && cause instanceof Error) return cause;
     const inner = cause instanceof Error ? Reflect.get(cause, 'code') : undefined;
     const specific = typeof inner === 'string' && inner.startsWith('ERR_') ? inner : undefined;
     const isMiss = kind === ErrorKind.ModuleNotFound || kind === ErrorKind.FileNotFound;

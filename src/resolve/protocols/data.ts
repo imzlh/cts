@@ -37,7 +37,8 @@ function hexValue(byte: number): number {
     return lower >= 97 && lower <= 102 ? lower - 87 : -1;
 }
 
-function decodeDataPayload(parsed: DataParsed): Uint8Array {
+export function resolveDataPayload(spec: string): { type: string; bytes: Uint8Array } {
+    const parsed = parseDataUrl(spec);
     const bytes = engine.encodeString(parsed.data);
     let written = 0;
     for (let index = 0; index < bytes.length; index++) {
@@ -56,12 +57,12 @@ function decodeDataPayload(parsed: DataParsed): Uint8Array {
     const decoded = bytes.subarray(0, written);
     if (parsed.isBase64) {
         try {
-            return algorithm.base64DecodeLoose(algorithm.latin1DecodeLoose(decoded));
+            return { type: parsed.mime, bytes: algorithm.base64DecodeLoose(algorithm.latin1DecodeLoose(decoded)) };
         } catch (e) {
             throw err(ErrorKind.Generic, `data: base64 decode failed: ${errMsg(e)}`);
         }
     }
-    return decoded;
+    return { type: parsed.mime, bytes: decoded };
 }
 
 /** Digest of the full data: URL. Keying by digest instead of the raw URL
@@ -86,11 +87,10 @@ export class DataHandler implements ProtocolHandler {
         const cached = this.resolved.get(key);
         if (cached !== undefined && cached.specPath === spec) return cached;
 
-        const parsed = parseDataUrl(spec);
-        const bytes = decodeDataPayload(parsed);
-        const localPath = yield* materializePayload(this.cfg.cacheDir, 'data', spec, mimeToExt(parsed.mime, IMAGE_EXT), bytes);
+        const { type, bytes } = resolveDataPayload(spec);
+        const localPath = yield* materializePayload(this.cfg.cacheDir, 'data', spec, mimeToExt(type, IMAGE_EXT), bytes);
 
-        const info: ModuleInfo = { specPath: spec, localPath, fileKind: mimeToKind(parsed.mime) };
+        const info: ModuleInfo = { specPath: spec, localPath, fileKind: mimeToKind(type) };
         this.resolved.set(key, info);
         return info;
     }

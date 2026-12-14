@@ -30,6 +30,7 @@ const engine = import.meta.use('engine');
 
 export interface V4RuntimeOptions extends ModuleHostOptions {
     readonly loader: SourceLoader;
+    readonly nativeModules?: boolean;
     readonly driver?: NativeModuleDriver;
     readonly transformer?: Transformer;
     readonly importScanner?: ImportScanner;
@@ -125,6 +126,7 @@ export class V4Runtime {
 
     private readonly locations = new Map<string, SourceLocation>();
     private readonly conditions: readonly string[];
+    private readonly nativeModules: boolean;
     private entryRef: string | undefined;
     private linkedObserver: ((location: SourceLocation) => void) | undefined;
     private hookDisposer: (() => boolean) | undefined;
@@ -132,6 +134,7 @@ export class V4Runtime {
 
     constructor(options: V4RuntimeOptions) {
         this.conditions = Object.freeze([...(options.conditions ?? [])]);
+        this.nativeModules = options.nativeModules !== false;
         this.inline = new InlineSourceLoader(options.loader);
         this.loader = new LocationLoader(this.inline, this.locations, this);
         this.graph = new ModuleGraph(options.driver ?? new EngineModuleDriver());
@@ -253,9 +256,11 @@ export class V4Runtime {
         meta.filename = toHostPath(localPath);
         meta.dirname = toHostPath(dirname(localPath));
         meta.main = resolved.specPath === this.entryRef;
-        meta.use = import.meta.use;
-        meta.register = import.meta.register;
-        meta.module = import.meta.module;
+        if (this.nativeModules) {
+            meta.use = import.meta.use;
+            meta.register = import.meta.register;
+            meta.module = import.meta.module;
+        }
         if (resolved.lang !== undefined && meta.lang === undefined) meta.lang = resolved.lang;
         const self = resolved.specPath;
         meta.resolve = (specifier: string, parent?: string, attributes?: Record<string, string>) => {
