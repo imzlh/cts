@@ -2405,7 +2405,7 @@ export class NpmHandler implements ProtocolHandler {
             }
         }
         if (pkgJsonFile) {
-            yield { type: StepType.FS_WRITE_BYTES, path: pkgJsonTarget, data: pkgJsonFile.content };
+            yield { type: StepType.FS_WRITE_BYTES, path: pkgJsonTarget, data: pkgJsonFile.content, atomic: true };
             if (pkgJsonFile.mode & 0o111) {
                 chmodQuietly(pkgJsonTarget, pkgJsonFile.mode & 0o777);
             }
