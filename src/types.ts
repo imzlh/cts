@@ -196,6 +196,8 @@ export interface ConfigOptions {
     // node_modules materialization (see NodeModulesMode)
     nodeModulesMode?: NodeModulesMode;
     // JSX options
+    jsx?:             'react-jsx' | 'react-jsxdev';
+    jsxImportSource?: string;
     jsxPragma?:     string;   // JSX element factory (default: React.createElement)
     jsxFragmentPragma?: string; // JSX fragment factory (default: React.Fragment)
 }

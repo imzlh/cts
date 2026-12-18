@@ -298,6 +298,147 @@ interface TokenRange {
     endTokenIndex: number;
 }
 
+function scopeAt(scopes: Scopes, tokenIndex: number, functionOnly = false): Scopes[number] | undefined {
+    // Sucrase records scopes in ascending end-token order. Find the first
+    // containing end position, then choose the narrowest scope among scopes
+    // that close at the same token. The parser's lexical scopes are nested, so
+    // no later-ending scope can be narrower than a containing earlier one.
+    let low = 0;
+    let high = scopes.length;
+    while (low < high) {
+        const middle = (low + high) >>> 1;
+        if (scopes[middle]!.endTokenIndex <= tokenIndex) low = middle + 1;
+        else high = middle;
+    }
+    for (let index = low; index < scopes.length;) {
+        const endTokenIndex = scopes[index]!.endTokenIndex;
+        let result: Scopes[number] | undefined;
+        do {
+            const scope = scopes[index]!;
+            if ((!functionOnly || scope.isFunctionScope) && scope.startTokenIndex <= tokenIndex &&
+                (!result || scope.startTokenIndex > result.startTokenIndex)) {
+                result = scope;
+            }
+            index++;
+        } while (index < scopes.length && scopes[index]!.endTokenIndex === endTokenIndex);
+        if (result) return result;
+    }
+    return undefined;
+}
+
+function bindingCoversToken(binding: ReturnType<typeof parse>['tokens'][number],
+    bindingIndex: number, useIndex: number, scopes: Scopes): boolean {
+    if (isTopLevelDeclaration(binding)) return true;
+    const functionScoped = isFunctionScopedDeclaration(binding);
+    if (!functionScoped && !isBlockScopedDeclaration(binding)) return false;
+    let scope = scopeAt(scopes, bindingIndex);
+    if (functionScoped && scope && !scope.isFunctionScope) scope = scopeAt(scopes, bindingIndex, true);
+    // If the parser did not expose the declaration's scope, keep the source
+    // open rather than breaking runtime exports through a shadowing binding.
+    if (!scope) return true;
+    return scope.startTokenIndex <= useIndex && scope.endTokenIndex > useIndex;
+}
+
+function referencesRuntimeExports(source: string, file: ReturnType<typeof parse>): boolean {
+    const { tokens, scopes } = file;
+    const declarations = new Map<string, number[]>();
+    for (let index = 0; index < tokens.length; index++) {
+        const token = tokens[index];
+        if (!token || token.type !== tt.name || token.isType ||
+            token.identifierRole === null || token.identifierRole === IdentifierRole.Access ||
+            token.identifierRole === IdentifierRole.ExportAccess || token.identifierRole === IdentifierRole.ImportAccess ||
+            token.identifierRole === IdentifierRole.ObjectShorthand) continue;
+        const name = source.slice(token.start, token.end);
+        if (name !== 'module' && name !== 'exports' && name !== 'eval') continue;
+        const indices = declarations.get(name);
+        if (indices) indices.push(index);
+        else declarations.set(name, [index]);
+    }
+    const resolvesToHost = (name: string, useIndex: number): boolean => {
+        for (const bindingIndex of declarations.get(name) ?? []) {
+            if (bindingCoversToken(tokens[bindingIndex]!, bindingIndex, useIndex, scopes)) return false;
+        }
+        return true;
+    };
+    for (let index = 0; index < tokens.length; index++) {
+        const token = tokens[index];
+        if (!token || token.type !== tt.name || token.isType) continue;
+        const name = source.slice(token.start, token.end);
+        if (name !== 'module' && name !== 'exports' && name !== 'eval') continue;
+        if (token.identifierRole !== IdentifierRole.Access && token.identifierRole !== IdentifierRole.ExportAccess &&
+            token.identifierRole !== IdentifierRole.ObjectShorthand) continue;
+        const previous = tokens[index - 1];
+        if (name !== 'eval' && (previous?.type === tt.dot || previous?.type === tt.questionDot)) continue;
+        if (!resolvesToHost(name, index)) continue;
+        if (name !== 'eval') return true;
+        if (tokens[index + 1]?.type === tt.parenL) return true;
+    }
+    return false;
+}
+
+function completionBindingName(
+    sources: readonly { source: string; file: ReturnType<typeof parse> }[],
+): string {
+    const prefix = '__ctsModuleExportsComplete';
+    const used = new Set<string>();
+    for (const { source, file } of sources) {
+        for (const token of file.tokens) {
+            if (token.type !== tt.name ||
+                (!source.startsWith(prefix, token.start) && source.charCodeAt(token.start) !== 0x5c)) continue;
+            const name = getIdentifierName(source, token);
+            if (name.startsWith(prefix)) used.add(name);
+        }
+    }
+    for (let index = 0; ; index++) {
+        const name = `${prefix}${index}`;
+        if (!used.has(name)) return name;
+    }
+}
+
+export interface RuntimeExportAnalysis {
+    readonly openExports: boolean;
+    readonly completionBinding?: string;
+}
+
+/** Analyze runtime CommonJS exports and choose a collision-free completion binding. */
+export function analyzeRuntimeExports(source: string, ...additionalSources: readonly string[]): RuntimeExportAnalysis {
+    let file: ReturnType<typeof parse> | undefined;
+    try {
+        file = parse(source, true, false, false);
+    } catch {
+        file = undefined;
+    }
+    const openExports = file === undefined || referencesRuntimeExports(source, file);
+    if (!openExports) return { openExports: false };
+
+    const parsed = new Map<string, ReturnType<typeof parse>>();
+    if (file) parsed.set(source, file);
+    for (const additional of additionalSources) {
+        if (parsed.has(additional)) continue;
+        try {
+            parsed.set(additional, parse(additional, true, true, false));
+        } catch {
+            // Invalid source cannot contribute a binding that would compile.
+        }
+    }
+    const sources = [...parsed].map(([source, file]) => ({ source, file }));
+    return {
+        openExports: true,
+        completionBinding: completionBindingName(sources),
+    };
+}
+
+/** Whether source references the lexical CommonJS hosts that can publish names at runtime. */
+export function mayCreateRuntimeExports(source: string): boolean {
+    let file: ReturnType<typeof parse>;
+    try {
+        file = parse(source, true, false, false);
+    } catch {
+        return true;
+    }
+    return referencesRuntimeExports(source, file);
+}
+
 function findRequireShadowScopes(source: string, tokens: Tokens, scopes: Scopes): TokenRange[] {
     const ranges = new Set<TokenRange>();
     const scopeStack: Scopes = [];

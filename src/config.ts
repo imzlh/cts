@@ -147,6 +147,8 @@ interface ConfigJson {
     compilerOptions?: {
         paths?: unknown;
         baseUrl?: unknown;
+        jsx?: unknown;
+        jsxImportSource?: unknown;
     };
     imports?: unknown;
     scopes?: unknown;
@@ -154,6 +156,11 @@ interface ConfigJson {
     cts?: {
         nodeModulesMode?: unknown;
     };
+}
+
+function applyJsxCompilerOptions(cfg: Partial<ConfigOptions>, options: ConfigJson['compilerOptions']): void {
+    if (options?.jsx === 'react-jsx' || options?.jsx === 'react-jsxdev') cfg.jsx = options.jsx;
+    if (typeof options?.jsxImportSource === 'string') cfg.jsxImportSource = options.jsxImportSource;
 }
 
 function filterPathAliases(raw: unknown): Record<string, string[]> | undefined {
@@ -412,6 +419,7 @@ export function loadConfigFile(dir: string): Partial<ConfigOptions> {
         if (!foundTsconfig && fs.exists(tsP)) {
             const ts = readJson(tsP);
             if (ts) {
+                applyJsxCompilerOptions(cfg, ts.compilerOptions);
                 const paths = filterPathAliases(ts.compilerOptions?.paths);
                 if (paths) cfg.pathAliases = paths;
                 if (typeof ts.compilerOptions?.baseUrl === 'string') {
@@ -434,6 +442,7 @@ export function loadConfigFile(dir: string): Partial<ConfigOptions> {
                 foundDeno = true;
                 break;
             }
+            applyJsxCompilerOptions(cfg, dc.compilerOptions);
             if (dc.imports) {
                 cfg.importMap = { ...cfg.importMap, ...filterImports(dc.imports, d) };
             }

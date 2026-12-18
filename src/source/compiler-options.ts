@@ -16,6 +16,7 @@ export function createCompilerCache(
         artifactCache: new ArtifactCache(config.cacheDir),
         transformKey: JSON.stringify([
             revision, backend,
+            config.jsx, config.jsxImportSource,
             config.jsxPragma, config.jsxFragmentPragma,
         ]),
     };

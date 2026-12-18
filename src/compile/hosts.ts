@@ -1,13 +1,36 @@
 import type { ModuleRecord, ModuleResultCapability } from '../graph/record';
 import type { ModuleHostFacade, ModuleHostOptions, ModuleRequire, SourceLocation } from '../load/providers';
 import { ModuleRecordState } from '../model/module';
-import { dirname } from '../utils/path';
+import { dirname, toHostPath } from '../utils/path';
+import { parse } from '../../deps/sucrase/src/parser';
+import { getIdentifierName } from '../../deps/sucrase/src/util/getLiteralName';
+import { TokenType } from '../../deps/sucrase/src/parser/tokenizer/types';
 
 const engine = import.meta.use('engine');
 
 export interface ModuleHosts {
     readonly module: ModuleHostFacade;
     readonly exports: Record<string, unknown>;
+    readonly complete: () => void;
+}
+
+export function moduleCompletionBindingName(...sources: readonly string[]): string {
+    const names = new Set<string>();
+    for (const source of sources) {
+        try {
+            const { tokens } = parse(source, true, true, false);
+            for (const token of tokens) {
+                if (token.type === TokenType.name) names.add(getIdentifierName(source, token));
+            }
+        } catch {
+            // A failed parse cannot be compiled by the same source pipeline.
+        }
+    }
+    const prefix = '__ctsModuleExportsComplete';
+    for (let index = 0; ; index++) {
+        const name = `${prefix}${index}`;
+        if (!names.has(name)) return name;
+    }
 }
 
 export function createModuleHosts(
@@ -16,14 +39,25 @@ export function createModuleHosts(
     result: ModuleResultCapability,
     rawRequire: (specifier: string) => unknown,
     resolve: (specifier: string) => string,
+    exposeInitialExports: boolean,
     options?: ModuleHostOptions,
 ): ModuleHosts {
-    const filename = location.localPath ?? location.specPath;
-    const initialExports = Object.create(null) as Record<string, unknown>;
+    // Resolver paths use CTS's canonical slash spelling. Node's CommonJS
+    // metadata is a host-facing API, however, and Windows callers expect the
+    // native separator in __filename/__dirname (the same contract as
+    // import.meta.filename). Keep protocol identities untouched.
+    const filename = toHostPath(location.localPath ?? location.specPath);
+    const initialExports: Record<string, unknown> = {};
     const publishedNames = new Set<string>();
     const pendingPublications = new Map<string, object>();
     let revision = 0;
     let publishingInitial = true;
+    let hasInitialExports = false;
+    let hasReplacement = false;
+    let currentReplacement: unknown;
+    let currentReplacementGetter: (() => unknown) | undefined;
+    let finalizing = false;
+    let finalized = false;
 
     const publishProperty = (key: string, descriptor: PropertyDescriptor | undefined, receiver: object): void => {
         if (descriptor?.enumerable !== true) {
@@ -37,7 +71,9 @@ export function createModuleHosts(
         if (published) publishedNames.add(key);
     };
     const publishInitial = (key: string | symbol): void => {
-        if (typeof key !== 'string' || key === 'default' || !publishingInitial) return;
+        if (!publishingInitial) return;
+        hasInitialExports = true;
+        if (typeof key !== 'string' || key === 'default') return;
         const currentRevision = revision;
         const publication = {};
         pendingPublications.set(key, publication);
@@ -61,13 +97,18 @@ export function createModuleHosts(
             return changed;
         },
     });
+    currentReplacement = exportsObject;
     result.initialize(exportsObject);
-    result.export('default', exportsObject);
+    if (exposeInitialExports) result.export('default', exportsObject);
 
     function replace(value: unknown, getter?: () => unknown): void {
         const currentRevision = ++revision;
         publishingInitial = value === exportsObject;
+        hasReplacement = true;
+        currentReplacement = value;
+        currentReplacementGetter = getter;
         result.replace(value, getter);
+        if (finalizing) return;
         if (getter) {
             result.exportGetter('default', getter);
             for (const key of publishedNames) result.export(key, undefined);
@@ -109,12 +150,67 @@ export function createModuleHosts(
         }
     }
 
+    const complete = (): void => {
+        if (finalizing || finalized) return;
+        finalizing = true;
+        try {
+            const replacement = currentReplacementGetter
+                ? currentReplacementGetter()
+                : currentReplacement;
+            const properties = replacement !== null &&
+                (typeof replacement === 'object' || typeof replacement === 'function')
+                ? replacement as Record<string, unknown>
+                : undefined;
+            const namespace = properties !== undefined && engine.isModuleNamespaceObject(replacement);
+            const exports = new Map<string, PropertyDescriptor>();
+            if (properties) {
+                for (const key of Object.keys(properties)) {
+                    if (key === 'default') continue;
+                    const descriptor = namespace
+                        ? engine.getModuleNamespaceExportDescriptor(properties, key)
+                        : Reflect.getOwnPropertyDescriptor(properties, key);
+                    if (descriptor?.enumerable === true) {
+                        if (namespace) {
+                            exports.set(key, descriptor);
+                        } else {
+                            let value: unknown;
+                            try {
+                                value = Reflect.get(properties, key);
+                            } catch {
+                                value = undefined;
+                            }
+                            exports.set(key, { value, enumerable: true });
+                        }
+                    }
+                }
+            }
+
+            for (const key of publishedNames) {
+                if (exports.has(key)) continue;
+                result.export(key, undefined);
+                publishedNames.delete(key);
+            }
+            for (const [key, descriptor] of exports) {
+                if (namespace) {
+                    publishProperty(key, descriptor, properties!);
+                } else if (result.export(key, descriptor.value)) {
+                    publishedNames.add(key);
+                }
+            }
+            finalized = true;
+        } finally {
+            finalizing = false;
+        }
+    };
+
     const require = Object.assign(rawRequire, { resolve });
     const module: ModuleHostFacade = new Proxy<ModuleHostFacade>({
         id: options?.moduleId?.(location) ?? location.specPath,
         filename,
         dirname: dirname(filename),
         get loaded() { return record.state === ModuleRecordState.Evaluated; },
+        get hasExports() { return hasInitialExports; },
+        get hasReplacement() { return hasReplacement; },
         require,
         exports: exportsObject,
     }, {
@@ -141,5 +237,6 @@ export function createModuleHosts(
     return {
         module,
         exports: exportsObject,
+        complete,
     };
 }

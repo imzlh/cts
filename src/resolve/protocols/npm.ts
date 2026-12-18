@@ -1585,15 +1585,18 @@ export class NpmHandler implements ProtocolHandler {
         this.linkCacheAlias(name, dir);
         this.indexBins(dir, `${name}@${ver}`, true);
         // Warm re-cache: complete package-local views skip recursive dep walks.
+        const nextPath = new Set(cyclePath);
+        nextPath.add(key);
         if (this.isPackageViewComplete(dir)) {
             this.dependenciesChecked.add(key);
         } else {
-            const nextPath = new Set(cyclePath);
-            nextPath.add(key);
             yield* this.installDependencies(name, ver, dir, onProgress, nextPath);
             yield* this.installPeerDeps(dir, name, ver, onProgress, nextPath);
-            yield* this.installOptionalDeps(dir, onProgress, nextPath);
         }
+        // Optional dependencies do not make a package view incomplete, but a
+        // complete view can still be a freshly extracted package whose
+        // supported platform binary has not been linked yet.
+        yield* this.installOptionalDeps(dir, onProgress, nextPath);
         this.queueLifecycleScripts(name, ver, dir);
         // Mark prepared only after deps succeed so a failed github: child can
         // retry on the next resolve instead of leaving a hollow package.

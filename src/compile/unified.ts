@@ -20,12 +20,13 @@ import type {
 } from '../load/providers';
 import { SourceCacheMode } from '../load/providers';
 import { sourceLocationUrl } from '../load/location';
-import { createModuleHosts, type ModuleHosts } from './hosts';
+import { createModuleHosts, moduleCompletionBindingName, type ModuleHosts } from './hosts';
 import { prepareWasmPayload } from './wasm-payload';
 import { Transformer } from '../source/transform';
 import type { SourceMapInput } from '../source/source-map';
 import type { ArtifactCache, CompiledArtifact } from '../source/artifact';
 import { ImportScanner, type SourceAnalysisHint } from '../import-scanner';
+import { analyzeRuntimeExports } from '../scan';
 import { tryLoadOxc } from '../oxc';
 
 const engine = import.meta.use('engine');
@@ -42,9 +43,17 @@ const HOST_NAMES = Object.freeze([
 ]);
 const JSON_HOST_NAMES = Object.freeze([...HOST_NAMES, '__cts_parse_json']);
 
-function moduleHostNames(payloadKind: PayloadKind, bindings?: Readonly<Record<string, unknown>>): readonly string[] {
+function moduleHostNames(
+    payloadKind: PayloadKind,
+    bindings?: Readonly<Record<string, unknown>>,
+    completionBinding?: string,
+): readonly string[] {
     const names = payloadKind === PayloadKind.Json ? JSON_HOST_NAMES : HOST_NAMES;
-    return bindings === undefined ? names : [...names, ...Object.keys(bindings)];
+    return [
+        ...names,
+        ...(bindings === undefined ? [] : Object.keys(bindings)),
+        ...(completionBinding === undefined ? [] : [completionBinding]),
+    ];
 }
 
 function sourceOccurrence(request: ImportRequest, ordinal: number): number | undefined {
@@ -100,6 +109,8 @@ type BuildResponse = SourceSnapshot | SourceLocation;
 
 interface PreparedSource {
     readonly source: string | Uint8Array;
+    readonly openExports: boolean;
+    readonly completionBinding?: string;
     readonly sourceMap?: SourceMapInput;
     readonly bindings?: Readonly<Record<string, unknown>>;
     readonly requests?: readonly ImportRequest[];
@@ -196,7 +207,8 @@ export class UnifiedCompiler {
     ): void {
         const source = artifact ? undefined : this.prepareSource(location, snapshot, analysis);
         const requests = artifact?.requests ?? this.scanRequests(location, source!);
-        const hostNames = moduleHostNames(location.payloadKind, source?.bindings);
+        const completionBinding = artifact?.completionBinding ?? source?.completionBinding;
+        const hostNames = moduleHostNames(location.payloadKind, source?.bindings, completionBinding);
         const transaction = this.options.graph.begin();
         try {
             this.transformer.restoreSourceMap(location.specPath, artifact?.sourceMap ?? source?.sourceMap);
@@ -221,7 +233,10 @@ export class UnifiedCompiler {
             }
             if (!artifact && cacheKey) {
                 this.options.artifactCache?.store(cacheKey, {
-                    bytecode: transaction.dump(record), requests, sourceMap: source?.sourceMap,
+                    bytecode: transaction.dump(record), requests,
+                    openExports: source?.openExports ?? false,
+                    completionBinding: source?.completionBinding,
+                    sourceMap: source?.sourceMap,
                 });
             }
         } finally {
@@ -522,7 +537,8 @@ export class UnifiedCompiler {
         const artifact = prefetched?.artifact ?? (!prefetched && context.useArtifacts && cacheKey
             ? this.options.artifactCache?.load(cacheKey) : undefined);
         const prepared = prefetched?.source ?? (artifact ? undefined : this.prepareSource(location, snapshot));
-        const hostNames = moduleHostNames(location.payloadKind, prepared?.bindings);
+        const completionBinding = artifact?.completionBinding ?? prepared?.completionBinding;
+        const hostNames = moduleHostNames(location.payloadKind, prepared?.bindings, completionBinding);
         const source: ModuleSource = {
             source: prepared?.source ?? snapshot.source,
             descriptor: snapshot.descriptor,
@@ -554,7 +570,10 @@ export class UnifiedCompiler {
 
         if (!artifact && cacheKey) {
             this.options.artifactCache?.store(cacheKey, {
-                bytecode: context.transaction.dump(record), requests, sourceMap: prepared?.sourceMap,
+                bytecode: context.transaction.dump(record), requests,
+                openExports: prepared?.openExports ?? false,
+                completionBinding: prepared?.completionBinding,
+                sourceMap: prepared?.sourceMap,
             });
         }
         for (const name of this.options.hiddenNamespaceExports?.(location) ?? []) {
@@ -562,7 +581,8 @@ export class UnifiedCompiler {
         }
 
         const result = context.transaction.result(record);
-        result.enableOpenExports();
+        const openExports = artifact?.openExports ?? prepared?.openExports ?? false;
+        if (openExports) result.enableOpenExports();
         const hosts = createModuleHosts(location, record, result,
             specifier => this.require(specifier, location.specPath, sourceLocationUrl(location), location),
             specifier => this.options.loader.resolve(specifier, location.specPath, {
@@ -571,6 +591,7 @@ export class UnifiedCompiler {
                 operation: ModuleOperation.Require,
                 conditions: this.conditions,
             }).specPath,
+            openExports,
             this.options);
         this.hosts.set(record, hosts.module);
         context.transaction.bind(record, 'require', hosts.module.require);
@@ -578,6 +599,9 @@ export class UnifiedCompiler {
         context.transaction.bind(record, 'exports', hosts.exports);
         context.transaction.bind(record, '__filename', hosts.module.filename);
         context.transaction.bind(record, '__dirname', hosts.module.dirname);
+        if (completionBinding !== undefined) {
+            context.transaction.bind(record, completionBinding, hosts.complete);
+        }
         if (location.payloadKind === PayloadKind.Json) context.transaction.bind(record, '__cts_parse_json', parseJson);
         for (const [name, value] of Object.entries(prepared?.bindings ?? {})) {
             context.transaction.bind(record, name, value);
@@ -632,7 +656,10 @@ export class UnifiedCompiler {
                 record = transaction.prepare(
                     { specPath: location.specPath },
                     { source: snapshot.source, descriptor: snapshot.descriptor },
-                    { hostNames: moduleHostNames(location.payloadKind), bytecode: artifact.bytecode },
+                    {
+                        hostNames: moduleHostNames(location.payloadKind, undefined, artifact.completionBinding),
+                        bytecode: artifact.bytecode,
+                    },
                 );
             } catch (error) {
                 this.options.artifactCache?.invalidate(cacheKey);
@@ -824,7 +851,30 @@ export class UnifiedCompiler {
                             : this.importScanner.scanRequestsBytes(rawInput, filename, lang, true, originalRequests),
                         generated,
                     );
-                return { source: code, sourceMap, requests };
+                const codeText = typeof code === 'string' ? code : engine.decodeString(code);
+                const originalText = sourceUnchanged && codeUnchanged
+                    ? undefined
+                    : typeof rawInput === 'string' ? rawInput : engine.decodeString(rawInput);
+                const { openExports, completionBinding } = originalText === undefined
+                    ? analyzeRuntimeExports(codeText)
+                    : analyzeRuntimeExports(codeText, originalText);
+                if (completionBinding !== undefined) {
+                    const suffix = engine.encodeString(`\n${completionBinding}();\n`);
+                    if (typeof code === 'string') code += `\n${completionBinding}();\n`;
+                    else {
+                        const output = new Uint8Array(code.byteLength + suffix.byteLength);
+                        output.set(code);
+                        output.set(suffix, code.byteLength);
+                        code = output;
+                    }
+                }
+                return {
+                    source: code,
+                    sourceMap,
+                    requests,
+                    openExports,
+                    completionBinding,
+                };
             }
             case PayloadKind.Json: {
                 const text = typeof transformed.source === 'string'
@@ -833,24 +883,29 @@ export class UnifiedCompiler {
                 const json = text.charCodeAt(0) === 0xfeff ? text.slice(1) : text;
                 parseJson(json);
                 const code = `export default (module.exports = __cts_parse_json(${stringifyJson(json)}));`;
-                return { source: code };
+                const completionBinding = moduleCompletionBindingName(code);
+                return {
+                    source: `${code}\n${completionBinding}();\n`,
+                    openExports: true,
+                    completionBinding,
+                };
             }
             case PayloadKind.Text: {
                 const text = typeof transformed.source === 'string'
                     ? transformed.source
                     : engine.decodeString(transformed.source);
                 const code = `export default ${JSON.stringify(text)};`;
-                return { source: code };
+                return { source: code, openExports: false };
             }
             case PayloadKind.Bytes: {
                 const bytes = typeof transformed.source === 'string'
                     ? engine.encodeString(transformed.source)
                     : sourceInput(transformed.source);
                 const code = 'export default __cts_payload;';
-                return { source: code, bindings: { __cts_payload: bytes.slice() } };
+                return { source: code, openExports: false, bindings: { __cts_payload: bytes.slice() } };
             }
             case PayloadKind.Wasm:
-                return prepareWasmPayload(transformed.source, filename);
+                return { ...prepareWasmPayload(transformed.source, filename), openExports: false };
             default:
                 throw new UnifiedCompilerError('ERR_UNIFIED_PAYLOAD', `Unsupported payload for '${location.specPath}'`);
         }
@@ -898,7 +953,7 @@ export class UnifiedCompiler {
             snapshot.cacheMode !== SourceCacheMode.Persistent ||
             location.payloadKind === PayloadKind.Wasm || location.payloadKind === PayloadKind.Bytes) return undefined;
         const key = stringifyJson([
-            'cts-module-v4-2', this.options.transformKey, loaderKey, moduleHostNames(location.payloadKind),
+            'cts-module-v4-4', this.options.transformKey, loaderKey, moduleHostNames(location.payloadKind),
             location.specPath, location.localPath, location.payloadKind, location.lang,
             snapshot.descriptor.lang, snapshot.descriptor.sourceDigest,
         ]);

@@ -43,7 +43,9 @@ export function readPkg(dir: string): PackageJson | null {
     const hit = pkgCache.get(dir);
     if (hit && Date.now() - hit.at < PKG_TTL) return hit.pkg;
     const pkg = readPkgFresh(dir);
-    pkgCache.set(dir, { pkg, at: Date.now() });
+    // A miss is not stable: setup/install workflows can create package.json
+    // after a directory has already been probed during the same resolver run.
+    if (pkg) pkgCache.set(dir, { pkg, at: Date.now() });
     return pkg;
 }
 

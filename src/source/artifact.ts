@@ -12,12 +12,14 @@ const os = import.meta.use('os');
 
 const MAGIC = new Uint8Array([0x43, 0x54, 0x53, 0x41]);
 // Bump for native bytecode or host-binding changes without a version change.
-const SCHEMA = 2;
+const SCHEMA = 4;
 const HEADER_LENGTH = MAGIC.byteLength + 32;
 
 export interface CompiledArtifact {
     readonly bytecode: Uint8Array;
     readonly requests: readonly ImportRequest[];
+    readonly openExports: boolean;
+    readonly completionBinding?: string;
     readonly sourceMap?: string | Uint8Array | object;
 }
 
@@ -27,6 +29,8 @@ interface ArtifactMetadata {
     readonly key: string;
     readonly bytecodeLength: number;
     readonly requests: readonly ImportRequest[];
+    readonly openExports: boolean;
+    readonly completionBinding?: string;
     readonly sourceMap?: string | object;
     readonly sourceMapByteLength?: number;
 }
@@ -60,7 +64,11 @@ export class ArtifactCache {
             const metadata: unknown = JSON.parse(engine.decodeString(payload.subarray(4, 4 + metadataLength)));
             if (!isRecord(metadata) || metadata.schema !== SCHEMA || metadata.key !== key || metadata.abi !== this.abi ||
                 !Number.isSafeInteger(metadata.bytecodeLength) || typeof metadata.bytecodeLength !== 'number' ||
-                metadata.bytecodeLength <= 0 || !Array.isArray(metadata.requests)) return undefined;
+                metadata.bytecodeLength <= 0 || !Array.isArray(metadata.requests) ||
+                typeof metadata.openExports !== 'boolean') return undefined;
+            if (metadata.completionBinding !== undefined && typeof metadata.completionBinding !== 'string' ||
+                metadata.openExports && typeof metadata.completionBinding !== 'string' ||
+                !metadata.openExports && metadata.completionBinding !== undefined) return undefined;
             if (metadata.sourceMap !== undefined && typeof metadata.sourceMap !== 'string' && !isRecord(metadata.sourceMap)) return undefined;
             const mapLength = metadata.sourceMapByteLength === undefined ? 0 : metadata.sourceMapByteLength;
             if (typeof mapLength !== 'number' || !Number.isSafeInteger(mapLength) || mapLength < 0 ||
@@ -79,6 +87,8 @@ export class ArtifactCache {
             return {
                 bytecode: payload.subarray(bytecodeStart, bytecodeEnd),
                 requests,
+                openExports: metadata.openExports,
+                completionBinding: metadata.completionBinding as string | undefined,
                 sourceMap: metadata.sourceMapByteLength === undefined
                     ? metadata.sourceMap as string | object | undefined
                     : payload.subarray(bytecodeEnd),
@@ -101,6 +111,8 @@ export class ArtifactCache {
                 key,
                 bytecodeLength: artifact.bytecode.byteLength,
                 requests: artifact.requests,
+                openExports: artifact.openExports,
+                completionBinding: artifact.completionBinding,
                 sourceMap: mapBytes === undefined ? artifact.sourceMap : void 0,
                 sourceMapByteLength: mapBytes?.byteLength,
             };

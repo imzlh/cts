@@ -31,6 +31,8 @@ export function createStandaloneLoader(config: RuntimeConfig): StandaloneLoader 
         const transformer = new Transformer({
             sourceMaps: true,
             inlineSourceMaps: ownedConfig.enableInlineSourceMap,
+            jsx: ownedConfig.jsx,
+            jsxImportSource: ownedConfig.jsxImportSource,
             jsxPragma: ownedConfig.jsxPragma,
             jsxFragmentPragma: ownedConfig.jsxFragmentPragma,
         });

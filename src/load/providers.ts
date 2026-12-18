@@ -25,6 +25,8 @@ export interface ModuleHostFacade {
     readonly filename: string;
     readonly dirname: string;
     readonly loaded: boolean;
+    readonly hasExports: boolean;
+    readonly hasReplacement: boolean;
     exports: unknown;
     require: ModuleRequire;
 }
