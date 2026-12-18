@@ -46,7 +46,8 @@ export function createModuleHosts(
     // metadata is a host-facing API, however, and Windows callers expect the
     // native separator in __filename/__dirname (the same contract as
     // import.meta.filename). Keep protocol identities untouched.
-    const filename = toHostPath(location.localPath ?? location.specPath);
+    const localPath = location.localPath ?? location.specPath;
+    const filename = toHostPath(localPath);
     const initialExports: Record<string, unknown> = {};
     const publishedNames = new Set<string>();
     const pendingPublications = new Map<string, object>();
@@ -207,7 +208,7 @@ export function createModuleHosts(
     const module: ModuleHostFacade = new Proxy<ModuleHostFacade>({
         id: options?.moduleId?.(location) ?? location.specPath,
         filename,
-        dirname: dirname(filename),
+        dirname: toHostPath(dirname(localPath)),
         get loaded() { return record.state === ModuleRecordState.Evaluated; },
         get hasExports() { return hasInitialExports; },
         get hasReplacement() { return hasReplacement; },
