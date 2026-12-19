@@ -27,6 +27,7 @@ import {
 } from '../utils';
 
 const engine = import.meta.use('engine');
+const crypto = import.meta.use('crypto');
 
 export interface V4RuntimeOptions extends ModuleHostOptions {
     readonly loader: SourceLoader;
@@ -46,6 +47,8 @@ export interface InlineSourceOptions {
     readonly lang?: string;
     readonly payloadKind?: PayloadKind;
     readonly localPath?: string;
+    readonly moduleId?: string;
+    readonly sourceUrl?: string;
 }
 
 class LocationLoader implements SourceLoader {
@@ -125,6 +128,9 @@ export class V4Runtime {
     readonly compiler: UnifiedCompiler;
 
     private readonly locations = new Map<string, SourceLocation>();
+    private readonly inlineModuleIds = new Map<string, string>();
+    private readonly inlineModuleNamespace = crypto.randomUUID();
+    private inlineModuleSequence = 0;
     private readonly conditions: readonly string[];
     private readonly nativeModules: boolean;
     private entryRef: string | undefined;
@@ -144,7 +150,9 @@ export class V4Runtime {
             transformer: options.transformer,
             importScanner: options.importScanner,
             conditions: options.conditions,
-            moduleId: options.moduleId,
+            moduleId: location => this.inlineModuleIds.has(location.specPath)
+                ? this.inlineModuleIds.get(location.specPath)
+                : options.moduleId?.(location),
             createRequire: options.createRequire,
             artifactCache: options.artifactCache,
             transformKey: options.transformKey,
@@ -230,11 +238,23 @@ export class V4Runtime {
         specifier: string,
         options: InlineSourceOptions = {},
     ): unknown {
-        const { location, unregister } = this.registerInlineSource(source, specifier, options);
+        const { location, unregister } = this.registerInlineSource(
+            source,
+            specifier,
+            options,
+            options.moduleId !== undefined,
+        );
+        const hadModuleId = this.inlineModuleIds.has(location.specPath);
+        const previousModuleId = this.inlineModuleIds.get(location.specPath);
+        if (options.moduleId !== undefined) this.inlineModuleIds.set(location.specPath, options.moduleId);
         try {
             return this.compiler.requireLocation(location);
         } finally {
             unregister();
+            if (options.moduleId !== undefined) {
+                if (hadModuleId) this.inlineModuleIds.set(location.specPath, previousModuleId!);
+                else this.inlineModuleIds.delete(location.specPath);
+            }
         }
     }
 
@@ -342,11 +362,23 @@ export class V4Runtime {
         }
     }
 
-    private inlineLocation(specifier: string, options: InlineSourceOptions): SourceLocation {
+    private inlineLocation(
+        specifier: string,
+        options: InlineSourceOptions,
+        uniqueModuleCompile: boolean,
+    ): SourceLocation {
+        const localPath = options.localPath ?? specifier;
         return {
-            specPath: specifier,
-            localPath: options.localPath ?? specifier,
+            specPath: uniqueModuleCompile
+                ? 'cno:module-compile:' + this.inlineModuleNamespace + ':' + ++this.inlineModuleSequence
+                : specifier,
+            localPath,
             payloadKind: options.payloadKind ?? PayloadKind.JavaScript,
+            ...(uniqueModuleCompile ? { url: options.sourceUrl ?? sourceLocationUrl({
+                specPath: specifier,
+                localPath,
+                payloadKind: options.payloadKind ?? PayloadKind.JavaScript,
+            }) } : {}),
             ...(options.lang === undefined ? {} : { lang: options.lang }),
         };
     }
@@ -355,9 +387,10 @@ export class V4Runtime {
         source: string | Uint8Array | ArrayBuffer,
         specifier: string,
         options: InlineSourceOptions,
+        uniqueModuleCompile = false,
     ): { location: SourceLocation; unregister: () => void } {
         this.assertOpen();
-        const location = this.inlineLocation(specifier, options);
+        const location = this.inlineLocation(specifier, options, uniqueModuleCompile);
         assertSupported(location);
         const unregister = this.inline.register(location, source);
         try {
