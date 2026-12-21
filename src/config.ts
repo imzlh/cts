@@ -1,5 +1,5 @@
 import type { RuntimeConfig, ConfigOptions } from './types';
-import { dirname, joinPaths, normalizePath, resolvePath, toFileUrl, toPosixPath, readText, writeText, ensureDir, stripJsonc, safeParse, parseArgs, log, isWindows, getMemoryTier, isRelative, isAbsolute, isRecord, type MemoryTier } from './utils';
+import { basename, dirname, joinPaths, normalizePath, resolvePath, toFileUrl, toPosixPath, readText, writeText, ensureDir, stripJsonc, safeParse, parseArgs, log, isWindows, getMemoryTier, isRelative, isAbsolute, isRecord, type MemoryTier } from './utils';
 import { URL } from './utils/url';
 import { err, ErrorKind } from './errors';
 import { readEnv } from './utils/env';
@@ -398,21 +398,38 @@ export function findProjectRoot(start: string): string | undefined {
     }
 }
 
-export function loadConfigFile(dir: string): Partial<ConfigOptions> {
+export function loadConfigFile(dir: string, explicitPath?: string): Partial<ConfigOptions> {
     const cfg: Partial<ConfigOptions> = {};
-    const dirs: string[] = [dir];
-    let cur = dir;
+    const readJson = (p: string, required = false): ConfigJson | null => {
+        let source: string;
+        try { source = engine.decodeString(fs.readFile(p)); }
+        catch (error) {
+            if (!required) return null;
+            const detail = error instanceof Error ? error.message : String(error);
+            throw new Error('Failed to read config file "' + p + '": ' + detail);
+        }
+        try { return safeParse(stripJsonc(source)); }
+        catch (error) {
+            if (!required) return null;
+            const detail = error instanceof Error ? error.message : String(error);
+            throw new Error('Failed to parse config file "' + p + '": ' + detail);
+        }
+    };
+    const explicitConfigPath = explicitPath ? resolvePath(toPosixPath(explicitPath)) : undefined;
+    const explicitConfig = explicitConfigPath ? readJson(explicitConfigPath, true) : undefined;
+    if (explicitConfigPath && !isRecord(explicitConfig)) {
+        throw new Error(`Config file "${explicitConfigPath}" must contain a JSON object`);
+    }
+
+    const startDir = explicitConfigPath ? dirname(explicitConfigPath) : dir;
+    const dirs: string[] = [startDir];
+    let cur = startDir;
     while (cur !== '/' && cur !== '.') {
         const up = dirname(cur); if (up === cur) break;
         dirs.push(up); cur = up;
     }
 
-    const readJson = (p: string): ConfigJson | null => {
-        try { return safeParse(stripJsonc(engine.decodeString(fs.readFile(p)))); }
-        catch { return null; }
-    };
-
-    let foundTsconfig = false, foundDeno = false, foundPkg = false;
+    let foundTsconfig = false, foundDeno = !!explicitConfigPath, foundPkg = false;
 
     for (const d of dirs) {
         const tsP = joinPaths(d, 'tsconfig.json');
@@ -485,6 +502,33 @@ export function loadConfigFile(dir: string): Partial<ConfigOptions> {
         }
 
         if (foundTsconfig && foundDeno && foundPkg) break;
+    }
+
+    if (explicitConfig && explicitConfigPath) {
+        const base = dirname(explicitConfigPath);
+        applyJsxCompilerOptions(cfg, explicitConfig.compilerOptions);
+        const paths = filterPathAliases(explicitConfig.compilerOptions?.paths);
+        if (paths) cfg.pathAliases = { ...cfg.pathAliases, ...paths };
+        if (typeof explicitConfig.compilerOptions?.baseUrl === 'string') {
+            cfg.baseUrl = resolveConfigDirOption(base, explicitConfig.compilerOptions.baseUrl);
+        } else if (paths && cfg.baseUrl === undefined) {
+            cfg.baseUrl = normalizePath(toPosixPath(base));
+        }
+        if (explicitConfig.imports) cfg.importMap = { ...cfg.importMap, ...filterImports(explicitConfig.imports, base) };
+        cfg.importMapScopes = mergeImportMapScopes(
+            cfg.importMapScopes,
+            filterImportMapScopes(explicitConfig.scopes, base),
+        );
+        if (typeof explicitConfig.importMap === 'string') {
+            const fromFile = importMapFromFile(joinPaths(base, explicitConfig.importMap));
+            if (fromFile?.importMap) cfg.importMap = { ...cfg.importMap, ...fromFile.importMap };
+            if (fromFile?.importMapScopes) cfg.importMapScopes = mergeImportMapScopes(cfg.importMapScopes, fromFile.importMapScopes);
+        }
+        if (basename(explicitConfigPath) === 'package.json') {
+            const mode = explicitConfig.cts?.nodeModulesMode;
+            if (mode === 'normal' || mode === 'soft' || mode === 'hard') cfg.nodeModulesMode = mode;
+        }
+        log.debug('config', () => `explicit config: ${explicitConfigPath}`);
     }
 
     return cfg;

@@ -270,6 +270,8 @@ export class ModuleResolver {
     /** Request-aware source cache for execution in the current runtime. */
     private readonly sourceInfoCache = new LRU<string, ModuleInfo>(4096);
     private readonly pendingResolutions = new Map<string, Promise<ModuleInfo>>();
+    /** Changes whenever the externally supplied Node resolver changes. */
+    private nodeResolverEpoch = 0;
     private packFileStore: VirtualFileStore | null = null;
 
     constructor(
@@ -322,22 +324,22 @@ export class ModuleResolver {
         return info;
     }
 
-    private nodeRelative(spec: string, parent: string): ModuleInfo | null {
+    private nodeRelative(spec: string, parent: string, sourceParentPath?: string): ModuleInfo | null {
         if (!parent.startsWith('node:') || !isRelative(spec)) return null;
         const node = this.handlers.get('node');
         if (!(node instanceof NodeHandler)) return null;
-        const info = runSync(node.resolve(spec, parent));
+        const info = runSync(node.resolveRelative(spec, parent, sourceParentPath));
         if (this.bun.isTrustedNodeParent(parent)) {
             this.bun.issueNodeSource(info, spec, parent);
         }
         return info;
     }
 
-    private async nodeRelativeAsync(spec: string, parent: string): Promise<ModuleInfo | null> {
+    private async nodeRelativeAsync(spec: string, parent: string, sourceParentPath?: string): Promise<ModuleInfo | null> {
         if (!parent.startsWith('node:') || !isRelative(spec)) return null;
         const node = this.handlers.get('node');
         if (!(node instanceof NodeHandler)) return null;
-        const info = await runAsync(node.resolve(spec, parent));
+        const info = await runAsync(node.resolveRelative(spec, parent, sourceParentPath));
         if (this.bun.isTrustedNodeParent(parent)) {
             this.bun.issueNodeSource(info, spec, parent);
         }
@@ -396,7 +398,7 @@ export class ModuleResolver {
         const h = this.handlers.get('node');
         assert(h instanceof NodeHandler, 'node handler not registered');
         h.registerResolver(r);
-        this.resolutionMissCache.clear();
+        this.nodeResolverEpoch++;
     }
 
     moduleRef(info: Pick<ModuleInfo, 'specPath' | 'moduleId'>): string {
@@ -433,13 +435,14 @@ export class ModuleResolver {
         if (sourceParentPath === undefined) return undefined;
         const scheme = protoOf(parent);
         const sourceScheme = protoOf(sourceParentPath);
-        if ((scheme && scheme !== 'file' && this.handlers.has(scheme)) ||
+        if ((scheme && scheme !== 'file' && scheme !== 'node' && this.handlers.has(scheme)) ||
             !sourceParentPath ||
             (sourceScheme && sourceScheme !== 'file' && !isFilesystemLocalPath(sourceParentPath))) return undefined;
         const localPath = sourceScheme === 'file' ? fileUrlToPath(sourceParentPath) : sourceParentPath;
         const normalized = canonicalizePath(resolvePath(localPath));
         const effective = this.parentLocalPath(parent) ?? (scheme === 'file'
             ? fileUrlToPath(parent) : splitLocalSpecifier(parent).path);
+        if (scheme === 'node') return normalized;
         return normalized === canonicalizePath(resolvePath(effective)) ? undefined : normalized;
     }
 
@@ -471,7 +474,8 @@ export class ModuleResolver {
         sourceParentPath?: string,
     ): Promise<ModuleInfo> {
         sourceParentPath = this.sourceParentPath(parent, sourceParentPath);
-        const missKey = attr?.inspect === true ? null : this.resolutionMissKey(spec, parent, attr, sourceParentPath);
+        const nodeResolverEpoch = this.nodeResolverEpoch;
+        const missKey = attr?.inspect === true ? null : this.resolutionMissKey(spec, parent, attr, sourceParentPath, nodeResolverEpoch);
         const cachedMiss = missKey === null ? undefined : this.resolutionMissCache.get(missKey);
         if (cachedMiss !== undefined) throw cachedMiss;
         const pendingKey = missKey;
@@ -480,7 +484,7 @@ export class ModuleResolver {
             if (pending !== undefined) return pending;
         }
         const work = engine.runOutsideEvaluation(() => Promise.resolve()
-            .then(() => this.resolveAsyncUncached(spec, parent, attr, onProgress, sourceParentPath))
+            .then(() => this.resolveAsyncUncached(spec, parent, attr, onProgress, sourceParentPath, nodeResolverEpoch))
             .catch(error => {
                 throw this.resolutionError(error, requestOperation(attr), missKey);
             })
@@ -499,6 +503,7 @@ export class ModuleResolver {
         attr?: Record<string, unknown>,
         onProgress?: ProgressCallback,
         sourceParentPath?: string,
+        nodeResolverEpoch = this.nodeResolverEpoch,
     ): Promise<ModuleInfo> {
         log.debug('resolver', () => `resolveAsync "${spec}" from "${parent}"`);
 
@@ -506,12 +511,12 @@ export class ModuleResolver {
         const requestSpec = spec;
         if (protoOf(parent) === 'pack') {
             const info = await this.resolvePackTargetAsync(spec, parent, attr, onProgress);
-            return this.publishResolved(requestSpec, info.specPath, parent, info, attr, undefined, sourceParentPath);
+            return this.publishResolved(requestSpec, info.specPath, parent, info, attr, undefined, sourceParentPath, nodeResolverEpoch);
         }
 
         const bunInternalParent = this.bunInternalParent(parent);
         const internalNode = await this.internalNodeAsync(spec, parent);
-        const nodeRelative = await this.nodeRelativeAsync(spec, parent);
+        const nodeRelative = await this.nodeRelativeAsync(spec, parent, sourceParentPath);
         if (spec.includes('\\') || spec[1] === ':') spec = canonicalizePath(spec);
 
         if (isBunInternalSpecifier(spec) && !this.bun.isIssuedInternal(spec)) {
@@ -519,32 +524,32 @@ export class ModuleResolver {
         }
 
         if (internalNode) {
-            return this.publishResolved(requestSpec, spec, parent, internalNode, attr, undefined, sourceParentPath);
+            return this.publishResolved(requestSpec, spec, parent, internalNode, attr, undefined, sourceParentPath, nodeResolverEpoch);
         }
         if (nodeRelative) {
-            return this.publishResolved(requestSpec, spec, parent, nodeRelative, attr, undefined, sourceParentPath);
+            return this.publishResolved(requestSpec, spec, parent, nodeRelative, attr, undefined, sourceParentPath, nodeResolverEpoch);
         }
 
         if (bunInternalParent && isRelative(spec)) {
             const info = await runAsync(this.bun.resolve(spec, parent));
-            return this.publishResolved(requestSpec, spec, parent, info, attr, undefined, sourceParentPath);
+            return this.publishResolved(requestSpec, spec, parent, info, attr, undefined, sourceParentPath, nodeResolverEpoch);
         }
 
         // `bun` and `bun:*` are reserved builtin names. Resolve (or reject) them
         // before pack edges, import maps, lock/frozen checks, or any npm fallback.
         if (isBunSpecifier(spec)) {
             const info = await runAsync(this.bun.resolve(spec, parent));
-            return this.publishResolved(requestSpec, spec, parent, info, attr, undefined, sourceParentPath);
+            return this.publishResolved(requestSpec, spec, parent, info, attr, undefined, sourceParentPath, nodeResolverEpoch);
         }
 
-        const frozenEdge = this.resolveFrozenEdge(requestSpec, parent, attr);
+        const frozenEdge = this.resolveFrozenEdge(requestSpec, parent, attr, nodeResolverEpoch);
         if (frozenEdge) return frozenEdge;
-        const exactHit = this.getExactResolved(requestSpec, parent, attr, sourceParentPath);
+        const exactHit = this.getExactResolved(requestSpec, parent, attr, sourceParentPath, nodeResolverEpoch);
         if (exactHit) return exactHit;
 
         const mapped = (isRelative(spec) || isAbsolute(spec)) ? spec : this.applyImportMap(spec, parent);
         const splitAbsoluteSuffix = mapped !== spec && isAbsolute(mapped);
-        const known = this.resolveKnown(requestSpec, mapped, parent, attr, splitAbsoluteSuffix, sourceParentPath);
+        const known = this.resolveKnown(requestSpec, mapped, parent, attr, splitAbsoluteSuffix, sourceParentPath, nodeResolverEpoch);
         if (known) return known;
 
         if (this.cfg.frozen) {
@@ -563,7 +568,7 @@ export class ModuleResolver {
         return this.publishResolved(requestSpec, mapped, parent, info, attr, {
             persistModule: true,
             persistSource: true,
-        }, sourceParentPath);
+        }, sourceParentPath, nodeResolverEpoch);
     }
 
     private async dispatchAsync(
@@ -655,11 +660,12 @@ export class ModuleResolver {
         sourceParentPath?: string,
     ): ModuleInfo {
         sourceParentPath = this.sourceParentPath(parent, sourceParentPath);
-        const missKey = attr?.inspect === true ? null : this.resolutionMissKey(spec, parent, attr, sourceParentPath);
+        const nodeResolverEpoch = this.nodeResolverEpoch;
+        const missKey = attr?.inspect === true ? null : this.resolutionMissKey(spec, parent, attr, sourceParentPath, nodeResolverEpoch);
         const cachedMiss = missKey === null ? undefined : this.resolutionMissCache.get(missKey);
         if (cachedMiss !== undefined) throw cachedMiss;
         try {
-            return this.resolveUncached(spec, parent, attr, sourceParentPath);
+            return this.resolveUncached(spec, parent, attr, sourceParentPath, nodeResolverEpoch);
         } catch (error) {
             throw this.resolutionError(error, requestOperation(attr), missKey);
         }
@@ -670,6 +676,7 @@ export class ModuleResolver {
         parent: string,
         attr?: Record<string, unknown>,
         sourceParentPath?: string,
+        nodeResolverEpoch = this.nodeResolverEpoch,
     ): ModuleInfo {
         log.debug('resolver', () => `resolve "${spec}" from "${parent}"`);
 
@@ -677,12 +684,12 @@ export class ModuleResolver {
         const requestSpec = spec;
         if (protoOf(parent) === 'pack') {
             const info = this.resolvePackTarget(spec, parent, attr);
-            return this.publishResolved(requestSpec, info.specPath, parent, info, attr, undefined, sourceParentPath);
+            return this.publishResolved(requestSpec, info.specPath, parent, info, attr, undefined, sourceParentPath, nodeResolverEpoch);
         }
 
         const bunInternalParent = this.bunInternalParent(parent);
         const internalNode = this.internalNode(spec, parent);
-        const nodeRelative = this.nodeRelative(spec, parent);
+        const nodeRelative = this.nodeRelative(spec, parent, sourceParentPath);
         // Canonical path before maps/dispatch (drive case + backslashes).
         spec = canonicalizePath(spec);
 
@@ -691,15 +698,15 @@ export class ModuleResolver {
         }
 
         if (internalNode) {
-            return this.publishResolved(requestSpec, spec, parent, internalNode, attr, undefined, sourceParentPath);
+            return this.publishResolved(requestSpec, spec, parent, internalNode, attr, undefined, sourceParentPath, nodeResolverEpoch);
         }
         if (nodeRelative) {
-            return this.publishResolved(requestSpec, spec, parent, nodeRelative, attr, undefined, sourceParentPath);
+            return this.publishResolved(requestSpec, spec, parent, nodeRelative, attr, undefined, sourceParentPath, nodeResolverEpoch);
         }
 
         if (bunInternalParent && isRelative(spec)) {
             const info = runSync(this.bun.resolve(spec, parent));
-            return this.publishResolved(requestSpec, spec, parent, info, attr, undefined, sourceParentPath);
+            return this.publishResolved(requestSpec, spec, parent, info, attr, undefined, sourceParentPath, nodeResolverEpoch);
         }
 
         // Do not let a project import map or --frozen turn a Bun builtin into a
@@ -707,12 +714,12 @@ export class ModuleResolver {
         // ERR_UNKNOWN_BUILTIN_MODULE.
         if (isBunSpecifier(spec)) {
             const info = runSync(this.bun.resolve(spec, parent));
-            return this.publishResolved(requestSpec, spec, parent, info, attr, undefined, sourceParentPath);
+            return this.publishResolved(requestSpec, spec, parent, info, attr, undefined, sourceParentPath, nodeResolverEpoch);
         }
 
-        const frozenEdge = this.resolveFrozenEdge(requestSpec, parent, attr);
+        const frozenEdge = this.resolveFrozenEdge(requestSpec, parent, attr, nodeResolverEpoch);
         if (frozenEdge) return frozenEdge;
-        const exactHit = this.getExactResolved(requestSpec, parent, attr, sourceParentPath);
+        const exactHit = this.getExactResolved(requestSpec, parent, attr, sourceParentPath, nodeResolverEpoch);
         if (exactHit) return exactHit;
 
         // Import map: skip for relative and absolute paths (they don't need remapping).
@@ -720,7 +727,7 @@ export class ModuleResolver {
         const mapped = (isRelative(spec) || isAbsolute(spec)) ? spec : this.applyImportMap(spec, parent);
         if (mapped !== spec) log.debug('resolver', () => `importmap: "${spec}" → "${mapped}"`);
         const splitAbsoluteSuffix = mapped !== spec && isAbsolute(mapped);
-        const known = this.resolveKnown(requestSpec, mapped, parent, attr, splitAbsoluteSuffix, sourceParentPath);
+        const known = this.resolveKnown(requestSpec, mapped, parent, attr, splitAbsoluteSuffix, sourceParentPath, nodeResolverEpoch);
         if (known) return known;
 
         // L3 — full dispatch (downloads, package.json reads, etc.)
@@ -735,7 +742,7 @@ export class ModuleResolver {
         return this.publishResolved(requestSpec, mapped, parent, info, attr, {
             persistModule: true,
             persistSource: true,
-        }, sourceParentPath);
+        }, sourceParentPath, nodeResolverEpoch);
     }
 
     private resolveKnown(
@@ -745,11 +752,13 @@ export class ModuleResolver {
         attr?: Record<string, unknown>,
         splitAbsoluteSuffix = false,
         sourceParentPath?: string,
+        nodeResolverEpoch = this.nodeResolverEpoch,
     ): ModuleInfo | undefined {
         const sourceKey = this.sourceCacheKey(requestSpec, parent, attr, sourceParentPath);
-        const sourceHit = this.sourceInfoCache.get(sourceKey);
+        const requestKey = this.requestCacheKey(requestSpec, parent, attr, sourceParentPath, nodeResolverEpoch);
+        const sourceHit = this.sourceInfoCache.get(requestKey);
         if (sourceHit) {
-            this.rememberExact(requestSpec, parent, attr, sourceHit, sourceParentPath);
+            this.rememberExact(requestSpec, parent, attr, sourceHit, sourceParentPath, nodeResolverEpoch);
             return sourceHit;
         }
 
@@ -759,7 +768,7 @@ export class ModuleResolver {
             const cached = this.lock.getModule(srcKey);
             if (cached && this.canUseCachedInfo(cached)) {
                 log.debug('resolver', () => `L1 hit: "${mapped}" → "${srcKey}"`);
-                return this.publishResolved(requestSpec, mapped, parent, cached, attr, undefined, sourceParentPath);
+                return this.publishResolved(requestSpec, mapped, parent, cached, attr, undefined, sourceParentPath, nodeResolverEpoch);
             }
         }
 
@@ -769,7 +778,7 @@ export class ModuleResolver {
             return this.publishResolved(requestSpec, mapped, parent, localPreferred, attr, {
                 persistModule: true,
                 persistSource: true,
-            }, sourceParentPath);
+            }, sourceParentPath, nodeResolverEpoch);
         }
 
         // L2 — module index: for canonical specifiers, check without dispatching
@@ -787,14 +796,19 @@ export class ModuleResolver {
                 log.debug('resolver', () => `L2 hit: "${mapped}"`);
                 return this.publishResolved(requestSpec, mapped, parent, lockHit, attr, {
                     persistSource: true,
-                }, sourceParentPath);
+                }, sourceParentPath, nodeResolverEpoch);
             }
         }
 
         return undefined;
     }
 
-    private resolveFrozenEdge(spec: string, parent: string, attr?: Record<string, unknown>): ModuleInfo | undefined {
+    private resolveFrozenEdge(
+        spec: string,
+        parent: string,
+        attr?: Record<string, unknown>,
+        nodeResolverEpoch = this.nodeResolverEpoch,
+    ): ModuleInfo | undefined {
         if (!this.cfg.frozen || attr?.inspect === true || parent.endsWith('/<cache>') ||
             parent.endsWith('/<entry>') || parent.endsWith('/<pack>') || parent.startsWith('node:') ||
             this.bunInternalParent(parent)) return undefined;
@@ -816,9 +830,9 @@ export class ModuleResolver {
         }
         if (target === null) throw err(ErrorKind.LockFrozen, `Resolved edge is ambiguous in lock: "${spec}" from "${parent}"`);
         const info = this.lock.getModule(target) ?? this.readLockedView(target);
-        if (info) return this.publishResolved(spec, target, parent, info, attr);
+        if (info) return this.publishResolved(spec, target, parent, info, attr, undefined, undefined, nodeResolverEpoch);
         if (target.startsWith('node:') || isBunSpecifier(target)) {
-            return this.publishResolved(spec, target, parent, this.dispatch(target, parent, attr), attr);
+            return this.publishResolved(spec, target, parent, this.dispatch(target, parent, attr), attr, undefined, undefined, nodeResolverEpoch);
         }
         throw err(ErrorKind.LockFrozen, `Resolved target not in lock: "${target}"`);
     }
@@ -852,6 +866,12 @@ export class ModuleResolver {
         const proto = protoOf(specPath);
         const h = this.handlers.get(proto);
         if (h === this.data) return runSync(this.data.resolve(specPath, ''));
+        if (h instanceof NodeHandler) {
+            const nodeResolverEpoch = this.nodeResolverEpoch;
+            const info = runSync(h.resolve(specPath, ''));
+            this.resolvedModules.set(this.moduleMetadataKey(info.specPath, nodeResolverEpoch), info);
+            return info;
+        }
         if (h) {
             // Pack/ctsview (and future handlers) may carry payload-view metadata
             // that cannot be recovered from the materialized path alone.
@@ -1180,9 +1200,11 @@ export class ModuleResolver {
             persistSource?: boolean;
         },
         sourceParentPath?: string,
+        nodeResolverEpoch = this.nodeResolverEpoch,
     ): ModuleInfo {
         const transient = this.isTransientResolve(attr);
         const sourceKey = this.sourceCacheKey(requestSpec, parent, attr, sourceParentPath);
+        const requestKey = this.requestCacheKey(requestSpec, parent, attr, sourceParentPath, nodeResolverEpoch);
         // A frozen edge may resolve to an explicit runtime view (for example a
         // persisted ctsview:text target) whose payload kind already matches the
         // request attributes. Keep that identity through canonicalization;
@@ -1207,7 +1229,7 @@ export class ModuleResolver {
                 const npm = this.handlers.get('npm');
                 if (npm instanceof NpmHandler) npm.captureLockedLifecycle(canonical);
             }
-            this.sourceInfoCache.set(sourceKey, resolved);
+            this.sourceInfoCache.set(requestKey, resolved);
             this.rememberRuntimeInfo(resolved);
         }
 
@@ -1217,7 +1239,7 @@ export class ModuleResolver {
             && protoOf(canonical.specPath) !== 'node';
         // Inspection-only conditions must not become a later execution's answer.
         if (attr?.inspect !== true) {
-            const key = this.moduleMetadataKey(canonical.specPath);
+            const key = this.moduleMetadataKey(canonical.specPath, nodeResolverEpoch);
             if (!this.resolvedModules.has(key)) {
                 this.resolvedModules.set(key, canonical);
             }
@@ -1233,7 +1255,7 @@ export class ModuleResolver {
             // resolve — so `cno test` modules keep import.meta.main === false.
         }
 
-        this.rememberExact(requestSpec, parent, attr, resolved, sourceParentPath);
+        this.rememberExact(requestSpec, parent, attr, resolved, sourceParentPath, nodeResolverEpoch);
         return resolved;
     }
 
@@ -1244,9 +1266,10 @@ export class ModuleResolver {
         attr: Record<string, unknown> | undefined,
         info: ModuleInfo,
         sourceParentPath?: string,
+        nodeResolverEpoch = this.nodeResolverEpoch,
     ): void {
         if (attr?.inspect === true) return;
-        this.resolveCache.set(this.exactResolveKey(requestSpec, parent, attr, sourceParentPath), info);
+        this.resolveCache.set(this.exactResolveKey(requestSpec, parent, attr, sourceParentPath, nodeResolverEpoch), info);
     }
 
     /** Keep inspection requests outside the execution cache. */
@@ -1255,14 +1278,21 @@ export class ModuleResolver {
         parent: string,
         attr?: Record<string, unknown>,
         sourceParentPath?: string,
+        nodeResolverEpoch = this.nodeResolverEpoch,
     ): ModuleInfo | undefined {
         return attr?.inspect === true
-            ? undefined : this.resolveCache.get(this.exactResolveKey(requestSpec, parent, attr, sourceParentPath));
+            ? undefined : this.resolveCache.get(this.exactResolveKey(requestSpec, parent, attr, sourceParentPath, nodeResolverEpoch));
     }
 
     /** Use the original specifier and complete request profile. */
-    private exactResolveKey(spec: string, parent: string, attr?: Record<string, unknown>, sourceParentPath?: string): string {
-        return this.sourceCacheKey(spec, parent, attr, sourceParentPath);
+    private exactResolveKey(
+        spec: string,
+        parent: string,
+        attr?: Record<string, unknown>,
+        sourceParentPath?: string,
+        nodeResolverEpoch = this.nodeResolverEpoch,
+    ): string {
+        return this.requestCacheKey(spec, parent, attr, sourceParentPath, nodeResolverEpoch);
     }
 
     private resolutionMissKey(
@@ -1270,8 +1300,9 @@ export class ModuleResolver {
         parent: string,
         attr?: Record<string, unknown>,
         sourceParentPath?: string,
+        nodeResolverEpoch = this.nodeResolverEpoch,
     ): string {
-        return this.sourceCacheKey(spec, this.normalizeParentRef(parent), attr, sourceParentPath);
+        return this.requestCacheKey(spec, this.normalizeParentRef(parent), attr, sourceParentPath, nodeResolverEpoch);
     }
 
     private resolutionError(error: unknown, operation: ModuleOperation, key: string | null): unknown {
@@ -1302,6 +1333,17 @@ export class ModuleResolver {
         return sourceParentPath === undefined ? base : JSON.stringify([base, sourceParentPath]);
     }
 
+    private requestCacheKey(
+        spec: string,
+        parent: string,
+        attr?: Record<string, unknown>,
+        sourceParentPath?: string,
+        nodeResolverEpoch = this.nodeResolverEpoch,
+    ): string {
+        const key = this.sourceCacheKey(spec, parent, attr, sourceParentPath);
+        return `resolver-epoch\0${nodeResolverEpoch}\0${key}`;
+    }
+
     private canReadSourceIndex(attr?: Record<string, unknown>): boolean {
         return !this.isTransientResolve(attr);
     }
@@ -1314,12 +1356,17 @@ export class ModuleResolver {
         const runtime = this.runtimeModules.get(parent);
         // Hidden Bun implementation refs must reach BunHandler intact so its
         // relative imports use the setup source path, not the public `bun` id.
-        if (runtime) return isBunSpecifier(runtime.specPath) ? parent : this.moduleMetadataKey(runtime.specPath);
+        if (runtime) {
+            if (isBunSpecifier(runtime.specPath)) return parent;
+            if (protoOf(runtime.specPath) === 'node') return runtime.specPath;
+            return this.moduleMetadataKey(runtime.specPath);
+        }
         return canonicalizePath(parent);
     }
 
-    private moduleMetadataKey(ref: string): string {
-        return isFilesystemLocalPath(ref) ? canonicalizePath(ref) : ref;
+    private moduleMetadataKey(ref: string, nodeResolverEpoch = this.nodeResolverEpoch): string {
+        const normalized = isFilesystemLocalPath(ref) ? canonicalizePath(ref) : ref;
+        return protoOf(normalized) === 'node' ? `${normalized}\0${nodeResolverEpoch}` : normalized;
     }
 
     private parentLocalPath(parent: string): string | undefined {

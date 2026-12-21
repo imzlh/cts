@@ -1,7 +1,7 @@
 import type { RuntimeConfig, ModuleInfo, NodeBuiltinResolver } from '../../types';
 import type { ProtocolHandler } from './base';
 import { StepType, type Flow } from '../../flow';
-import { dirname, isPathWithin, joinPaths, normalizePath } from '../../utils/path';
+import { dirname, isPathWithin, joinPaths, normalizePath, toFileUrl } from '../../utils/path';
 
 import { err, ErrorKind } from '../../errors';
 import { log } from '../../utils/log';
@@ -28,6 +28,11 @@ export class NodeHandler implements ProtocolHandler {
         return { specPath, localPath, fileKind: 'source' };
     }
 
+    resolveRelative(spec: string, parent: string, sourceParentPath?: string): Flow<ModuleInfo> {
+        const bare = spec.startsWith('node:') ? spec.slice(5) : spec;
+        return this.resolveFromNodeParent(bare, parent, sourceParentPath);
+    }
+
     localPath(specPath: string): string {
         const bare = specPath.startsWith('node:') ? specPath.slice(5) : specPath;
         // Cross-tree imports resolved below canonicalise as `node:utils/...`;
@@ -46,27 +51,35 @@ export class NodeHandler implements ProtocolHandler {
      *  and cno/src/utils/* are sibling trees in the checkout, and the cache
      *  mirrors that layout. Anything outside those two roots is refused, the
      *  same managed-root rule the bun handler applies. */
-    private *resolveFromNodeParent(bare: string, parent: string): Flow<ModuleInfo> {
+    private *resolveFromNodeParent(bare: string, parent: string, sourceParentPath?: string): Flow<ModuleInfo> {
         const nodeRoot = joinPaths(this.cfg.cacheDir, 'node');
         const utilsRoot = joinPaths(this.cfg.cacheDir, 'utils');
-        const parentLocal = this.localPath(parent);
+        const currentExternal = this.externalResolver?.(parent.slice(5), parent);
+        const parentSource = sourceParentPath ?? currentExternal;
+        const parentLocal = parentSource ?? this.localPath(parent);
         const base = normalizePath(joinPaths(dirname(parentLocal), bare));
 
-        const root = isPathWithin(nodeRoot, base) ? nodeRoot
-            : isPathWithin(utilsRoot, base) ? utilsRoot
+        const managedParent = currentExternal === null || currentExternal === undefined
+            ? sourceParentPath === undefined || sourceParentPath === this.localPath(parent)
+            : false;
+        const root = managedParent && isPathWithin(nodeRoot, base) ? nodeRoot
+            : managedParent && isPathWithin(utilsRoot, base) ? utilsRoot
             : null;
-        if (!root) {
+        const externalParent = managedParent && root ? null : parentSource;
+        if (!externalParent && !root) {
             throw err(ErrorKind.ModuleNotFound, `Relative import "${bare}" from "${parent}" escapes module boundary`);
         }
 
-        const relative = base.slice(root.length + 1);
+        const relative = root ? base.slice(root.length + 1) : base;
         for (const candidate of [`${relative}.ts`, joinPaths(relative, 'index.ts')]) {
-            const localPath = joinPaths(root, candidate);
+            const localPath = root ? joinPaths(root, candidate) : candidate;
             const exists = yield { type: StepType.FS_EXISTS, path: localPath };
             if (!exists) continue;
             // utils/ files canonicalise under the node: scheme as `node:utils/...`
             // so they share the node-source pipeline (transform, locks, cache).
-            const specPath = root === utilsRoot
+            const specPath = externalParent
+                ? toFileUrl(localPath)
+                : root === utilsRoot
                 ? `node:utils/${candidate.replace(/\.ts$/, '')}`
                 : `node:${candidate.replace(/\.ts$/, '')}`;
             return { specPath, localPath, fileKind: 'source' };
