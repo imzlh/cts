@@ -93,7 +93,7 @@ export class ImportScanner {
         strict = false,
         fallbackRequests?: readonly SourceRequest[],
     ): readonly ImportRequest[] {
-        if (isWasmPath(localPath) && (!lang || lang === 'wasm')) {
+        if (lang === 'wasm' || (!lang && isWasmPath(localPath))) {
             return scanWasmImportModules(bytes, strict).map(specifier => ({
                 specifier, operation: ModuleOperation.StaticImport,
             }));
@@ -114,7 +114,7 @@ export class ImportScanner {
     analyzeRequestsBytes(bytes: Uint8Array, localPath: string, lang?: string, strict = false): SourceAnalysis {
         const jsx = lang ? (lang.startsWith('.') ? lang.slice(1) : lang).toLowerCase() === 'jsx'
             : moduleExtension(localPath) === '.jsx';
-        if (isTypeScriptLanguage(lang, localPath) || jsx || isWasmPath(localPath)) {
+        if (isTypeScriptLanguage(lang, localPath) || jsx || lang === 'wasm' || (!lang && isWasmPath(localPath))) {
             return { requests: this.scanRequestsBytes(bytes, localPath, lang, strict) };
         }
         if (this.oxc) {

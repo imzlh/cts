@@ -146,24 +146,18 @@ export function isMissingFileError(error: unknown): boolean {
     return errno === ENOENT || errno === ENOTDIR;
 }
 
-function tryIndex(base: string, exts: readonly string[]): string | null {
-    for (const e of exts) {
-        const p = base + e;
-        if (negCache.has(p)) continue;
-        try {
-            if (fs.stat(p).isFile) return p;
-        } catch (error) {
-            if (!isMissingFileError(error)) throw error;
-            markMissing(p);
-        }
+export function probeExtensions(base: string, extensions: readonly string[]): string | null {
+    for (const extension of extensions) {
+        const path = base + extension;
+        if (statKind(path) === PathKind.File) return path;
     }
     return null;
 }
 
 /** Single stat, classified. Directories are never added to negCache. */
-enum PathKind { Missing, File, Directory }
+export enum PathKind { Missing, File, Directory }
 
-function statKind(p: string): PathKind {
+export function statKind(p: string): PathKind {
     if (negCache.has(p)) return PathKind.Missing;
     try {
         const st = fs.stat(p);
@@ -196,13 +190,13 @@ function _resolve(base: string, exts: readonly string[], directoryMain?: Directo
         const main = directoryMain(base);
         if (main) {
             if (statKind(main) === PathKind.File) return main;
-            const target = tryIndex(main, exts) ?? tryIndex(joinPaths(main, 'index'), exts);
+            const target = probeExtensions(main, exts) ?? probeExtensions(joinPaths(main, 'index'), exts);
             if (target) return target;
         }
     }
     const indexExtensions = directoryMain ? exts : FILE_EXTENSIONS;
     for (const dir of dirCandidates) {
-        const idx = tryIndex(joinPaths(dir, 'index'), indexExtensions);
+        const idx = probeExtensions(joinPaths(dir, 'index'), indexExtensions);
         if (idx) return idx;
     }
     throw err(ErrorKind.FileNotFound, `Cannot resolve: ${base}`);

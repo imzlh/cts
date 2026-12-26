@@ -93,7 +93,7 @@ export class PackSession {
     /** Activate lazy store + pack: resolve. Re-install is safe (same store). */
     install(resolver: ModuleResolver): void {
         resolver.registerPackHandler(
-            new PackHandler(this.manifest, attr => resolver.profileForRequest(attr)),
+            new PackHandler(this.manifest, attr => resolver.profileForRequest(attr, true)),
             this.store,
         );
         if (this.installed) return;

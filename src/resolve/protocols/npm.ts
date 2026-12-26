@@ -1,30 +1,32 @@
-import { ModuleOperation, requestOperation, effectiveConditions, type RuntimeConfig, type ModuleInfo, type LifecycleScriptEntry } from '../../types';
+import { NpmInstallPolicy, requestOperation, effectiveConditions, type RuntimeConfig, type ModuleInfo, type LifecycleScriptEntry, type PackageJson } from '../../types';
 import type { ProtocolHandler } from './base';
 import { guessFileKind } from './base';
 import { expectFetch, expectTarFiles, expectText, StepType, type Flow, type TarFile, type ProgressCallback } from '../../flow';
 import { fileUrlToPath, hasLeadingSlashDrive, joinPaths, dirname, basename, normalizePath, toPosixPath, pathRoot, cwd, schemeId, isPathWithin, relativePath, toFileUrl } from '../../utils/path';
-import { readText, resolveFile, clearNegativeCache, ensureDir, isMissingFileError } from '../../utils/io';
+import { readText, resolveFile, clearNegativeCache, ensureDir, FILE_EXTENSIONS, isMissingFileError } from '../../utils/io';
 import { matchLatestVersion, latestVersion, latestRecordVersion, matchLatestRecordVersion, safeParse, fmtBytes, hashString, matchesIntegrity, hasSupportedIntegrity, isValidNpmPackageName, npmDepTarget, parseNpmAliasDep, errMsg, isDigitCode, hasSemverPrefix, isNpmUrlStoreVersion } from '../../utils/misc';
-import { readPkg, createCtx, resolveSubpath, resolveImports, getBinMap, resolvePackagePath, resolvePackageBinPath, isPackageSubpathBlockedByExports, isRootExportRuntimeless, packagePathNotExportedError, packageImportNotDefinedError, type ResolvedPath } from '../pkg';
+import {
+    readPkg, createCtx, resolveMain, resolveSubpath, resolveImports, getBinMap, resolvePackagePath, resolvePackageBinPath,
+    fileLookup, resolveLocalFilePath, isPackageSubpathBlockedByExports, isRootExportRuntimeless,
+    packagePathNotExportedError, packageImportNotDefinedError, type ResolvedPath,
+} from '../pkg';
 import { loadNpmConfig, npmAuthHeaders, type NpmConfig } from '../npm-config';
-import { collectDeclaredDeps } from '../dependencies';
+import { collectDeclaredDeps, supportsOptionalPackage, type PackageSeed } from '../dependencies';
 import { err, ErrorKind } from '../../errors';
 import { log } from '../../utils/log';
 import { isatty } from '../../utils/progress';
-import { LRU, uname, isWindows, getMemoryTier } from '../../utils/index';
+import { LRU, isWindows, getMemoryTier } from '../../utils/index';
 import { findLocalBin } from '../../utils/bin';
 import pkg from '../../../package.json' with { type: 'json' };
-import { readEnv } from '../../utils/env';
-
-const version = String(pkg.version ?? '0.0.0');
-/** Shared empty cycle path for top-level ensure/prepare entry points. */
-const EMPTY_CYCLE: ReadonlySet<string> = new Set();
-const RELATIVE_EXTS = ['.ts', '.tsx', '.js', '.jsx', '.mjs', '.cjs', '.json', '.node', '.wasm'];
 
 const os = import.meta.use('os');
 const fs = import.meta.use('fs');
 const engine = import.meta.use('engine');
 const crypto = import.meta.use('crypto');
+
+const version = String(pkg.version ?? '0.0.0');
+/** Shared empty cycle path for top-level ensure/prepare entry points. */
+const EMPTY_CYCLE: ReadonlySet<string> = new Set();
 
 function chmodQuietly(path: string, mode: number): void {
     try {
@@ -48,10 +50,24 @@ function symlinkFile(target: string, linkPath: string): void {
 
 interface ParsedNpmSpec { name: string; version: string; subpath: string }
 
+interface StorePackageOptions {
+    pinnedVersion?: string;
+    optional?: boolean;
+    onProgress?: ProgressCallback;
+}
+
 interface LocalPackageLookup {
     packageDir: string | null;
     manifestlessDirs?: string[];
     binsIndexed?: boolean;
+    hasNodeModules?: boolean;
+}
+
+interface PackageRequest extends ParsedNpmSpec {
+    spec: string;
+    sourceParentPath?: string;
+    bareName?: string;
+    policy?: NpmInstallPolicy;
 }
 
 function assertNpmPackageName(name: string): void {
@@ -131,12 +147,7 @@ interface NpmDist {
 }
 
 interface NpmMeta {
-    versions: Record<string, {
-        version: string;
-        dist: NpmDist;
-        os?: string[];
-        cpu?: string[];
-    }>;
+    versions: Record<string, PackageJson & { version: string; dist: NpmDist }>;
     'dist-tags': Record<string, string>;
 }
 
@@ -156,72 +167,6 @@ function verifyRegistryTarball(data: Uint8Array | ArrayBuffer, dist: NpmDist, na
         throw err(ErrorKind.NetworkError,
             `Integrity check failed for npm:${name}@${ver} from ${dist.tarball}`);
     }
-}
-
-function currentOs(): string {
-    if (isWindows) return 'win32';
-    if (uname.sysname === 'Darwin') return 'darwin';
-    if (uname.sysname === 'Linux') return 'linux';
-    if (uname.sysname === 'FreeBSD') return 'freebsd';
-    if (uname.sysname === 'OpenBSD') return 'openbsd';
-    return uname.sysname.toLowerCase();
-}
-
-function currentCpu(): string {
-    const machine = String(uname.machine || '').toLowerCase();
-    if (machine === 'x86_64' || machine === 'amd64') return 'x64';
-    if (machine === 'aarch64' || machine === 'arm64') return 'arm64';
-    if (machine === 'i386' || machine === 'i686' || machine === 'x86') return 'ia32';
-    if (machine.startsWith('arm')) return 'arm';
-    return machine;
-}
-
-function currentAbi(): 'msvc' | 'gnu' | 'musl' | '' {
-    const sys = String(uname.sysname || '').toLowerCase();
-    const machine = String(uname.machine || '').toLowerCase();
-    const msystem = String(readEnv('MSYSTEM') ?? '').toLowerCase();
-    const ostype = String(readEnv('OSTYPE') ?? '').toLowerCase();
-
-    if (sys.includes('windows')) {
-        if (sys.includes('mingw') || sys.includes('msys') || sys.includes('cygwin')
-            || msystem.includes('mingw') || msystem.includes('msys')
-            || ostype.includes('msys') || ostype.includes('mingw')) {
-            return 'gnu';
-        }
-        return 'msvc';
-    }
-
-    if (sys === 'linux') {
-        if (machine.includes('musl') || ostype.includes('musl')) return 'musl';
-        return 'gnu';
-    }
-
-    return '';
-}
-
-function matchesConstraint(list: string[] | undefined, current: string): boolean {
-    if (!list || !list.length) return true;
-    let allowed = false;
-    let hasPositive = false;
-    for (const raw of list) {
-        const item = String(raw || '').trim();
-        if (!item) continue;
-        if (item.startsWith('!')) {
-            if (item.slice(1) === current) return false;
-            continue;
-        }
-        hasPositive = true;
-        if (item === current) allowed = true;
-    }
-    return hasPositive ? allowed : true;
-}
-
-function matchesAbiVariant(pkgName: string, abi: string): boolean {
-    if (!abi) return true;
-    if (pkgName.endsWith('-msvc')) return abi === 'msvc';
-    if (pkgName.endsWith('-gnu')) return abi === 'gnu';
-    if (pkgName.endsWith('-musl')) return abi === 'musl';
-    return true;
 }
 
 function isAsciiAlpha(c: number): boolean {
@@ -576,7 +521,7 @@ export class NpmHandler implements ProtocolHandler {
         let dir: string;
         let ver: string;
         try {
-            const body = yield* this.ensurePackageInStore(name, version, onProgress);
+            const body = yield* this.ensurePackageInStore(name, version, { onProgress });
             if (!body) return;
             dir = body.dir;
             ver = body.resolvedVer;
@@ -590,10 +535,15 @@ export class NpmHandler implements ProtocolHandler {
         this.linkCacheAlias(name, dir);
         const declared = collectDeclaredDeps(manifest, true);
         for (const dep of declared) {
-            if (dep.optional) continue;
+            if (dep.optional) {
+                if (!manifest.optionalDependencies || !Object.hasOwn(manifest.optionalDependencies, dep.linkName)) continue;
+                const local = this.findCachedPackageMatching(dep.name, dep.range);
+                if (local && supportsOptionalPackage(dep.name, readPkg(local))) this.linkDependency(dir, dep.linkName, local);
+                continue;
+            }
             let child: { dir: string; resolvedVer: string } | null = null;
             try {
-                child = yield* this.ensurePackageInStore(dep.name, dep.range, onProgress);
+                child = yield* this.ensurePackageInStore(dep.name, dep.range, { onProgress });
             } catch (e) {
                 log.debug('npm', () =>
                     `install-graph ensure failed: ${dep.name}@${dep.range} from ${name}@${ver}: ${errMsg(e)}`);
@@ -609,33 +559,30 @@ export class NpmHandler implements ProtocolHandler {
         }
     }
 
-    /**
-     * Ensure name@range is extracted under the flat store (package.json present).
-     * Does not walk dependencies — install-graph BFS owns that. Returns null when
-     * the package cannot be obtained (cachedOnly miss, etc.) without throwing for
-     * pure store misses after a failed fetch attempt path that throws.
-     */
-    private *ensurePackageInStore(
+    private *selectStorePackage(
         name: string,
         range: string,
-        onProgress?: ProgressCallback,
-    ): Flow<{ dir: string; resolvedVer: string } | null> {
+        { onProgress, pinnedVersion }: StorePackageOptions,
+    ): Flow<{ dir: string; resolvedVer: string; cached: boolean } | null> {
         if (!isValidNpmPackageName(name)) return null;
+        if (pinnedVersion !== undefined) {
+            if (!isSafeStoreVersionSegment(pinnedVersion)) throw err(ErrorKind.InvalidSpecifier, `Invalid pinned version for ${name}`);
+            const dir = joinPaths(this.cacheDir, `${name}@${pinnedVersion}`);
+            const cached = fs.exists(joinPaths(dir, 'package.json'));
+            if (cached || !isOpaqueVersionRange(range)) return { dir, resolvedVer: pinnedVersion, cached };
+            if (this.cfg.cachedOnly) return null;
+        }
         if (isOpaqueVersionRange(range)) {
-            // Opaque ranges need the full ensure path (URL / github codeload).
-            try {
-                return yield* this.ensureInstalled(name, range, undefined, onProgress);
-            } catch {
-                return null;
-            }
+            const url = githubRangeToTarballUrl(range) ?? range;
+            const body = yield* this.ensureTarballBody(name, url, onProgress);
+            return { ...body, cached: true };
         }
         const hit = this.findCachedPackageMatching(name, range, false);
         if (hit) {
             const pkg = readPkg(hit);
             const ver = pkg?.version ?? stripLeadingV(range);
-            return { dir: hit, resolvedVer: ver };
+            return { dir: hit, resolvedVer: ver, cached: true };
         }
-        // Not in store (or hollow without package.json): resolve + install body.
         const exactRange = stripLeadingV(range);
         let exactVer: string;
         if (canUseLocalPackageForRange(range)) {
@@ -652,18 +599,62 @@ export class NpmHandler implements ProtocolHandler {
                 log.debug('npm', () => `unconstrained resolve failed under cached-only: ${name}: ${errMsg(e)}`);
                 return null;
             }
-        } else if (this.cfg.cachedOnly) {
-            return null;
         } else if (isExactSemver(exactRange)) {
             exactVer = exactRange;
         } else {
             exactVer = yield* this.resolveVersion(name, range, onProgress);
         }
-        const pkgDir = joinPaths(this.cacheDir, `${name}@${exactVer}`);
-        if (!fs.exists(joinPaths(pkgDir, 'package.json'))) {
-            // Reachable under cachedOnly only via the unconstrained branch
-            // above, where tier 1 may name a version that is not in the store.
+        const dir = joinPaths(this.cacheDir, `${name}@${exactVer}`);
+        return { dir, resolvedVer: exactVer, cached: fs.exists(joinPaths(dir, 'package.json')) };
+    }
+
+    *resolvePackageManifest(
+        name: string,
+        range: string,
+        options: StorePackageOptions & { metadataOnly?: boolean } = {},
+    ): Flow<{ dir: string; resolvedVer: string; manifest: PackageJson } | null> {
+        const selected = options.metadataOnly === false
+            ? yield* this.ensurePackageInStore(name, range, options)
+            : yield* this.selectStorePackage(name, range, options);
+        if (!selected) return null;
+        const { dir, resolvedVer } = selected;
+        let manifest: PackageJson | null | undefined;
+        if ('cached' in selected && !selected.cached) {
+            const meta = yield* this.fetchMeta(name, options.onProgress);
+            manifest = meta.versions[resolvedVer];
+            if (!manifest || typeof manifest !== 'object' || Array.isArray(manifest)) {
+                if (options.optional) return null;
+                throw err(ErrorKind.VersionNotFound, `Version ${resolvedVer} not found for ${name}`);
+            }
+        } else {
+            manifest = readPkg(dir);
+            if (!manifest) return null;
+        }
+        if (options.optional && !supportsOptionalPackage(name, manifest)) return null;
+        return { dir, resolvedVer, manifest };
+    }
+
+    /**
+     * Ensure name@range is extracted under the flat store (package.json present).
+     * Does not walk dependencies — install-graph BFS owns that. Returns null when
+     * the package cannot be obtained (cachedOnly miss, etc.) without throwing for
+     * pure store misses after a failed fetch attempt path that throws.
+     */
+    *ensurePackageInStore(
+        name: string,
+        range: string,
+        options: StorePackageOptions = {},
+    ): Flow<{ dir: string; resolvedVer: string } | null> {
+        const selected = yield* this.selectStorePackage(name, range, options);
+        if (!selected) return null;
+        const { dir: pkgDir, resolvedVer: exactVer } = selected;
+        if (!selected.cached) {
             if (this.cfg.cachedOnly) return null;
+            const { optional, onProgress } = options;
+            if (optional) {
+                const meta = yield* this.fetchMeta(name, onProgress);
+                if (!supportsOptionalPackage(name, meta.versions[exactVer])) return null;
+            }
             if (!this.cfg.silent && !isatty) log.download(`${name}@${exactVer}`);
             // Body-only FLOW (same key as installOnce) — no dep walk under the key.
             yield {
@@ -675,11 +666,61 @@ export class NpmHandler implements ProtocolHandler {
         return { dir: pkgDir, resolvedVer: exactVer };
     }
 
-    private ctxOptions(attr?: Record<string, unknown>): { operation: ModuleOperation; conditions: readonly string[] } {
+    private ctxOptions(dir: string, attr?: Record<string, unknown>) {
         return {
+            bun: this.cfg.bun,
+            packageSource: this.cfg.bun && isPathWithin(this.cacheDir, dir),
             operation: requestOperation(attr),
-            conditions: effectiveConditions(this.cfg.conditions, attr),
+            resolvedConditions: effectiveConditions(this.cfg.conditions, attr, this.cfg.bun),
         };
+    }
+
+    private packageRequest(spec: string, sourceParentPath?: string): PackageRequest {
+        const { name, version, subpath } = parseNpmSpec(spec);
+        const bareName = spec === name || spec.startsWith(`${name}/`) ? name : undefined;
+        const policy = spec.startsWith('npm:') && this.cfg.npmInstallPolicy !== NpmInstallPolicy.Force
+            ? undefined : this.cfg.npmInstallPolicy;
+        return { spec, name, version, subpath, sourceParentPath, bareName, policy };
+    }
+
+    private *prepareStorePackage(
+        name: string, range: string, optional: boolean, onProgress?: ProgressCallback, cyclePath?: ReadonlySet<string>,
+    ): Flow<{ dir: string; resolvedVer: string } | null> {
+        const pkg = yield* this.resolvePackageManifest(name, range, { optional, metadataOnly: false, onProgress });
+        if (!pkg) return null;
+        yield* this.prepareInstalledPackage(name, pkg.resolvedVer, pkg.dir, onProgress, cyclePath);
+        return pkg;
+    }
+
+    *preparePackageRoot(spec: string, parent: string, seed: PackageSeed, onProgress?: ProgressCallback): Flow<ModuleInfo | null> {
+        const { name, version, subpath } = parseNpmSpec(spec);
+        if (subpath) throw err(ErrorKind.InvalidSpecifier, 'Expected an npm package root: ' + spec);
+        let selected = null;
+        if (this.cfg.npmInstallPolicy !== NpmInstallPolicy.Force) {
+            for (const linkName of seed.names) {
+                const lookup = this.findLocal(linkName, parent, undefined, this.cfg.npmInstallPolicy);
+                if (!lookup.packageDir) continue;
+                const pkg = readPkg(lookup.packageDir);
+                if (!pkg || (pkg.name ?? linkName) !== name) continue;
+                if (seed.optional && !supportsOptionalPackage(name, pkg)) continue;
+                selected = this.selectLocalPackage(lookup, name, version);
+                if (selected) break;
+            }
+        }
+        if (!selected) {
+            selected = yield* this.prepareStorePackage(name, version, seed.optional, onProgress);
+            if (!selected) {
+                if (seed.optional) return null;
+                throw err(ErrorKind.ModuleNotFound, 'Package not cached: ' + spec);
+            }
+        }
+        const { dir, resolvedVer } = selected;
+        const context = createCtx(dir, this.ctxOptions(dir));
+        if (!context) throw err(ErrorKind.ModuleNotFound, 'package.json not found in ' + dir);
+        const main = resolveMain(context);
+        if (main) return this.toPackageModuleInfo(name, resolvedVer, dir, main);
+        const localPath = joinPaths(dir, 'package.json');
+        return { specPath: toFileUrl(localPath), localPath, fileKind: 'json' };
     }
 
     *resolve(
@@ -690,17 +731,16 @@ export class NpmHandler implements ProtocolHandler {
         sourceParentPath?: string,
     ): Flow<ModuleInfo> {
         sourceParentPath = parent.startsWith('npm:') ? undefined : sourceParentPath;
-        const operation = requestOperation(attr);
         if ((spec === '.' || spec === '..' || spec.startsWith('./') || spec.startsWith('../')) && parent.startsWith('npm:')) {
-            return yield* this.resolveRelative(spec, parent, operation, attr, onProgress);
+            return yield* this.resolveRelative(spec, parent, attr, onProgress);
         }
         if (spec.startsWith('#') && parent.startsWith('npm:')) {
-            return yield* this.resolveSubpathImport(spec, parent, operation, attr, onProgress);
+            return yield* this.resolveSubpathImport(spec, parent, attr, onProgress);
         }
         // # imports from local node_modules files — resolve via owning package's "imports"
         if (spec.startsWith('#')) {
             const pkgDir = this.findOwningPackageDir(parent, sourceParentPath);
-            const ctx = pkgDir ? createCtx(pkgDir, this.ctxOptions(attr)) : null;
+            const ctx = pkgDir ? createCtx(pkgDir, this.ctxOptions(pkgDir, attr)) : null;
             const resolved = ctx ? resolveImports(ctx, spec) : null;
             if (resolved && pkgDir) {
                 const pkg = readPkg(pkgDir);
@@ -710,9 +750,14 @@ export class NpmHandler implements ProtocolHandler {
             }
             throw packageImportNotDefinedError(spec, pkgDir ?? '', parent);
         }
-        const { name: specName, version: parsedRange, subpath } = parseNpmSpec(spec);
-        const selfRef = this.resolveSelfReference(parent, specName, subpath, operation, attr, sourceParentPath);
+        const request = this.packageRequest(spec, sourceParentPath);
+        const { name: specName, version: parsedRange, subpath } = request;
+        const selfRef = this.resolveSelfReference(parent, specName, subpath, attr, sourceParentPath);
         if (selfRef) return selfRef;
+        if (request.policy !== undefined && this.parentOrigin(parent, sourceParentPath) !== 'cache') {
+            const local = this.resolveLocalPackage(request, parent, attr);
+            if (local) return local;
+        }
         // A `latest` request defers to the parent's declared range. When that
         // declaration is npm alias syntax the real package name comes from it too,
         // so `name` must be re-bound — the store dir and specPath follow the target.
@@ -721,9 +766,13 @@ export class NpmHandler implements ProtocolHandler {
             : null;
         const name = declared?.name ?? specName;
         const range = declared?.range ?? parsedRange;
-        const bareName = spec === specName || spec.startsWith(`${specName}/`) ? specName : undefined;
-        const pkg = yield* this.ensureInstalled(name, range, parent, onProgress, EMPTY_CYCLE, sourceParentPath, bareName);
-        return this.resolvePkg(pkg.dir, pkg.resolvedVer, name, subpath, operation, attr);
+        if (request.bareName && declared?.optional) {
+            const pkg = yield* this.prepareStorePackage(name, range, true, onProgress);
+            if (!pkg) throw err(ErrorKind.ModuleNotFound, `Cannot find package "${spec}" from "${parent}"`);
+            return this.resolvePkg(pkg.dir, pkg.resolvedVer, name, subpath, attr);
+        }
+        const pkg = yield* this.ensureInstalled(name, range, parent, onProgress, EMPTY_CYCLE, request);
+        return this.resolvePkg(pkg.dir, pkg.resolvedVer, name, subpath, attr);
     }
 
     tryResolveLocal(
@@ -734,26 +783,35 @@ export class NpmHandler implements ProtocolHandler {
     ): ModuleInfo | null {
         sourceParentPath = parent.startsWith('npm:') ? undefined : sourceParentPath;
         if (!spec || spec.startsWith('.') || spec.startsWith('/') || spec.startsWith('#')) return null;
-        const operation = requestOperation(attr);
-        let parsed: ParsedNpmSpec;
+        let parsed: PackageRequest;
         try {
-            parsed = parseNpmSpec(spec);
+            parsed = this.packageRequest(spec, sourceParentPath);
         } catch {
             return null;
         }
-        if (!canUseLocalPackageForRange(parsed.version)) return null;
+        if (!canUseLocalPackageForRange(parsed.version) && !(this.cfg.bun && parsed.policy === undefined)) return null;
 
-        const selfRef = this.resolveSelfReference(parent, parsed.name, parsed.subpath, operation, attr, sourceParentPath);
+        const selfRef = this.resolveSelfReference(parent, parsed.name, parsed.subpath, attr, sourceParentPath);
         if (selfRef) return selfRef;
 
         const origin = this.parentOrigin(parent, sourceParentPath);
         if (origin === 'cache') return null;
 
-        const lookup = this.findLocal(parsed.name, parent, sourceParentPath);
+        return this.resolveLocalPackage(parsed, parent, attr);
+    }
+
+    private resolveLocalPackage(
+        parsed: PackageRequest,
+        parent: string,
+        attr?: Record<string, unknown>,
+    ): ModuleInfo | null {
+        const { policy, bareName, sourceParentPath } = parsed;
+        if (policy === NpmInstallPolicy.Force || (!bareName && policy === NpmInstallPolicy.Fallback)) return null;
+        const lookup = this.findLocal(parsed.name, parent, sourceParentPath, policy);
         const { manifestlessDirs } = lookup;
-        if (manifestlessDirs && (spec === parsed.name || spec.startsWith(`${parsed.name}/`))) {
+        if (manifestlessDirs && bareName) {
             for (const pkgDir of manifestlessDirs) {
-                const resolved = resolveSubpath({ pkgDir, pkg: {}, operation }, parsed.subpath);
+                const resolved = resolveSubpath({ pkgDir, pkg: {}, ...this.ctxOptions(pkgDir, attr) }, parsed.subpath);
                 if (!resolved) continue;
                 const localPath = resolved.path;
                 return this.tryResolveLocalFile(localPath) ?? {
@@ -761,9 +819,14 @@ export class NpmHandler implements ProtocolHandler {
                 };
             }
         }
-        const local = this.selectLocalPackage(lookup, parsed.name, parsed.version);
-        if (!local) return null;
-        return this.resolvePkg(local.dir, local.resolvedVer, parsed.name, parsed.subpath, operation, attr);
+        if (bareName || policy === undefined) {
+            const local = this.selectLocalPackage(lookup, parsed.name, parsed.version);
+            if (local) return this.resolvePkg(local.dir, local.resolvedVer, parsed.name, parsed.subpath, attr);
+        }
+        if (policy === NpmInstallPolicy.Disable || (policy === NpmInstallPolicy.Auto && lookup.hasNodeModules)) {
+            throw err(ErrorKind.ModuleNotFound, `Cannot find package "${parsed.spec}" from "${parent}"`);
+        }
+        return null;
     }
 
     tryResolveLocalFile(localPath: string): ModuleInfo | null {
@@ -815,7 +878,7 @@ export class NpmHandler implements ProtocolHandler {
                 if (direct) return direct;
             }
         }
-        const ctx = createCtx(pkgDir, this.ctxOptions());
+        const ctx = createCtx(pkgDir, this.ctxOptions(pkgDir));
         if (!ctx) throw err(ErrorKind.ModuleNotFound, `package.json not found in ${pkgDir}`);
         const blockedByExports = isPackageSubpathBlockedByExports(ctx, subpath);
         if (blockedByExports && (subpath || !isRootExportRuntimeless(ctx))) {
@@ -861,10 +924,10 @@ export class NpmHandler implements ProtocolHandler {
         return null;
     }
 
-    private *resolveRelative(spec: string, parent: string, operation: ModuleOperation, attr?: Record<string, unknown>, onProgress?: ProgressCallback): Flow<ModuleInfo> {
+    private *resolveRelative(spec: string, parent: string, attr?: Record<string, unknown>, onProgress?: ProgressCallback): Flow<ModuleInfo> {
         const { name, version, subpath } = parseNpmSpec(parent);
         const pkg = yield* this.ensureInstalled(name, version, parent, onProgress);
-        const ctx = createCtx(pkg.dir, this.ctxOptions({ ...attr, operation }));
+        const ctx = createCtx(pkg.dir, this.ctxOptions(pkg.dir, attr));
         if (!ctx) throw err(ErrorKind.ModuleNotFound, `package.json not found in ${pkg.dir}`);
 
         /* Root parent: resolve relative from pkg.dir, not main entry dir. */
@@ -889,10 +952,11 @@ export class NpmHandler implements ProtocolHandler {
             baseDir = dirname(parentLocal);
         }
 
-        const targetLocal = normalizePath(joinPaths(baseDir, spec));
+        const targetLocal = joinPaths(baseDir, spec);
         let resolvedLocal: string;
         try {
-            resolvedLocal = resolvePackagePath(targetLocal, RELATIVE_EXTS);
+            resolvedLocal = ctx.bun ? resolveLocalFilePath(targetLocal, fileLookup(true, ctx.operation), ctx.packageSource)
+                : resolvePackagePath(normalizePath(targetLocal), FILE_EXTENSIONS);
         } catch (error) {
             if (error instanceof Error && error.kind === ErrorKind.FileNotFound) {
                 error.message = `Cannot resolve "${spec}" from "${parent}"${parentLocal ? ` (${parentLocal})` : ''}: ${error.message}`;
@@ -907,14 +971,13 @@ export class NpmHandler implements ProtocolHandler {
     private *resolveSubpathImport(
         spec: string,
         parent: string,
-        operation: ModuleOperation,
         attr?: Record<string, unknown>,
         onProgress?: ProgressCallback,
     ): Flow<ModuleInfo> {
         const { name, version } = parseNpmSpec(parent);
         const pkg = yield* this.ensureInstalled(name, version, parent, onProgress);
         const scope = parent.includes('/node_modules/') ? this.findOwningPackageDir(parent) ?? pkg.dir : pkg.dir;
-        const ctx = createCtx(scope, this.ctxOptions({ ...attr, operation }));
+        const ctx = createCtx(scope, this.ctxOptions(scope, attr));
         if (!ctx) throw err(ErrorKind.ModuleNotFound, `package.json not found in ${scope}`);
         const resolved = resolveImports(ctx, spec);
         if (!resolved) throw packageImportNotDefinedError(spec, scope, parent);
@@ -922,8 +985,8 @@ export class NpmHandler implements ProtocolHandler {
             name, pkg.resolvedVer, pkg.dir, resolved, parent, attr, onProgress);
     }
 
-    private resolvePkg(dir: string, ver: string, name: string, subpath: string, operation: ModuleOperation, attr?: Record<string, unknown>): ModuleInfo {
-        const ctx = createCtx(dir, this.ctxOptions({ ...attr, operation }));
+    private resolvePkg(dir: string, ver: string, name: string, subpath: string, attr?: Record<string, unknown>): ModuleInfo {
+        const ctx = createCtx(dir, this.ctxOptions(dir, attr));
         if (!ctx) throw err(ErrorKind.ModuleNotFound, `package.json not found in ${dir}`);
         // Types-only "." exports (e.g. @types/react 19.x) fall through to the marker below.
         const blockedByExports = isPackageSubpathBlockedByExports(ctx, subpath);
@@ -989,7 +1052,6 @@ export class NpmHandler implements ProtocolHandler {
         parent: string,
         name: string,
         subpath: string,
-        operation: ModuleOperation,
         attr?: Record<string, unknown>,
         sourceParentPath?: string,
     ): ModuleInfo | null {
@@ -1002,7 +1064,7 @@ export class NpmHandler implements ProtocolHandler {
         const parentPkg = readPkg(parentPkgDir);
         if (!parentPkg?.name || parentPkg.name !== name || !parentPkg.version) return null;
         if (!fromStore && parentPkg.exports === undefined) return null;
-        return this.resolvePkg(parentPkgDir, parentPkg.version, name, subpath, operation, attr);
+        return this.resolvePkg(parentPkgDir, parentPkg.version, name, subpath, attr);
     }
 
     private toPackageModuleInfo(name: string, version: string, pkgDir: string, resolved: ResolvedPath): ModuleInfo {
@@ -1040,6 +1102,13 @@ export class NpmHandler implements ProtocolHandler {
     }
 
     private finishModuleInfo(name: string, version: string, subpath: string, resolved: ResolvedPath): ModuleInfo {
+        if (this.cfg.bun && !isPathWithin(this.cacheDir, resolved.path)) {
+            return {
+                specPath: toFileUrl(resolved.path) + (resolved.specifierSuffix ?? ''),
+                localPath: resolved.path,
+                fileKind: resolved.fileKind ?? guessFileKind(resolved.path),
+            };
+        }
         const specPath = NpmHandler.specPath(name, version, subpath) + (resolved.specifierSuffix ?? '');
         this.specLocalPath.set(specPath, resolved.path);
         return {
@@ -1245,11 +1314,11 @@ export class NpmHandler implements ProtocolHandler {
         return origin;
     }
 
-    private findLocal(name: string, parent?: string, sourceParentPath?: string): LocalPackageLookup {
+    private findLocal(name: string, parent?: string, sourceParentPath?: string, policy?: NpmInstallPolicy): LocalPackageLookup {
         const importer = parent?.startsWith('npm:') ? this.resolvedParentLocalPath(parent)
             : parent ? this.parentFsPath(parent, sourceParentPath) : null;
         const base = importer ? dirname(importer) : parent ? this.findOwningPackageDir(parent) ?? this.cacheDir : cwd();
-        const key = `${name}\0${base}`;
+        const key = policy === undefined ? `${name}\0${base}` : `${name}\0${base}\0${policy}`;
         const cached = this.localCache.get(key);
         if (cached) return cached;
 
@@ -1267,11 +1336,15 @@ export class NpmHandler implements ProtocolHandler {
         };
         addSearchBase(base);
         if (parent && importer) addSearchBase(this.findOwningPackageDir(parent, sourceParentPath));
-        addSearchBase(cwd());
+        if (policy === undefined) addSearchBase(cwd());
         const lookup: LocalPackageLookup = { packageDir: null };
         for (const searchDir of search) {
             const dir = joinPaths(searchDir, name);
             try {
+                if (policy === NpmInstallPolicy.Auto && !lookup.hasNodeModules) {
+                    if (!fs.stat(searchDir).isDirectory) continue;
+                    lookup.hasNodeModules = true;
+                }
                 if (!fs.stat(dir).isDirectory) continue;
             } catch (error) {
                 if (!isMissingFileError(error)) throw error;
@@ -1345,7 +1418,7 @@ export class NpmHandler implements ProtocolHandler {
         parent: string,
         onProgress?: ProgressCallback,
         sourceParentPath?: string,
-    ): Flow<{ name: string; range: string } | null> {
+    ): Flow<{ name: string; range: string; optional?: boolean } | null> {
         let pkgDir = this.findOwningPackageDir(parent, sourceParentPath);
         if (!pkgDir && parent.startsWith('npm:')) {
             const parsed = parseNpmSpec(parent);
@@ -1355,23 +1428,22 @@ export class NpmHandler implements ProtocolHandler {
         if (!pkgDir) return null;
         const pkg = readPkg(pkgDir);
         if (!pkg) return null;
-        const declared = pkg.dependencies?.[name]
-            ?? (this.parentOrigin(parent, sourceParentPath) === 'project' ? pkg.devDependencies?.[name] : null)
-            ?? pkg.optionalDependencies?.[name]
-            ?? pkg.peerDependencies?.[name]
-            ?? null;
-        if (declared === null) return null;
+        const dev = this.parentOrigin(parent, sourceParentPath) === 'project' ? pkg.devDependencies?.[name] : undefined;
+        const optional = this.cfg.bun && dev === undefined && pkg.optionalDependencies?.[name] !== undefined;
+        const declared = this.cfg.bun
+            ? dev ?? pkg.optionalDependencies?.[name] ?? pkg.dependencies?.[name] ?? pkg.peerDependencies?.[name]
+            : pkg.dependencies?.[name] ?? dev ?? pkg.optionalDependencies?.[name] ?? pkg.peerDependencies?.[name];
+        if (declared === undefined) return null;
         // `"<name>": "npm:<real>@<range>"` — the declared value is an alias, so the
         // registry name comes from the value and only its version half is a range.
         // Returning the raw value as a range asked the registry for
         // `<name>@npm:<real>@<range>`, which can never match.
         const alias = parseNpmAliasDep(declared);
-        if (alias) return { name: alias.name, range: alias.range };
-        return { name, range: declared };
+        return { name: alias?.name ?? name, range: alias?.range ?? declared, optional };
     }
 
     private getNpmCfg(): NpmConfig {
-        return (this.npmCfg ??= loadNpmConfig(this.npmConfigDir));
+        return (this.npmCfg ??= loadNpmConfig(this.npmConfigDir, this.cfg.npmRegistry));
     }
 
     /**
@@ -1385,10 +1457,11 @@ export class NpmHandler implements ProtocolHandler {
         parent?: string,
         onProgress?: ProgressCallback,
         cyclePath: ReadonlySet<string> = EMPTY_CYCLE,
-        sourceParentPath?: string,
-        bareName?: string,
+        request?: PackageRequest,
     ): Flow<{ dir: string; resolvedVer: string }> {
         assertNpmPackageName(name);
+        const sourceParentPath = request?.sourceParentPath;
+        const bareName = request?.bareName;
         // Direct tarball URL (e.g. sheetjs CDN) — skip registry meta entirely.
         if (isTarballUrl(version)) {
             return yield* this.ensureInstalledFromTarballUrl(name, version, onProgress, cyclePath);
@@ -1417,7 +1490,7 @@ export class NpmHandler implements ProtocolHandler {
                 return bundled;
             }
             if (bundled) return bundled;
-        } else if (origin !== 'cache') {
+        } else if (origin !== 'cache' && request?.policy === undefined) {
             const lookup = this.findLocal(name, parent, sourceParentPath);
             const local = this.selectLocalPackage(lookup, name, exactRange);
             if (local) return local;
@@ -1480,6 +1553,16 @@ export class NpmHandler implements ProtocolHandler {
         onProgress?: ProgressCallback,
         cyclePath: ReadonlySet<string> = EMPTY_CYCLE,
     ): Flow<{ dir: string; resolvedVer: string }> {
+        const body = yield* this.ensureTarballBody(name, url, onProgress);
+        yield* this.prepareInstalledPackage(name, body.resolvedVer, body.dir, onProgress, cyclePath);
+        return body;
+    }
+
+    private *ensureTarballBody(
+        name: string,
+        url: string,
+        onProgress?: ProgressCallback,
+    ): Flow<{ dir: string; resolvedVer: string }> {
         const cacheKey = `${name}@${url}`;
         const candidates = [this.verCache.get(cacheKey), this.readUrlRangePin(name, url)];
         // Cross-process pin for github:/opaque URLs (stores url-tagged version).
@@ -1494,7 +1577,6 @@ export class NpmHandler implements ProtocolHandler {
             const dir = joinPaths(this.cacheDir, `${name}@${ver}`);
             const exists = yield { type: StepType.FS_EXISTS, path: joinPaths(dir, 'package.json') };
             if (!exists) continue;
-            yield* this.prepareInstalledPackage(name, ver, dir, onProgress, cyclePath);
             this.verCache.set(cacheKey, ver);
             return { dir, resolvedVer: ver };
         }
@@ -1502,19 +1584,6 @@ export class NpmHandler implements ProtocolHandler {
             throw err(ErrorKind.ModuleNotFound, `npm package not found in cache: "${name}" (${url}), --cached-only is specified.`);
         }
         if (!this.cfg.silent && !isatty) log.download(`${name} <- ${url}`);
-        const result = yield* this.installFromTarballUrlOnce(name, url, onProgress, cyclePath);
-        this.verCache.set(cacheKey, result.resolvedVer);
-        this.writeUrlRangePin(name, url, result.resolvedVer);
-        return result;
-    }
-
-    private *installFromTarballUrlOnce(
-        name: string,
-        url: string,
-        onProgress?: ProgressCallback,
-        cyclePath: ReadonlySet<string> = EMPTY_CYCLE,
-    ): Flow<{ dir: string; resolvedVer: string }> {
-        const cacheKey = `${name}@${url}`;
         // Body-only FLOW: waiters must not join a prepare that can re-enter this key.
         yield {
             type: StepType.FLOW,
@@ -1524,7 +1593,7 @@ export class NpmHandler implements ProtocolHandler {
         const ver = this.verCache.get(cacheKey);
         if (!ver) throw err(ErrorKind.Generic, `Failed to install ${name} from ${url}`);
         const pkgDir = joinPaths(this.cacheDir, `${name}@${ver}`);
-        yield* this.prepareInstalledPackage(name, ver, pkgDir, onProgress, cyclePath);
+        this.writeUrlRangePin(name, url, ver);
         return { dir: pkgDir, resolvedVer: ver };
     }
 
@@ -1850,6 +1919,7 @@ export class NpmHandler implements ProtocolHandler {
     }
 
     private *fetchTarball(label: string, url: string, onProgress?: ProgressCallback): Flow<Uint8Array> {
+        if (this.cfg.cachedOnly) throw err(ErrorKind.ModuleNotFound, `Tarball not found in cache: ${label}`);
         log.debug('npm', () => `fetch tarball ${label} <- ${url}`);
         const started = Date.now();
         const response = expectFetch(yield {
@@ -2170,14 +2240,11 @@ export class NpmHandler implements ProtocolHandler {
         const optionalDepNames = Object.keys(opts).join(', ');
         if (!optionalDepNames) return;
         log.debug('npm', () => `optional deps for ${pkg.name}: ${optionalDepNames}`);
-        const osName = currentOs();
-        const cpuName = currentCpu();
-        const abiName = currentAbi();
         const flows: Flow<void>[] = [];
         for (const depName in opts) {
             const target = npmDepTarget(depName, opts[depName]!);
             flows.push(this.installOptionalDependency(
-                dir, target.name, target.range, osName, cpuName, abiName, onProgress, cyclePath,
+                dir, target.name, target.range, onProgress, cyclePath,
                 target.linkName,
             ));
         }
@@ -2188,43 +2255,20 @@ export class NpmHandler implements ProtocolHandler {
         parentDir: string,
         name: string,
         range: string,
-        osName: string,
-        cpuName: string,
-        abiName: string,
         onProgress?: ProgressCallback,
         cyclePath: ReadonlySet<string> = EMPTY_CYCLE,
         linkName: string = name,
     ): Flow<void> {
         if (!isValidNpmPackageName(name)) return;
         try {
-            const meta = yield* this.fetchMeta(name, onProgress);
-            const ver = yield* this.resolveVersion(name, range, onProgress);
-            const versionMeta = meta.versions[ver];
-            if (!versionMeta) return;
-            if (!matchesConstraint(versionMeta.os, osName) || !matchesConstraint(versionMeta.cpu, cpuName)) {
-                log.debug('npm', () => `optional dep skipped: ${name}@${ver} (platform mismatch: ${osName}/${cpuName})`);
-                return;
-            }
-            if (!matchesAbiVariant(name, abiName)) {
-                log.debug('npm', () => `optional dep skipped: ${name}@${ver} (abi mismatch: ${abiName || 'unknown'})`);
-                return;
-            }
-            const depDir = joinPaths(this.cacheDir, `${name}@${ver}`);
-            const exists = yield { type: StepType.FS_EXISTS, path: joinPaths(depDir, 'package.json') };
-            if (!exists) {
-                if (!this.cfg.silent && !isatty) log.download(`${name}@${ver} (optional)`);
-                yield* this.installOnce(name, ver, depDir, onProgress, cyclePath);
-                log.debug('npm', () => `optional dep installed: ${name}@${ver}`);
-            } else {
-                yield* this.prepareInstalledPackage(name, ver, depDir, onProgress, cyclePath);
-            }
-            this.linkDependency(parentDir, linkName, depDir);
+            const pkg = yield* this.prepareStorePackage(name, range, true, onProgress, cyclePath);
+            if (pkg) this.linkDependency(parentDir, linkName, pkg.dir);
         } catch (e) {
             log.debug('npm', () => `optional dep skipped: ${name} (${errMsg(e)})`);
         }
     }
 
-    private packageInstallConcurrency(): number {
+    packageInstallConcurrency(): number {
         return { low: 2, normal: 4, high: 8 }[getMemoryTier()] ?? 4;
     }
 

@@ -1,6 +1,6 @@
-import { ModuleOperation, type FileKind, type PackageJson } from '../types';
+import { effectiveConditions, ModuleOperation, type FileKind, type PackageJson } from '../types';
 import { dirname, extname, joinPaths, normalizePath, isPathWithin, toPosixPath, safeParse, LRU, isValidNpmPackageName } from '../utils';
-import { clearResolveCache, isMissingFileError, resolveFile } from '../utils/io';
+import { clearResolveCache, FILE_EXTENSIONS, isMissingFileError, PathKind, probeExtensions, resolveFile, statKind } from '../utils/io';
 import { err, ErrorKind, isResolutionMiss, setErrorCode } from '../errors';
 
 const fs = import.meta.use('fs');
@@ -11,6 +11,20 @@ const exportsCache = new LRU<string, ResolvedPath | null>(1024);
 
 const PKG_TTL = 5 * 60 * 1000;
 const PACKAGE_SUBPATH_EXTS = ['.js', '.mjs', '.cjs', '.ts', '.tsx', '.jsx', '.json', '.node', '.wasm'];
+const BUN_IMPORT_EXTS = ['.tsx', '.jsx', '.mts', '.ts', '.mjs', '.js', '.cts', '.cjs', '.json'];
+const BUN_REQUIRE_EXTS = ['.tsx', '.ts', '.jsx', '.cts', '.cjs', '.js', '.mjs', '.mts', '.json', '.node'];
+const BUN_PACKAGE_IMPORT_EXTS = ['.mjs', '.jsx', '.mts', '.js', '.cjs', '.tsx', '.ts', '.cts', '.json'];
+const BUN_PACKAGE_REQUIRE_EXTS = ['.jsx', '.cjs', '.js', '.mjs', '.mts', '.tsx', '.ts', '.cts', '.json', '.node'];
+const BUN_MAIN_EXTS = ['.js', '.cjs', '.cts', '.tsx', '.ts', '.jsx', '.json'];
+const BUN_JS_FALLBACKS = ['.ts', '.tsx', '.mts'];
+const DIRECTORY_REQUEST = /(?:^|[\\/])\.{0,2}$/;
+
+export enum FileLookup { Default, BunEntry, BunImport, BunRequire }
+
+export function fileLookup(bun: boolean | undefined, operation?: ModuleOperation): FileLookup {
+    if (!bun) return FileLookup.Default;
+    return operation === ModuleOperation.Require ? FileLookup.BunRequire : FileLookup.BunImport;
+}
 
 function invalidPackageConfig(packagePath: string, message: string): Error {
     return setErrorCode(err(ErrorKind.InvalidSpecifier,
@@ -103,7 +117,7 @@ function buildBinMap(pkg: PackageJson, nameOk: (name: string) => boolean): Recor
     return out;
 }
 
-function isSafeBinName(name: string): boolean {
+export function isSafeBinName(name: string): boolean {
     return isLookupBinName(name) && !name.includes('\\') && !name.includes(':');
 }
 
@@ -140,8 +154,11 @@ export function resolvePackageBinPath(pkgDir: string, relPath: string): string |
 export interface ResolveCtx {
     pkgDir: string;
     pkg: PackageJson;
+    bun?: boolean;
+    packageSource?: boolean;
     operation?: ModuleOperation;
     conditions?: readonly string[];
+    resolvedConditions?: readonly string[];
 }
 
 export interface ResolvedPath {
@@ -160,15 +177,20 @@ type TargetOutcome =
 const UNMATCHED: TargetOutcome = { status: 'unmatched' };
 const BLOCKED: TargetOutcome = { status: 'blocked' };
 
-export function createCtx(dir: string, opts: { operation?: ModuleOperation; conditions?: readonly string[] } = {}): ResolveCtx | null {
+export function createCtx(dir: string, opts: Omit<ResolveCtx, 'pkgDir' | 'pkg'> = {}): ResolveCtx | null {
     const pkg = readPkg(dir);
     return pkg ? { pkgDir: dir, pkg, ...opts } : null;
 }
 
 // Exports resolution — bounded cache
 
+function packageConditions(ctx: ResolveCtx): readonly string[] {
+    return ctx.resolvedConditions ?? effectiveConditions(ctx.conditions, { operation: ctx.operation }, ctx.bun);
+}
+
 function exportsKey(ctx: ResolveCtx, sub: string): string {
-    return `${ctx.pkgDir}\0${sub}\0${ctx.operation ?? ModuleOperation.StaticImport}\0${ctx.conditions?.join('\0') ?? ''}`;
+    const source = ctx.bun ? ctx.packageSource ? 'package' : 'bun' : '';
+    return `${ctx.pkgDir}\0${sub}\0${ctx.operation ?? ModuleOperation.StaticImport}\0${source}\0${packageConditions(ctx).join('\0')}`;
 }
 
 export function resolveExports(ctx: ResolveCtx, sub = '.'): ResolvedPath | null {
@@ -225,19 +247,6 @@ function invalidModuleSpecifierError(spec: string): Error {
         `Invalid module specifier "${spec}"`);
 }
 
-function conditionSet(ctx: ResolveCtx): Set<string> {
-    // Condition object order is authoritative. This set only answers whether
-    // a key is active; iteration happens over the package's own key order.
-    return new Set([
-        ctx.operation === ModuleOperation.Require ? 'require' : 'import',
-        ...(ctx.conditions ?? []),
-        'node',
-        'node-addons',
-        'module-sync',
-        'default',
-    ]);
-}
-
 function packageLocalPath(ctx: ResolveCtx, path: string): string | null {
     const relative = path.startsWith('./') ? path.slice(2) : path;
     if (relative.startsWith('/') || relative.includes('\0') || /^[a-z]:[\\/]/i.test(relative)) return null;
@@ -282,7 +291,11 @@ function packageTargetPath(ctx: ResolveCtx, target: string): { path: string; suf
             throw invalidPackageTargetError(ctx, target);
         }
     }
-    return { path: normalizePath(joinPaths(ctx.pkgDir, pathTarget.slice(2))), suffix };
+    let path = normalizePath(joinPaths(ctx.pkgDir, pathTarget.slice(2)));
+    if (ctx.bun && statKind(path) === PathKind.Missing) {
+        path = bunSourceFallback(path, ctx.packageSource || path.includes('/node_modules/')) ?? path;
+    }
+    return { path, suffix };
 }
 
 function externalImportTarget(ctx: ResolveCtx, target: string): ResolvedPath {
@@ -312,6 +325,96 @@ function readDirectoryMain(base: string): string | null {
 
 export function resolvePackagePath(base: string, exts: readonly string[] = PACKAGE_SUBPATH_EXTS): string {
     return resolveFile(base, exts, readDirectoryMain);
+}
+
+function bunSourceFallback(path: string, inPackage: boolean): string | null {
+    const extension = extname(path);
+    if (extension === '.js' || extension === '.jsx') {
+        return probeExtensions(path.slice(0, -extension.length), BUN_JS_FALLBACKS);
+    }
+    if (inPackage || (extension !== '.mjs' && extension !== '.cjs')) return null;
+    const alternate = path.slice(0, -4) + (extension === '.mjs' ? '.mts' : '.cts');
+    return statKind(alternate) === PathKind.File ? alternate : null;
+}
+
+function bunExtensions(lookup: FileLookup, inPackage: boolean): readonly string[] {
+    if (lookup === FileLookup.BunRequire) return inPackage ? BUN_PACKAGE_REQUIRE_EXTS : BUN_REQUIRE_EXTS;
+    return inPackage ? BUN_PACKAGE_IMPORT_EXTS : BUN_IMPORT_EXTS;
+}
+
+function bunDirectoryEntry(
+    base: string, pkg: PackageJson | null, lookup: FileLookup, inPackage: boolean,
+): string | null {
+    const extensions = bunExtensions(lookup, inPackage);
+    const index = joinPaths(base, 'index');
+    if (pkg) {
+        const entry = lookup === FileLookup.BunEntry;
+        for (const key of entry ? ['module', 'main'] as const : ['main', 'module'] as const) {
+            const field = pkg[key];
+            if (typeof field !== 'string' || !field) continue;
+            const target = packageLocalPath({ pkgDir: base, pkg }, field);
+            if (!target) continue;
+            const order = key === 'main' ? BUN_MAIN_EXTS : extensions;
+            const path = probeBunPath(target, order, inPackage, DIRECTORY_REQUEST.test(field));
+            if (!path) continue;
+            if (!entry && key === 'module' && !pkg.main) return probeExtensions(index, BUN_MAIN_EXTS) ?? path;
+            return path;
+        }
+    }
+    return probeExtensions(index, extensions);
+}
+
+function probeBunPath(
+    path: string, lookup: FileLookup | readonly string[], inPackage: boolean, directory: boolean,
+): string | null {
+    const kind = statKind(path);
+    const extensions = typeof lookup === 'number' ? bunExtensions(lookup, inPackage) : lookup;
+    if (!directory) {
+        if (kind === PathKind.File) return path;
+        const source = probeExtensions(path, extensions) ?? bunSourceFallback(path, inPackage);
+        if (source) return source;
+    }
+    if (kind !== PathKind.Directory) return null;
+    return typeof lookup === 'number' ? bunDirectoryEntry(path, readPkg(path), lookup, inPackage)
+        : probeExtensions(joinPaths(path, 'index'), extensions);
+}
+
+export function resolveLocalFilePath(raw: string, lookup: FileLookup, packageSource = false): string {
+    const path = normalizePath(raw);
+    const inPackage = packageSource || path.includes('/node_modules/');
+    if (lookup !== FileLookup.Default) {
+        const found = probeBunPath(path, lookup, inPackage, DIRECTORY_REQUEST.test(raw));
+        if (found) return found;
+        throw err(ErrorKind.FileNotFound, 'Cannot resolve: ' + path);
+    }
+    let resolutionError: unknown;
+    try {
+        return resolvePackagePath(path, FILE_EXTENSIONS);
+    } catch (error) {
+        if (!isResolutionMiss(error)) throw error;
+        resolutionError = error;
+    }
+
+    const extension = extname(path);
+    let fallbacks: string[];
+    if (extension === '.js' || extension === '.jsx') fallbacks = ['.ts', '.tsx'];
+    else if (!inPackage && extension === '.mjs') fallbacks = ['.mts'];
+    else if (!inPackage && extension === '.cjs') fallbacks = ['.cts'];
+    else throw resolutionError;
+    try {
+        const stat = fs.stat(path);
+        if (stat.isFile || stat.isDirectory) throw resolutionError;
+    } catch (error) {
+        if (error === resolutionError || !isMissingFileError(error)) throw error;
+    }
+    for (const fallback of fallbacks) {
+        try {
+            return resolvePackagePath(path.slice(0, -extension.length) + fallback, FILE_EXTENSIONS);
+        } catch (error) {
+            if (!isResolutionMiss(error)) throw error;
+        }
+    }
+    throw resolutionError;
 }
 
 function resolveTargetOutcome(
@@ -363,9 +466,9 @@ function resolveTargetOutcome(
                 throw invalidPackageConfigError(ctx, `numeric condition key "${key}" is not allowed`);
             }
         }
-        const active = conditionSet(ctx);
+        const active = packageConditions(ctx);
         for (const [c, value] of Object.entries(t)) {
-            if (!active.has(c)) continue;
+            if (!active.includes(c)) continue;
             const r = resolveTargetOutcome(ctx, value, rep, mode);
             if (r.status !== 'unmatched') return r;
         }
@@ -445,6 +548,11 @@ export function resolveImports(ctx: ResolveCtx, spec: string): ResolvedPath | nu
 
 export function resolveMain(ctx: ResolveCtx): ResolvedPath | null {
     if (ctx.pkg.exports !== undefined) return resolveExports(ctx, '.');
+    if (ctx.bun) {
+        const path = bunDirectoryEntry(ctx.pkgDir, ctx.pkg, fileLookup(true, ctx.operation),
+            ctx.packageSource || ctx.pkgDir.includes('/node_modules/'));
+        return path ? resolvedSubpath(path) : null;
+    }
     if (ctx.operation !== ModuleOperation.Require && ctx.pkg.module) {
         const resolved = resolveTarget(ctx, ctx.pkg.module);
         if (resolved) return resolved;
@@ -470,7 +578,7 @@ function resolveNestedPackageDir(ctx: ResolveCtx, dir: string): ResolvedPath | n
     } catch {
         return null;
     }
-    const nested = createCtx(dir, { operation: ctx.operation, conditions: ctx.conditions });
+    const nested = createCtx(dir, { operation: ctx.operation, resolvedConditions: packageConditions(ctx) });
     return nested ? resolveMain(nested) : null;
 }
 
@@ -487,6 +595,12 @@ export function resolveSubpath(ctx: ResolveCtx, sub: string): ResolvedPath | nul
     if (ctx.pkg.exports !== undefined) return resolveExports(ctx, norm);
     const base = packageLocalPath(ctx, norm);
     if (!base) return null;
+    if (ctx.bun) {
+        const lookup = fileLookup(true, ctx.operation);
+        const inPackage = ctx.packageSource || base.includes('/node_modules/');
+        const path = probeBunPath(base, lookup, inPackage, DIRECTORY_REQUEST.test(sub));
+        return path ? resolvedSubpath(path) : null;
+    }
     // Import package subpaths are exact. Keep the nested package.json exception,
     // but do not add source extensions or directory indexes here.
     if (ctx.operation !== ModuleOperation.Require) {

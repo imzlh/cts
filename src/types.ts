@@ -67,7 +67,11 @@ export function requestOperation(options?: Record<string, unknown>): ModuleOpera
         : ModuleOperation.StaticImport;
 }
 
-export function effectiveConditions(configured: readonly string[] = [], attr?: Record<string, unknown>): readonly string[] {
+export function effectiveConditions(
+    configured: readonly string[] = [],
+    attr?: Record<string, unknown>,
+    bun = false,
+): readonly string[] {
     const conditions = new Set(configured);
     const requested = attr?.[MODULE_CONDITIONS_ATTRIBUTE];
     if (Array.isArray(requested)) {
@@ -78,7 +82,7 @@ export function effectiveConditions(configured: readonly string[] = [], attr?: R
     conditions.add(requestOperation(attr) === ModuleOperation.Require ? 'require' : 'import');
     conditions.add('node');
     conditions.add('node-addons');
-    conditions.add('module-sync');
+    if (!bun) conditions.add('module-sync');
     conditions.add('default');
     if (attr?.bunConditions === true) conditions.add('bun');
     return Object.freeze([...conditions].sort());
@@ -132,6 +136,13 @@ export function freezeImportRequest(request: ImportRequest): ImportRequest {
 // normal: flat store only; soft: dir symlinks/junctions; hard: hardlink (copy cross-volume).
 export type NodeModulesMode = 'normal' | 'soft' | 'hard';
 
+export enum NpmInstallPolicy {
+    Auto = 0,
+    Disable = 1,
+    Fallback = 2,
+    Force = 3,
+}
+
 export interface ModuleInfo {
     specPath:  string;
     localPath: string;
@@ -167,6 +178,8 @@ export interface LifecycleScriptEntry {
 export interface ConfigOptions {
     cacheDir?:      string;
     npmConfigDir?:  string;
+    npmRegistry?:   import('./resolve/npm-config').NpmRegistryOptions;
+    npmInstallPolicy?: NpmInstallPolicy;
     enableHttp?:    boolean;
     enableJsr?:     boolean;
     enableNode?:    boolean;
@@ -176,10 +189,16 @@ export interface ConfigOptions {
     memoryLimit?:   number;
     maxStackSize?:  number;
     pathAliases?:   Record<string, string[]>;
+    discoverTsconfig?: boolean;
     baseUrl?:       string;
     importMap?:     Record<string, string>;
     importMapScopes?: Record<string, Record<string, string>>;
     conditions?:    string[];
+    loaders?:       Record<string, string>;
+    defines?:       Record<string, string>;
+    bun?:           boolean;
+    bunPort?:       number;
+    consoleDepth?:  number;
     polyfill?:      string;
     enableCache?:   boolean;
     cachedOnly?:    boolean;
@@ -196,7 +215,7 @@ export interface ConfigOptions {
     // node_modules materialization (see NodeModulesMode)
     nodeModulesMode?: NodeModulesMode;
     // JSX options
-    jsx?:             'react-jsx' | 'react-jsxdev';
+    jsx?:             'react' | 'react-jsx' | 'react-jsxdev';
     jsxImportSource?: string;
     jsxPragma?:     string;   // JSX element factory (default: React.createElement)
     jsxFragmentPragma?: string; // JSX fragment factory (default: React.Fragment)
@@ -221,6 +240,7 @@ export interface RuntimeConfig extends ConfigOptions {
     ignoreScripts:  boolean;
     nodeModulesMode: NodeModulesMode;
     polyfill:       string;
+    npmInstallLayout?: number;
     // Injected by ModuleResolver constructor
     lockStore?:     import('./lock').LockStore;
     // CLI parse output
@@ -246,6 +266,7 @@ export interface PackageJson {
     devDependencies?: Record<string, string>;
     optionalDependencies?: Record<string, string>;
     peerDependencies?: Record<string, string>;
+    peerDependenciesMeta?: Record<string, { optional?: boolean }>;
     os?:           string[];
     cpu?:          string[];
     scripts?:      Record<string, string>;

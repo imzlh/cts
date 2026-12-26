@@ -4,7 +4,7 @@ import { dirname, joinPaths, hasSchemeId, isAbsolute, normalizePath, toPosixPath
 import { err, ErrorKind, TransformError } from '../errors';
 import { OxcSourceFeature, type OxcTranspiler } from '../oxc';
 import { decodeStringToken, extractImportRequestsFromFile } from '../scan';
-import type { ImportRequest, SourceRequest } from '../types';
+import type { ConfigOptions, ImportRequest, SourceRequest } from '../types';
 import type { SourceAnalysis } from '../import-scanner';
 import { parse } from '../../deps/sucrase/src/parser';
 import { TokenType } from '../../deps/sucrase/src/parser/tokenizer/types';
@@ -26,14 +26,10 @@ const BUNDLE_SPECIFIER_BYTES = engine.encodeString('bun:bundle');
 const ESCAPE_BYTE = new Uint8Array([92]);
 const DECORATOR_BYTE = new Uint8Array([64]);
 
-export interface TransformerOptions {
+export interface TransformerOptions extends Pick<ConfigOptions, 'jsx' | 'jsxImportSource' | 'jsxPragma' | 'jsxFragmentPragma'> {
     sourceMaps?: boolean;
     /** Honor `//# sourceMappingURL` annotations in passthrough (untranspiled) sources. */
     inlineSourceMaps?: boolean;
-    jsx?: 'react-jsx' | 'react-jsxdev';
-    jsxImportSource?: string;
-    jsxPragma?: string;
-    jsxFragmentPragma?: string;
 }
 
 interface TransformCaptureResult<Code extends string | Uint8Array> {
@@ -56,6 +52,11 @@ interface SucraseInput {
     hasBundleImport: boolean;
 }
 
+export function canScanJsxAsJavaScript(source: string | Uint8Array, filename: string): boolean {
+    return moduleExtension(filename) === '.js' &&
+        (typeof source === 'string' ? !source.includes('<') : algorithm.bytesIndexOf(source, 0x3c) === -1);
+}
+
 function composeCaptureMap<Code extends string | Uint8Array>(
     result: TransformCaptureResult<Code>,
     inputMap?: SourceMapInput,
@@ -70,7 +71,9 @@ function composeCaptureMap<Code extends string | Uint8Array>(
 export class Transformer {
     private readonly sourceMaps: boolean;
     private readonly inlineSourceMaps: boolean;
-    private readonly jsx: TransformerOptions['jsx'];
+    private readonly jsxRuntime: 'classic' | 'automatic';
+    private readonly jsxProduction: boolean;
+    private readonly useOxcJsx: boolean;
     private readonly jsxImportSource: string | undefined;
     private readonly jsxPragma: string;
     private readonly jsxFragmentPragma: string;
@@ -82,7 +85,13 @@ export class Transformer {
     constructor(options: TransformerOptions = {}) {
         this.sourceMaps = options.sourceMaps ?? true;
         this.inlineSourceMaps = options.inlineSourceMaps ?? false;
-        this.jsx = options.jsx;
+        const automatic = options.jsx === 'react-jsx' || options.jsx === 'react-jsxdev' ||
+            (options.jsx === undefined && options.jsxImportSource !== undefined);
+        this.jsxRuntime = automatic ? 'automatic' : 'classic';
+        this.jsxProduction = options.jsx !== 'react-jsxdev';
+        this.useOxcJsx = automatic
+            ? this.jsxProduction && (options.jsxImportSource === undefined || options.jsxImportSource === 'react')
+            : options.jsx === undefined && options.jsxPragma === undefined && options.jsxFragmentPragma === undefined;
         this.jsxImportSource = options.jsxImportSource;
         this.jsxPragma = options.jsxPragma ?? 'React.createElement';
         this.jsxFragmentPragma = options.jsxFragmentPragma ?? 'React.Fragment';
@@ -114,7 +123,8 @@ export class Transformer {
         this.oxcLoader = loader;
     }
 
-    private getOxc(): OxcTranspiler | null {
+    private getOxc(kind = KIND_OTHER): OxcTranspiler | null {
+        if (!this.useOxcJsx && (kind === KIND_TSX || kind === KIND_JSX)) return null;
         if (!this.oxcLoaded) {
             this.oxcLoaded = true;
             this.oxc = this.oxcLoader?.() ?? null;
@@ -122,19 +132,9 @@ export class Transformer {
         return this.oxc;
     }
 
-    private canUseOxc(kind: number): boolean {
-        if (kind !== KIND_TSX && kind !== KIND_JSX) return true;
-        if (this.jsx === 'react-jsxdev') return false;
-        if (this.jsxImportSource !== undefined && this.jsxImportSource !== 'react') return false;
-        return this.jsx !== 'react-jsx' || this.jsxImportSource === undefined || this.jsxImportSource === 'react';
-    }
-
-    private sucraseJsxRuntime(): 'classic' | 'automatic' {
-        return this.jsx === undefined && this.jsxImportSource === undefined ? 'classic' : 'automatic';
-    }
-
     private analyzeTransform(source: string | Uint8Array, filename: string, lang?: string, analysis?: SourceAnalysis): TransformAnalysis {
-        const kind = sourceKind(filename, lang);
+        let kind = sourceKind(filename, lang);
+        if (kind === KIND_JSX && canScanJsxAsJavaScript(source, filename)) kind = KIND_OTHER;
         if (kind !== KIND_OTHER) return { kind };
         if (analysis?.featureFlags === 0) return { kind, requests: analysis.requests };
         const decoratorCandidate = typeof source === 'string'
@@ -197,7 +197,7 @@ export class Transformer {
             case KIND_TSX:
             case KIND_JS_TRANSFORM:
             case KIND_JSX: {
-                const oxc = this.canUseOxc(kind) ? this.getOxc() : null;
+                const oxc = this.getOxc(kind);
                 if (oxc) {
                     const result = oxc.transpileCapture(code, filename, mapKey, oxcLang(kind));
                     if (result !== null) {
@@ -218,10 +218,6 @@ export class Transformer {
                     inputMap !== undefined,
                     analysis.hasDecorators,
                     analysis.hasBundleImport,
-                    undefined,
-                    this.sucraseJsxRuntime(),
-                    this.jsx !== 'react-jsxdev',
-                    this.jsxImportSource,
                 );
                 if (code !== originalCode) result.originalRequests = undefined;
                 return composeCaptureMap(result, inputMap);
@@ -254,7 +250,7 @@ export class Transformer {
             case KIND_JS_TRANSFORM:
             case KIND_JSX: {
                 if (bytes.byteLength >= 2 && bytes[0] === 35 && bytes[1] === 33) return null;
-                const oxc = this.canUseOxc(kind) ? this.getOxc() : null;
+                const oxc = this.getOxc(kind);
                 if (oxc) {
                     const result = oxc.transpileBytes(bytes, filename, mapKey, oxcLang(kind));
                     if (result !== null) {
@@ -290,9 +286,6 @@ export class Transformer {
                     analysis.hasDecorators,
                     analysis.hasBundleImport,
                     sucraseInput,
-                    this.sucraseJsxRuntime(),
-                    this.jsx !== 'react-jsxdev',
-                    this.jsxImportSource,
                 ), inputMap);
             }
             case KIND_JSON:
@@ -324,7 +317,7 @@ export class Transformer {
                     rejectNonUtf8(bytes, filename);
                     return this.transformDecodedBytes(bytes, filename, lang, mapKey, inputMap);
                 }
-                const oxc = this.canUseOxc(kind) ? this.getOxc() : null;
+                const oxc = this.getOxc(kind);
                 if (oxc) {
                     const result = oxc.transpileBytes(bytes, filename, mapKey, oxcLang(kind));
                     if (result !== null) {
@@ -348,9 +341,6 @@ export class Transformer {
                     inputMap,
                     analysis.hasDecorators,
                     analysis.hasBundleImport,
-                    this.sucraseJsxRuntime(),
-                    this.jsx !== 'react-jsxdev',
-                    this.jsxImportSource,
                 );
             }
             case KIND_JSON:
@@ -438,15 +428,10 @@ export class Transformer {
         inputMap?: SourceMapInput,
         hasDecorators?: boolean,
         hasBundleImport?: boolean,
-        jsxRuntime: 'classic' | 'automatic' = this.sucraseJsxRuntime(),
-        jsxProduction = this.jsx !== 'react-jsxdev',
-        jsxImportSource = this.jsxImportSource,
     ): string {
         const result = composeCaptureMap(this.runSucrase(
             code, filename, isTypeScriptEnabled, isJSXEnabled, mapKey,
             keepUnusedImports, inputMap !== undefined, hasDecorators, hasBundleImport,
-            undefined,
-            jsxRuntime, jsxProduction, jsxImportSource,
         ), inputMap);
         if (result.sourceMap) this.registerSourceMap(mapKey ?? filename, result.sourceMap, inputMap !== undefined);
         return result.code;
@@ -463,9 +448,6 @@ export class Transformer {
         hasDecorators?: boolean,
         hasBundleImport?: boolean,
         sucraseInput?: SucraseInput,
-        jsxRuntime: 'classic' | 'automatic' = this.sucraseJsxRuntime(),
-        jsxProduction = this.jsx !== 'react-jsxdev',
-        jsxImportSource = this.jsxImportSource,
     ): TransformCaptureResult<string> {
         let input: SucraseInput;
         try {
@@ -486,7 +468,7 @@ export class Transformer {
                     code, name, isTypeScriptEnabled, isJSXEnabled,
                     this.jsxPragma, this.jsxFragmentPragma, name,
                     keepUnusedImports, false, input.file,
-                    jsxRuntime, jsxProduction, jsxImportSource,
+                    this.jsxRuntime, this.jsxProduction, this.jsxImportSource,
                 );
                 return { ...result, originalRequests: input.originalRequests };
             }
@@ -498,7 +480,7 @@ export class Transformer {
                 this.jsxPragma,
                 this.jsxFragmentPragma,
                 keepUnusedImports, false, input.file,
-                jsxRuntime, jsxProduction, jsxImportSource,
+                this.jsxRuntime, this.jsxProduction, this.jsxImportSource,
             ), originalRequests: input.originalRequests };
         } catch (e) {
             throw this.toTransformError(e, filename);

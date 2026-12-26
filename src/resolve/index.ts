@@ -14,15 +14,18 @@ import { BlobHandler }  from './protocols/blob';
 import { PackHandler } from './protocols/pack';
 import { LockStore }    from '../lock';
 import { isBuiltinSpecifier } from './builtins';
+import { PathAliases } from './aliases';
+import type { PackageSeed } from './dependencies';
 import { runAsync, runSync } from '../flow';
-import { fileUrlToPath, normalizePath, joinPaths, isAbsolute, dirname, resolvePath, isRelative, canonicalizePath, FILE_EXTENSIONS, clearNegativeCache, assert, LRU, log, schemeId, toFileUrl } from '../utils';
+import { fileUrlToPath, normalizePath, joinPaths, isAbsolute, dirname, resolvePath, isRelative, canonicalizePath, clearNegativeCache, assert, LRU, log, schemeId, toFileUrl, moduleExtension } from '../utils';
 import { getActiveFileStore, setActiveFileStore, type VirtualFileStore } from '../utils/memfs';
-import { clearPkgCache, resolvePackagePath } from './pkg';
+import { clearPkgCache, fileLookup, resolveLocalFilePath, type FileLookup } from './pkg';
 import { guessFileKind, applyAttrType, validateAttrType } from './protocols/base';
 
 const engine = import.meta.use('engine');
 const os = import.meta.use('os');
-const fs = import.meta.use('fs');
+
+enum ResolutionPolicy { Default = 1, Bun = 2, BunInstall = 3, LayoutStride = 8 }
 
 export interface RequestProfile {
     readonly attributes: Readonly<Record<string, string>>;
@@ -40,52 +43,12 @@ function isBunInternalSpecifier(spec: string): boolean {
     return spec.startsWith('bun-internal:');
 }
 
-function resolveLocalFilePath(path: string): string {
-    let resolutionError: unknown;
-    try {
-        return resolvePackagePath(path, FILE_EXTENSIONS);
-    } catch (error) {
-        if (!isResolutionMiss(error)) throw error;
-        resolutionError = error;
-    }
-
-    // Keep resolveFile's negative-cache decision authoritative. This stat only
-    // distinguishes an existing file/directory from a missing extensionless
-    // candidate; it must never make a cached miss resolvable again.
-    try {
-        const stat = fs.stat(path);
-        if (stat.isFile || stat.isDirectory) throw resolutionError;
-    } catch (error) {
-        if (error === resolutionError) throw error;
-    }
-
-    const basenameStart = Math.max(path.lastIndexOf('/'), path.lastIndexOf('\\')) + 1;
-    const extensionStart = path.lastIndexOf('.');
-    if (extensionStart > basenameStart) {
-        const extension = path.slice(extensionStart);
-        const inNodeModules = /(?:^|[\\/])node_modules(?:[\\/]|$)/.test(path);
-        const fallbacks = extension === '.js' || extension === '.jsx' ? ['.ts', '.tsx']
-            : extension === '.mjs' && !inNodeModules ? ['.mts']
-            : extension === '.cjs' && !inNodeModules ? ['.cts']
-            : [];
-        for (const fallback of fallbacks) {
-            const alternate = path.slice(0, extensionStart) + fallback;
-            try {
-                return resolvePackagePath(alternate, FILE_EXTENSIONS);
-            } catch (error) {
-                if (!isResolutionMiss(error)) throw error;
-            }
-        }
-    }
-    throw resolutionError;
-}
-
 /**
  * Node resolves ESM specifiers as URLs, so `./with%20space.mjs` refers to
  * `with space.mjs`. Try the literal path first (a file may contain '%'), then
  * the percent-decoded form.
  */
-function resolveLocalFile(path: string): string {
+function resolveLocalFile(path: string, lookup: FileLookup): string {
     // ESM specifiers are URLs: encoded separators are invalid even when a file
     // with the literal `%2F`/`%5C` spelling exists, and encoded dot segments would
     // become `..` after decoding below and escape the importer's directory.
@@ -110,7 +73,7 @@ function resolveLocalFile(path: string): string {
         }
     }
     try {
-        return resolveLocalFilePath(path);
+        return resolveLocalFilePath(path, lookup);
     } catch (e) {
         if (!isResolutionMiss(e)) throw e;
         if (path.indexOf('%') === -1) throw e;
@@ -122,17 +85,12 @@ function resolveLocalFile(path: string): string {
         }
         if (decoded === path) throw e;
         try {
-            return resolveLocalFilePath(decoded);
+            return resolveLocalFilePath(decoded, lookup);
         } catch (error) {
             if (!isResolutionMiss(error)) throw error;
             throw e;
         }
     }
-}
-
-/** Skip empty-prefix aliases when spec is already a real absolute/drive path. */
-function isRealAbsolutePath(spec: string): boolean {
-    return isFilesystemLocalPath(spec) && (spec.charCodeAt(0) !== 47 /* / */ || fs.exists(spec));
 }
 
 function isFilesystemLocalPath(spec: string): boolean {
@@ -222,40 +180,14 @@ function matchImportMap(spec: string, idx: ImportMapMappingsIndex): string | und
     return undefined;
 }
 
-interface PathAliasEntry {
-    prefix:   string;
-    wildcard: boolean;
-    targets:  string[];
-}
-
-function normalizeAliasTarget(target: string, baseUrl?: string): string {
-    if (!baseUrl || protoOf(target) !== '' || target.startsWith('//') || isAbsolute(target)) return target;
-    return normalizePath(joinPaths(baseUrl, target));
-}
-
-function buildAliasIndex(aliases: Record<string, string[]>, baseUrl?: string): PathAliasEntry[] {
-    const entries: PathAliasEntry[] = [];
-    for (const alias in aliases) {
-        // tsconfig `paths` values are an ordered fallback list — keep all of them.
-        const normalized: string[] = [];
-        for (const target of aliases[alias] ?? []) {
-            if (!target) continue;
-            normalized.push(normalizeAliasTarget(target.endsWith('/*') ? target.slice(0, -2) : target, baseUrl));
-        }
-        if (!normalized.length) continue;
-        const wildcard = alias.endsWith('/*');
-        entries.push({ prefix: wildcard ? alias.slice(0,-2) : alias, wildcard, targets: normalized });
-    }
-    return entries;
-}
-
 export class ModuleResolver {
     private readonly handlers    = new Map<string, ProtocolHandler>();
     private readonly disabled    = new Set<string>();
     private readonly lock:         LockStore;
     get lockStore(): LockStore { return this.lock; }
     private readonly importIndex:  ImportMapIndex | null;
-    private readonly aliasIndex:   PathAliasEntry[];
+    private readonly aliases?: PathAliases;
+    private readonly basePolicy: number;
     private readonly data: DataHandler;
     private readonly bun: BunHandler;
     private mainEntry = '';
@@ -281,8 +213,12 @@ export class ModuleResolver {
     ) {
         this.lock        = new LockStore(lockDir ?? os.cwd, lockReadOnly, cfg.disableLock === true);
         cfg.lockStore = this.lock;
+        this.basePolicy = !cfg.bun ? ResolutionPolicy.Default : cfg.npmInstallPolicy === undefined ? ResolutionPolicy.Bun
+            : ResolutionPolicy.BunInstall + cfg.npmInstallPolicy;
         this.importIndex = buildImportMapIndex(cfg.importMap, cfg.importMapScopes);
-        this.aliasIndex  = cfg.pathAliases  ? buildAliasIndex(cfg.pathAliases, cfg.baseUrl) : [];
+        if (cfg.pathAliases || (cfg.bun && (cfg.baseUrl || cfg.discoverTsconfig))) {
+            this.aliases = new PathAliases(cfg);
+        }
         this.lock.load();
 
         this.reg(new FileHandler(cfg, path => this.canonicalizeLocalNpmFile(path)));
@@ -414,12 +350,14 @@ export class ModuleResolver {
         const suffix = fileUrl ? splitLocalSpecifier(specifier, true).suffix : '';
         const specPath = toFileUrl(localPath) + suffix;
         const known = this.runtimeModules.get(specPath) ?? this.resolvedModules.get(specPath) ?? this.lock.getModule(specPath);
-        if (known) return known;
+        if (known) return this.applyConfiguredLoader(known);
         const target = (suffix === '' ? this.canonicalizeLocalNpmFile(localPath) : null) ?? {
             specPath, localPath, fileKind: guessFileKind(localPath),
         };
-        return this.runtimeModules.get(target.specPath) ?? this.resolvedModules.get(target.specPath) ??
-            this.lock.getModule(target.specPath) ?? target;
+        return this.applyConfiguredLoader(
+            this.runtimeModules.get(target.specPath) ?? this.resolvedModules.get(target.specPath) ??
+            this.lock.getModule(target.specPath) ?? target,
+        );
     }
 
     registerRuntimeModule(info: ModuleInfo): void {
@@ -446,7 +384,7 @@ export class ModuleResolver {
         return normalized === canonicalizePath(resolvePath(effective)) ? undefined : normalized;
     }
 
-    profileForRequest(attr?: Record<string, unknown>): RequestProfile {
+    profileForRequest(attr?: Record<string, unknown>, packed = false): RequestProfile {
         const attributes: Record<string, string> = Object.create(null);
         if (attr) {
             for (const key of Object.keys(attr).sort()) {
@@ -456,10 +394,12 @@ export class ModuleResolver {
                 if (typeof value === 'string') attributes[key] = value;
             }
         }
+        const layout = this.cfg.npmInstallLayout;
         return {
             attributes: Object.freeze(attributes),
-            conditions: effectiveConditions(this.cfg.conditions, attr),
-            policyVersion: 1,
+            conditions: effectiveConditions(this.cfg.conditions, attr, this.cfg.bun),
+            policyVersion: packed && this.cfg.bun ? ResolutionPolicy.Bun
+                : layout === undefined ? this.basePolicy : this.basePolicy + layout * ResolutionPolicy.LayoutStride,
         };
     }
 
@@ -595,7 +535,7 @@ export class ModuleResolver {
             return await runAsync(h.resolve(spec, parent, attr, onProgress));
         }
         if (isRelative(spec)) return await this.resolveRelativeAsync(spec, parent, attr, onProgress, sourceParentPath);
-        if (isAbsolute(spec)) return this.resolveAbsolute(spec, splitAbsoluteSuffix);
+        if (isAbsolute(spec)) return this.resolveAbsolute(spec, parent, splitAbsoluteSuffix, attr, sourceParentPath);
         return await this.resolveBareAsync(spec, parent, attr, onProgress, sourceParentPath);
     }
 
@@ -613,13 +553,6 @@ export class ModuleResolver {
             const handler = this.handlers.get('pack');
             if (handler) return await runAsync(handler.resolve(spec, parent, attr, onProgress));
         }
-        const alias = this.resolveAliasCandidates(spec);
-        if (alias) {
-            const { localPath } = alias;
-            return { specPath: toFileUrl(localPath), localPath, fileKind: guessFileKind(localPath) };
-        }
-        const localNpm = this.tryResolveLocalNpm(spec, parent, attr, sourceParentPath);
-        if (localNpm) return localNpm;
         const npm = this.handlers.get('npm');
         if (npm) {
             return await runAsync(sourceParentPath && npm instanceof NpmHandler
@@ -773,7 +706,7 @@ export class ModuleResolver {
         }
 
         const localPreferred = this.cfg.frozen && attr?.inspect !== true
-            ? null : this.tryResolveLocalNpm(mapped, parent, attr, sourceParentPath);
+            ? null : this.tryResolveLocalPackage(mapped, parent, attr, sourceParentPath);
         if (localPreferred) {
             return this.publishResolved(requestSpec, mapped, parent, localPreferred, attr, {
                 persistModule: true,
@@ -859,7 +792,7 @@ export class ModuleResolver {
         if (cached) return cached;
         const hit = this.lock.getModule(specPath);
         if (hit) {
-            const info = this.materializeDataSource(hit);
+            const info = this.applyConfiguredLoader(this.materializeDataSource(hit));
             this.resolvedModules.set(this.moduleMetadataKey(info.specPath), info);
             return info;
         }
@@ -881,11 +814,11 @@ export class ModuleResolver {
                 return fromHandler;
             }
             const lp = h.localPath(specPath);
-            return {
+            return this.applyConfiguredLoader({
                 specPath,
                 localPath: lp,
                 fileKind: proto === 'node' ? 'source' : guessFileKind(lp),
-            };
+            });
         }
         return { specPath, localPath: specPath, fileKind: 'source' };
     }
@@ -904,6 +837,7 @@ export class ModuleResolver {
 
     /** Clear filesystem-derived misses after lifecycle scripts create local files or packages. */
     clearFileResolutionCaches(): void {
+        this.aliases?.clear();
         this.resolutionMissCache.clear();
         clearNegativeCache();
         clearPkgCache();
@@ -913,6 +847,7 @@ export class ModuleResolver {
 
     /** Clear runtime-only resolution caches while keeping persistent handler state intact. */
     clearRuntimeCaches(): void {
+        this.aliases?.clear();
         this.runtimeModules.clear();
         this.packParentsByLocalPath.clear();
         this.resolvedModules.clear();
@@ -927,6 +862,31 @@ export class ModuleResolver {
         const npm = this.handlers.get('npm');
         if (npm instanceof NpmHandler) return npm.drainLifecycleScripts();
         return [];
+    }
+
+    async preparePackageRoot(
+        spec: string, parent: string, seed: PackageSeed, onProgress?: ProgressCallback,
+    ): Promise<ModuleInfo | null> {
+        if (this.cfg.frozen) {
+            const target = this.lock.getUniqueResolvedImportTarget({
+                ...this.profileForRequest(), parentSpecPath: parent, specifier: spec, operation: ModuleOperation.StaticImport,
+            });
+            if (target === undefined && seed.optional) return null;
+            const info = target && this.lock.getModule(target);
+            if (!info) throw err(ErrorKind.LockFrozen, 'Package not in lock: ' + spec);
+            return this.publishResolved(spec, spec, parent, info, undefined);
+        }
+        const npm = this.handlers.get('npm');
+        assert(npm instanceof NpmHandler, 'npm handler not registered');
+        let info: ModuleInfo | null;
+        try {
+            info = await runAsync(npm.preparePackageRoot(spec, parent, seed, onProgress));
+        } catch (error) {
+            if (seed.optional && error instanceof Error && (isResolutionMiss(error) ||
+                error.kind === ErrorKind.VersionNotFound || error.kind === ErrorKind.NetworkError)) return null;
+            throw error;
+        }
+        return info && this.publishResolved(spec, spec, parent, info, undefined, { persistModule: true });
     }
 
     /** Put required install-graph packages in the flat store before materialize
@@ -965,7 +925,7 @@ export class ModuleResolver {
             return runSync(h.resolve(spec, parent, attr));
         }
         if (isRelative(spec)) return this.resolveRelative(spec, parent, attr, sourceParentPath);
-        if (isAbsolute(spec)) return this.resolveAbsolute(spec, splitAbsoluteSuffix);
+        if (isAbsolute(spec)) return this.resolveAbsolute(spec, parent, splitAbsoluteSuffix, attr, sourceParentPath);
         return this.resolveBare(spec, parent, attr, sourceParentPath);
     }
 
@@ -1052,7 +1012,7 @@ export class ModuleResolver {
         const joined = joinPaths(base, specParts.path);
         let localPath: string;
         try {
-            localPath = resolveLocalFile(normalizePath(joined));
+            localPath = resolveLocalFile(joined, fileLookup(this.cfg.bun, requestOperation(attr)));
         } catch (error) {
             if (error instanceof Error && error.kind === ErrorKind.FileNotFound) {
                 error.message = `Cannot resolve "${spec}" from "${parent}": ${error.message}`;
@@ -1085,11 +1045,15 @@ export class ModuleResolver {
 
     private resolveAbsolute(
         spec: string,
+        parent: string,
         splitAbsoluteSuffix = false,
+        attr?: Record<string, unknown>,
+        sourceParentPath?: string,
     ): ModuleInfo {
         const specParts = splitLocalSpecifier(spec, splitAbsoluteSuffix);
-        const alias     = this.resolveAliasCandidates(specParts.path);
-        const localPath = alias ? alias.localPath : resolveLocalFile(normalizePath(specParts.path));
+        const lookup = fileLookup(this.cfg.bun, requestOperation(attr));
+        const alias = this.aliases?.resolve(specParts.path, lookup, sourceParentPath ?? this.parentLocalPath(parent) ?? parent);
+        const localPath = alias ?? resolveLocalFile(specParts.path, lookup);
         const specPath  = toFileUrl(localPath) + specParts.suffix;
         const localNpm = this.canonicalizeLocalNpmFile(localPath);
         if (localNpm && !specParts.suffix) return localNpm;
@@ -1102,11 +1066,6 @@ export class ModuleResolver {
         if (protoOf(parent) === 'pack') {
             const handler = this.handlers.get('pack');
             if (handler) return runSync(handler.resolve(spec, parent, attr));
-        }
-        const alias = this.resolveAliasCandidates(spec);
-        if (alias) {
-            const { localPath } = alias;
-            return { specPath: toFileUrl(localPath), localPath, fileKind: guessFileKind(localPath) };
         }
         const npm = this.handlers.get('npm');
         if (npm instanceof NpmHandler && sourceParentPath) {
@@ -1132,55 +1091,29 @@ export class ModuleResolver {
         return matchImportMap(spec, idx.imports) ?? spec;
     }
 
-    /** Alias candidates in tsconfig order; [spec] when no alias matches. */
-    private aliasCandidates(spec: string): string[] {
-        for (const e of this.aliasIndex) {
-            if (e.wildcard) {
-                if (spec === e.prefix || spec.startsWith(e.prefix + '/')) {
-                    // Empty prefix ("/*" → "./public/*") also matches real OS
-                    // paths. Keep on-disk absolutes; remap short /asset imports.
-                    if (e.prefix === '' && isRealAbsolutePath(spec)) return [spec];
-                    const rest = spec.slice(e.prefix.length);
-                    return e.targets.map(t => t + rest);
-                }
-            } else if (spec === e.prefix) {
-                return [...e.targets];
-            }
-        }
-        return [spec];
-    }
-
-    /** First alias candidate that exists on disk, or null when none match. */
-    private resolveAliasCandidates(spec: string): { aliased: string; localPath: string } | null {
-        const candidates = this.aliasCandidates(spec);
-        if (candidates.length === 1 && candidates[0] === spec) return null;
-        let lastError: unknown;
-        for (const aliased of candidates) {
-            try {
-                return { aliased, localPath: resolveLocalFilePath(normalizePath(aliased)) };
-            } catch (e) {
-                if (!isResolutionMiss(e)) throw e;
-                lastError = e;
-            }
-        }
-        throw err(ErrorKind.ModuleNotFound,
-            `Path alias "${spec}" → ${candidates.map(c => `"${c}"`).join(', ')} does not resolve to an existing file: ${lastError instanceof Error ? lastError.message : lastError}`,
-            lastError);
-    }
-
-    private tryResolveLocalNpm(
+    private tryResolveLocalPackage(
         spec: string,
         parent: string,
         attr?: Record<string, unknown>,
         sourceParentPath?: string,
     ): ModuleInfo | null {
-        if (!spec || spec[0] === '.' || spec[0] === '/' || spec.startsWith('#')) return null;
+        if (!spec || isRelative(spec) || isAbsolute(spec)) return null;
         const proto = protoOf(spec);
         if (proto && proto !== 'npm') return null;
         if (spec.startsWith('@std/') || isBuiltinSpecifier(spec) || isBunSpecifier(spec)) return null;
         const npm = this.handlers.get('npm');
-        if (!(npm instanceof NpmHandler)) return null;
-        return npm.tryResolveLocal(spec, parent, attr, sourceParentPath);
+        const preferTsconfig = this.cfg.bun && !proto && !this.cfg.frozen;
+        if (npm instanceof NpmHandler && !preferTsconfig) {
+            const installed = npm.tryResolveLocal(spec, parent, attr, sourceParentPath);
+            if (installed) return installed;
+        }
+        if (proto || this.cfg.frozen) return null;
+        if (this.aliases) {
+            const localPath = this.aliases.resolve(spec, fileLookup(this.cfg.bun, requestOperation(attr)),
+                sourceParentPath ?? this.parentLocalPath(parent) ?? parent);
+            if (localPath) return { specPath: toFileUrl(localPath), localPath, fileKind: guessFileKind(localPath) };
+        }
+        return preferTsconfig && npm instanceof NpmHandler ? npm.tryResolveLocal(spec, parent, attr, sourceParentPath) : null;
     }
 
     private canonicalizeLocalNpmFile(localPath: string): ModuleInfo | null {
@@ -1210,7 +1143,8 @@ export class ModuleResolver {
         // request attributes. Keep that identity through canonicalization;
         // otherwise the view silently collapses back to its base module.
         const explicitModuleId = info.moduleId;
-        const canonical = this.materializeDataSource(this.toCanonicalInfo(info));
+        const source = this.materializeDataSource(this.toCanonicalInfo(info));
+        const canonical = this.applyConfiguredLoader(source);
         // A persisted view already carries its authoritative payload kind and
         // identity. Re-applying request attributes here could manufacture a
         // second view id (or overwrite the frozen target), so only materialize
@@ -1246,7 +1180,7 @@ export class ModuleResolver {
         }
         if (!transient) {
             if (cacheLockEntry && opts?.persistModule) {
-                this.lock.setModule(canonical);
+                this.lock.setModule(source);
                 const npm = this.handlers.get('npm');
                 if (npm instanceof NpmHandler) npm.onLockModulePersisted(canonical.specPath);
             }
@@ -1318,7 +1252,10 @@ export class ModuleResolver {
     }
 
     private canUseCachedInfo(info: ModuleInfo): boolean {
-        return !(this.cfg.persistLock && !this.cfg.frozen && !this.cfg.ignoreScripts && protoOf(info.specPath) === 'npm');
+        if (!this.cfg.persistLock || this.cfg.frozen) return true;
+        const protocol = protoOf(info.specPath);
+        if (this.cfg.bun && protocol === 'file') return false;
+        return protocol !== 'npm' || (!this.cfg.bun && this.cfg.ignoreScripts === true);
     }
 
     private sourceCacheKey(
@@ -1399,6 +1336,28 @@ export class ModuleResolver {
         if (!info.moduleId) return info;
         const { moduleId: _moduleId, ...canonical } = info;
         return canonical;
+    }
+
+    private applyConfiguredLoader(info: ModuleInfo): ModuleInfo {
+        const loaders = this.cfg.loaders;
+        if (!loaders || (!info.specPath.startsWith('file:') && !info.specPath.startsWith('npm:'))) return info;
+        const loader = loaders[moduleExtension(info.localPath)];
+        switch (loader) {
+            case undefined: return info;
+            case 'js':
+            case 'jsx':
+            case 'ts':
+            case 'tsx':
+            case 'toml':
+            case 'file':
+                return { ...info, fileKind: 'source', lang: loader };
+            case 'text':
+            case 'json':
+            case 'wasm':
+                return { ...info, fileKind: loader };
+            default:
+                throw err(ErrorKind.InvalidSpecifier, 'Unsupported file loader "' + loader + '"');
+        }
     }
 
     private materializeDataSource(info: ModuleInfo): ModuleInfo {

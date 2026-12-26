@@ -4,7 +4,7 @@
  */
 
 /** Builtins currently shipped by cno. Other safe bun:x names stay reserved. */
-export const BUN_MODULES = ['bun', 'bun:sqlite'] as const;
+export const BUN_MODULES = ['bun', 'bun:sqlite', 'bun:test'] as const;
 export type BunModule = 'bun' | `bun:${string}`;
 
 /** Reserve the whole family, including unknown and malformed `bun:*` names. */

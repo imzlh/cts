@@ -133,7 +133,6 @@ function isCorruptLock(error: unknown): boolean {
 }
 
 const SCHEMA = `
-PRAGMA user_version = ${LOCK_SCHEMA_VERSION};
 CREATE TABLE IF NOT EXISTS modules (
     spec  TEXT PRIMARY KEY,
     local TEXT NOT NULL,
@@ -262,8 +261,9 @@ export class LockStore {
         }
 
         try {
+            const existed = fs.exists(this.dbPath);
             if (this.readOnly) {
-                if (fs.exists(this.dbPath)) {
+                if (existed) {
                     this.db = sqlite3.open(this.dbPath, sqlite3.O_READONLY);
                     this.db.busyTimeout(3000);
                     const schemaVersion = this.readSchemaVersion(this.db);
@@ -280,7 +280,6 @@ export class LockStore {
                 }
                 this.db = sqlite3.open('', sqlite3.O_CREATE | sqlite3.O_READWRITE | sqlite3.O_MEMORY);
             } else {
-                const existed = fs.exists(this.dbPath);
                 this.db = sqlite3.open(this.dbPath, sqlite3.O_CREATE | sqlite3.O_READWRITE);
                 this.db.busyTimeout(3000);
                 const schemaVersion = existed ? this.readSchemaVersion(this.db) : LOCK_SCHEMA_VERSION;
@@ -309,6 +308,7 @@ export class LockStore {
             db.exec(`PRAGMA cache_size = ${{ low: -256, normal: -2000, high: -8000 }[getMemoryTier()] ?? -2000}`);
             db.exec('PRAGMA temp_store = MEMORY');
             db.exec(SCHEMA);
+            if (!existed) db.exec(`PRAGMA user_version = ${LOCK_SCHEMA_VERSION}`);
         } catch (e) {
             log.warn('lock', `open failed: ${errMsg(e)}`);
             if (this.db) closeDbQuietly(this.db);

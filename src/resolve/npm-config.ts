@@ -1,6 +1,7 @@
 import { readEnv } from '../utils/env';
 import { readText } from '../utils/io';
 import { joinPaths, toPosixPath } from '../utils/path';
+import { URL } from '../utils/url';
 
 const os = import.meta.use('os');
 
@@ -9,6 +10,12 @@ export interface NpmConfig {
     authToken?: string;
     scopeRegistries: Record<string, string>;
     scopeTokens: Record<string, string>;
+}
+
+export interface NpmRegistryOptions {
+    registry?: string;
+    scopeRegistries?: Record<string, string>;
+    userOnly?: boolean;
 }
 
 function decodeScalar(raw: string): string {
@@ -61,24 +68,43 @@ function trimRegistry(value: string): string {
     return value.endsWith('/') ? value.slice(0, -1) : value;
 }
 
-export function loadNpmConfig(projectDir: string): NpmConfig {
+export function normalizePublicRegistry(value: string): string {
+    const input = value.trim();
+    const parsed = /^https?:\/\/(?:\[[a-f\d:.]+\]|[a-z\d._-]+)(?::\d+)?(?:\/[^?#\\\s\x00-\x1f\x7f]*)?$/i.test(input) && URL.parse(input);
+    if (!parsed) throw new TypeError('Invalid npm registry: expected an HTTP(S) URL without credentials, query or fragment');
+    return parsed.href.replace(/\/+$/, '');
+}
+
+export function loadNpmConfig(projectDir: string, options?: NpmRegistryOptions): NpmConfig {
     const config: NpmConfig = {
         registry: 'https://registry.npmjs.org',
         scopeRegistries: Object.create(null),
         scopeTokens: Object.create(null),
     };
-    for (const directory of [toPosixPath(String(os.homeDir ?? '/root')), projectDir]) {
+    const userConfig = options && (readEnv('NPM_CONFIG_USERCONFIG') || readEnv('npm_config_userconfig'));
+    const files = [userConfig || joinPaths(toPosixPath(String(os.homeDir ?? '/root')), '.npmrc')];
+    if (!options?.userOnly) files.push(joinPaths(projectDir, '.npmrc'));
+    for (const file of files) {
         try {
-            for (const [key, value] of parseNpmrc(readText(joinPaths(directory, '.npmrc')))) {
+            for (const [key, value] of parseNpmrc(readText(file))) {
                 if (key === 'registry') config.registry = trimRegistry(value);
-                else if (key === '_authToken' || key === 'authToken') config.authToken = value;
                 else if (key.startsWith('@') && key.endsWith(':registry')) {
                     config.scopeRegistries[key.slice(0, -9)] = trimRegistry(value);
-                } else if (key.startsWith('//') && (key.endsWith(':_authToken') || key.endsWith(':authToken'))) {
+                } else if (options) continue;
+                else if (key === '_authToken' || key === 'authToken') config.authToken = value;
+                else if (key.startsWith('//') && (key.endsWith(':_authToken') || key.endsWith(':authToken'))) {
                     config.scopeTokens[trimRegistry(key.slice(0, key.lastIndexOf(':')))] = value;
                 }
             }
         } catch {}
+    }
+    if (options) {
+        config.registry = normalizePublicRegistry(options.registry ?? config.registry);
+        Object.assign(config.scopeRegistries, options.scopeRegistries);
+        for (const scope in config.scopeRegistries) {
+            config.scopeRegistries[scope] = normalizePublicRegistry(config.scopeRegistries[scope]!);
+        }
+        return config;
     }
     const registry = readEnv('NPM_CONFIG_REGISTRY');
     if (registry !== undefined) config.registry = trimRegistry(registry);

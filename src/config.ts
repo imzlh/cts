@@ -1,5 +1,5 @@
 import type { RuntimeConfig, ConfigOptions } from './types';
-import { basename, dirname, joinPaths, normalizePath, resolvePath, toFileUrl, toPosixPath, readText, writeText, ensureDir, stripJsonc, safeParse, parseArgs, log, isWindows, getMemoryTier, isRelative, isAbsolute, isRecord, type MemoryTier } from './utils';
+import { dirname, joinPaths, normalizePath, resolvePath, toFileUrl, toPosixPath, readText, writeText, ensureDir, stripJsonc, safeParse, parseArgs, log, isWindows, getMemoryTier, isRelative, isAbsolute, isRecord, type MemoryTier } from './utils';
 import { URL } from './utils/url';
 import { err, ErrorKind } from './errors';
 import { readEnv } from './utils/env';
@@ -144,11 +144,14 @@ export function importMapFromFile(mapPath: string): {
 }
 
 interface ConfigJson {
+    extends?: unknown;
     compilerOptions?: {
         paths?: unknown;
         baseUrl?: unknown;
         jsx?: unknown;
         jsxImportSource?: unknown;
+        jsxFactory?: unknown;
+        jsxFragmentFactory?: unknown;
     };
     imports?: unknown;
     scopes?: unknown;
@@ -159,19 +162,22 @@ interface ConfigJson {
 }
 
 function applyJsxCompilerOptions(cfg: Partial<ConfigOptions>, options: ConfigJson['compilerOptions']): void {
-    if (options?.jsx === 'react-jsx' || options?.jsx === 'react-jsxdev') cfg.jsx = options.jsx;
+    if (options?.jsx === 'react' || options?.jsx === 'react-jsx' || options?.jsx === 'react-jsxdev') cfg.jsx = options.jsx;
     if (typeof options?.jsxImportSource === 'string') cfg.jsxImportSource = options.jsxImportSource;
+    if (typeof options?.jsxFactory === 'string') cfg.jsxPragma = options.jsxFactory;
+    if (typeof options?.jsxFragmentFactory === 'string') cfg.jsxFragmentPragma = options.jsxFragmentFactory;
 }
 
-function filterPathAliases(raw: unknown): Record<string, string[]> | undefined {
+function filterPathAliases(raw: unknown, resolveTarget?: (target: string) => string | undefined): Record<string, string[]> | undefined {
     if (!raw || typeof raw !== 'object') return undefined;
     const entries: Array<[string, string[]]> = [];
     for (const [key, value] of Object.entries(raw)) {
         if (!Array.isArray(value)) continue;
         const targets: string[] = [];
-        for (let i = 0; i < value.length; i++) {
-            const item = value[i];
-            if (typeof item === 'string') targets.push(item);
+        for (const item of value) {
+            if (typeof item !== 'string') continue;
+            const target = resolveTarget ? resolveTarget(item) : item;
+            if (target !== undefined) targets.push(target);
         }
         if (targets.length > 0) {
             entries.push([key, targets]);
@@ -338,6 +344,7 @@ export function createConfig(userConfig: Partial<ConfigOptions> = {}, argv: stri
     // passes argv; a library runtime must never reinterpret its host's args.
     const cli = parseArgs(argv, CLI_TPL);
     const cfg = { ...DEFAULTS, ...envConfig(), ...userConfig } as RuntimeConfig;
+    if (cfg.bun && !cfg.conditions?.includes('bun')) cfg.conditions = ['bun', ...cfg.conditions ?? []];
 
     if (cli['cache-dir'])     cfg.cacheDir     = cli['cache-dir'];
     if (cli['polyfill'])      cfg.polyfill      = cli['polyfill'];
@@ -386,10 +393,13 @@ export function createConfig(userConfig: Partial<ConfigOptions> = {}, argv: stri
     return cfg;
 }
 
-export function findProjectRoot(start: string): string | undefined {
+export const PACKAGE_MANIFESTS = ['package.json'] as const;
+const PROJECT_MANIFESTS = ['deno.json', 'deno.jsonc', ...PACKAGE_MANIFESTS];
+
+export function findProjectRoot(start: string, manifests: readonly string[] = PROJECT_MANIFESTS): string | undefined {
     let directory = resolvePath(toPosixPath(start));
     for (;;) {
-        for (const name of ['deno.json', 'deno.jsonc', 'package.json']) {
+        for (const name of manifests) {
             if (fs.exists(joinPaths(directory, name))) return directory;
         }
         const parent = dirname(directory);
@@ -398,137 +408,137 @@ export function findProjectRoot(start: string): string | undefined {
     }
 }
 
-export function loadConfigFile(dir: string, explicitPath?: string): Partial<ConfigOptions> {
+function readConfigJson(path: string, required = false, trailingCommas = false): ConfigJson | null {
+    let source: string;
+    try { source = engine.decodeString(fs.readFile(path)); }
+    catch (error) {
+        if (!required) return null;
+        throw new Error(`Failed to read config file "${path}": ${error instanceof Error ? error.message : error}`);
+    }
+    let value: unknown;
+    try { value = safeParse(stripJsonc(source, trailingCommas)); }
+    catch (error) {
+        if (!required) return null;
+        throw new Error(`Failed to parse config file "${path}": ${error instanceof Error ? error.message : error}`);
+    }
+    if (isRecord(value)) return value;
+    if (required) throw new Error(`Config file "${path}" must contain a JSON object`);
+    return null;
+}
+
+export function tsconfigIn(directory: string): string | undefined {
+    for (const name of ['tsconfig.json', 'jsconfig.json']) {
+        const path = joinPaths(directory, name);
+        if (fs.exists(path)) return path;
+    }
+    return undefined;
+}
+
+export function loadTsconfig(path: string, required = false): Partial<ConfigOptions> {
     const cfg: Partial<ConfigOptions> = {};
-    const readJson = (p: string, required = false): ConfigJson | null => {
-        let source: string;
-        try { source = engine.decodeString(fs.readFile(p)); }
-        catch (error) {
-            if (!required) return null;
-            const detail = error instanceof Error ? error.message : String(error);
-            throw new Error('Failed to read config file "' + p + '": ' + detail);
-        }
-        try { return safeParse(stripJsonc(source)); }
-        catch (error) {
-            if (!required) return null;
-            const detail = error instanceof Error ? error.message : String(error);
-            throw new Error('Failed to parse config file "' + p + '": ' + detail);
-        }
-    };
-    const explicitConfigPath = explicitPath ? resolvePath(toPosixPath(explicitPath)) : undefined;
-    const explicitConfig = explicitConfigPath ? readJson(explicitConfigPath, true) : undefined;
-    if (explicitConfigPath && !isRecord(explicitConfig)) {
-        throw new Error(`Config file "${explicitConfigPath}" must contain a JSON object`);
+    const seen = new Set<string>();
+    const chain: Array<{ dir: string; options: NonNullable<ConfigJson['compilerOptions']> }> = [];
+    let current = resolvePath(path);
+    for (;;) {
+        if (seen.size >= 64 || seen.has(current)) return cfg;
+        const config = readConfigJson(current, required && seen.size === 0, true);
+        if (!config) break;
+        seen.add(current);
+        const dir = dirname(current);
+        if (isRecord(config.compilerOptions)) chain.push({ dir, options: config.compilerOptions });
+        if (typeof config.extends !== 'string' || !config.extends) break;
+        current = normalizePath(resolveConfigDirOption(dir, config.extends));
     }
 
-    const startDir = explicitConfigPath ? dirname(explicitConfigPath) : dir;
-    const dirs: string[] = [startDir];
-    let cur = startDir;
-    while (cur !== '/' && cur !== '.') {
-        const up = dirname(cur); if (up === cur) break;
-        dirs.push(up); cur = up;
+    const configDir = '${configDir}';
+    const paths = chain.find(({ options }) => isRecord(options.paths));
+    for (const { dir, options } of chain.reverse()) {
+        if (typeof options.jsx === 'string') options.jsx = options.jsx.toLowerCase();
+        applyJsxCompilerOptions(cfg, options);
+        if (typeof options.baseUrl === 'string') {
+            const base = options.baseUrl.startsWith(configDir) ? '.' + options.baseUrl.slice(configDir.length) : options.baseUrl;
+            cfg.baseUrl = normalizePath(resolveConfigDirOption(dir, base));
+        }
     }
+    if (!paths) return cfg;
+    cfg.pathAliases = filterPathAliases(paths.options.paths, target => {
+        if (target.indexOf('*') !== target.lastIndexOf('*')) return undefined;
+        if (target.startsWith(configDir)) return paths.dir + target.slice(configDir.length);
+        if (isAbsolute(target)) return target;
+        if (!isRelative(target) && typeof paths.options.baseUrl !== 'string') return undefined;
+        return cfg.baseUrl ? target : joinPaths(paths.dir, target);
+    });
+    return cfg;
+}
 
-    let foundTsconfig = false, foundDeno = !!explicitConfigPath, foundPkg = false;
-
-    for (const d of dirs) {
-        const tsP = joinPaths(d, 'tsconfig.json');
-        if (!foundTsconfig && fs.exists(tsP)) {
-            const ts = readJson(tsP);
-            if (ts) {
-                applyJsxCompilerOptions(cfg, ts.compilerOptions);
-                const paths = filterPathAliases(ts.compilerOptions?.paths);
-                if (paths) cfg.pathAliases = paths;
-                if (typeof ts.compilerOptions?.baseUrl === 'string') {
-                    cfg.baseUrl = resolveConfigDirOption(d, ts.compilerOptions.baseUrl);
-                } else if (paths && cfg.baseUrl === undefined) {
-                    // TS 4.1+: `paths` without `baseUrl` resolve from the config dir, not cwd.
-                    cfg.baseUrl = normalizePath(toPosixPath(d));
-                }
-                log.debug('config', () => `tsconfig: ${tsP}`);
-                foundTsconfig = true;
-            }
-        }
-
-        for (const name of ['deno.json', 'deno.jsonc']) {
-            if (foundDeno) break;
-            const p = joinPaths(d, name);
-            if (!fs.exists(p)) continue;
-            const dc = readJson(p);
-            if (!dc) {
-                foundDeno = true;
-                break;
-            }
-            applyJsxCompilerOptions(cfg, dc.compilerOptions);
-            if (dc.imports) {
-                cfg.importMap = { ...cfg.importMap, ...filterImports(dc.imports, d) };
-            }
-            cfg.importMapScopes = mergeImportMapScopes(
-                cfg.importMapScopes,
-                filterImportMapScopes(dc.scopes, d),
-            );
-            const paths = filterPathAliases(dc.compilerOptions?.paths);
-            if (paths) {
-                cfg.pathAliases = { ...cfg.pathAliases, ...paths };
-                // Same rule as tsconfig: relative alias targets resolve from the config dir.
-                if (cfg.baseUrl === undefined) cfg.baseUrl = normalizePath(toPosixPath(d));
-            }
-            if (typeof dc.importMap === 'string') {
-                const mp = joinPaths(d, dc.importMap);
-                const fromFile = importMapFromFile(mp);
-                if (fromFile?.importMap) {
-                    cfg.importMap = { ...cfg.importMap, ...fromFile.importMap };
-                }
-                if (fromFile?.importMapScopes) {
-                    cfg.importMapScopes = mergeImportMapScopes(cfg.importMapScopes, fromFile.importMapScopes);
-                }
-            }
-            log.debug('config', () => `${name}: ${p}`);
-            foundDeno = true;
-        }
-
-        const pkgP = joinPaths(d, 'package.json');
-        if (!foundPkg && fs.exists(pkgP)) {
-            const pkg = readJson(pkgP);
-            if (pkg) {
-                if (pkg.imports && typeof pkg.imports === 'object') {
-                    // package.json imports use reversed merge priority (package > deno)
-                    cfg.importMap = { ...filterImports(pkg.imports, d), ...cfg.importMap };
-                }
-                const nmm = pkg.cts?.nodeModulesMode;
-                if (nmm === 'normal' || nmm === 'soft' || nmm === 'hard') cfg.nodeModulesMode = nmm;
-                foundPkg = true;
-            }
-        }
-
-        if (foundTsconfig && foundDeno && foundPkg) break;
+function applyCompilerOptions(cfg: Partial<ConfigOptions>, config: ConfigJson, base: string): void {
+    applyJsxCompilerOptions(cfg, config.compilerOptions);
+    const paths = filterPathAliases(config.compilerOptions?.paths);
+    if (paths) cfg.pathAliases = { ...cfg.pathAliases, ...paths };
+    if (typeof config.compilerOptions?.baseUrl === 'string') {
+        cfg.baseUrl = resolveConfigDirOption(base, config.compilerOptions.baseUrl);
+    } else if (paths && cfg.baseUrl === undefined) {
+        cfg.baseUrl = normalizePath(toPosixPath(base));
     }
+}
 
-    if (explicitConfig && explicitConfigPath) {
-        const base = dirname(explicitConfigPath);
-        applyJsxCompilerOptions(cfg, explicitConfig.compilerOptions);
-        const paths = filterPathAliases(explicitConfig.compilerOptions?.paths);
-        if (paths) cfg.pathAliases = { ...cfg.pathAliases, ...paths };
-        if (typeof explicitConfig.compilerOptions?.baseUrl === 'string') {
-            cfg.baseUrl = resolveConfigDirOption(base, explicitConfig.compilerOptions.baseUrl);
-        } else if (paths && cfg.baseUrl === undefined) {
-            cfg.baseUrl = normalizePath(toPosixPath(base));
+function applyProjectConfig(cfg: Partial<ConfigOptions>, config: ConfigJson, base: string): void {
+    applyCompilerOptions(cfg, config, base);
+    if (config.imports) cfg.importMap = { ...cfg.importMap, ...filterImports(config.imports, base) };
+    cfg.importMapScopes = mergeImportMapScopes(cfg.importMapScopes, filterImportMapScopes(config.scopes, base));
+    if (typeof config.importMap === 'string') {
+        const path = isAbsolute(config.importMap) ? config.importMap : joinPaths(base, config.importMap);
+        const fromFile = importMapFromFile(path);
+        if (fromFile?.importMap) cfg.importMap = { ...cfg.importMap, ...fromFile.importMap };
+        if (fromFile?.importMapScopes) cfg.importMapScopes = mergeImportMapScopes(cfg.importMapScopes, fromFile.importMapScopes);
+    }
+}
+
+export function loadConfigFile(
+    dir: string,
+    explicitPath?: string,
+    options: { deno?: boolean; tsconfigPath?: string; tsconfigDir?: string } = {},
+): Partial<ConfigOptions> {
+    const cfg: Partial<ConfigOptions> = {};
+    const projectPath = explicitPath && resolvePath(toPosixPath(explicitPath));
+    let directory = projectPath ? dirname(projectPath) : dir;
+    let tsconfig = options.tsconfigPath ?? (options.tsconfigDir && tsconfigIn(options.tsconfigDir));
+    let deno = projectPath;
+    let pkg: string | undefined;
+    for (;;) {
+        if (!tsconfig && !options.tsconfigDir) {
+            if (options.deno === false) tsconfig = tsconfigIn(directory);
+            else if (fs.exists(joinPaths(directory, 'tsconfig.json'))) tsconfig = joinPaths(directory, 'tsconfig.json');
         }
-        if (explicitConfig.imports) cfg.importMap = { ...cfg.importMap, ...filterImports(explicitConfig.imports, base) };
-        cfg.importMapScopes = mergeImportMapScopes(
-            cfg.importMapScopes,
-            filterImportMapScopes(explicitConfig.scopes, base),
-        );
-        if (typeof explicitConfig.importMap === 'string') {
-            const fromFile = importMapFromFile(joinPaths(base, explicitConfig.importMap));
-            if (fromFile?.importMap) cfg.importMap = { ...cfg.importMap, ...fromFile.importMap };
-            if (fromFile?.importMapScopes) cfg.importMapScopes = mergeImportMapScopes(cfg.importMapScopes, fromFile.importMapScopes);
+        if (options.deno !== false && !deno) {
+            for (const name of ['deno.json', 'deno.jsonc']) {
+                const candidate = joinPaths(directory, name);
+                if (fs.exists(candidate)) { deno = candidate; break; }
+            }
         }
-        if (basename(explicitConfigPath) === 'package.json') {
-            const mode = explicitConfig.cts?.nodeModulesMode;
-            if (mode === 'normal' || mode === 'soft' || mode === 'hard') cfg.nodeModulesMode = mode;
-        }
-        log.debug('config', () => `explicit config: ${explicitConfigPath}`);
+        if (!pkg && fs.exists(joinPaths(directory, 'package.json'))) pkg = joinPaths(directory, 'package.json');
+        if ((tsconfig || options.tsconfigDir) && (options.deno === false || deno) && pkg) break;
+        const parent = dirname(directory);
+        if (parent === directory) break;
+        directory = parent;
+    }
+    if (tsconfig && options.deno === false) {
+        Object.assign(cfg, loadTsconfig(tsconfig, !!options.tsconfigPath));
+    } else if (tsconfig) {
+        const config = readConfigJson(tsconfig, !!options.tsconfigPath);
+        if (config) applyCompilerOptions(cfg, config, dirname(tsconfig));
+    }
+    if (tsconfig) log.debug('config', () => `tsconfig: ${tsconfig}`);
+    if (pkg) {
+        const manifest = readConfigJson(pkg);
+        if (manifest?.imports) cfg.importMap = filterImports(manifest.imports, dirname(pkg));
+        const mode = manifest?.cts?.nodeModulesMode;
+        if (mode === 'normal' || mode === 'soft' || mode === 'hard') cfg.nodeModulesMode = mode;
+    }
+    if (deno) {
+        const config = readConfigJson(deno, !!projectPath);
+        if (config) applyProjectConfig(cfg, config, dirname(deno));
+        log.debug('config', () => `project config: ${deno}`);
     }
 
     return cfg;

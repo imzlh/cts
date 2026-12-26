@@ -615,8 +615,9 @@ export function unTarGz(data: ArrayBuffer | Uint8Array): TarFile[] {
     return files;
 }
 
-export function stripJsonc(src: string): string {
+export function stripJsonc(src: string, trailingCommas = false): string {
     let out = '', inStr = false, quote = '', esc = false, block = false, line = false;
+    let pendingComma = false, previous = '';
     for (let i = 0; i < src.length; i++) {
         const c = src.charAt(i), n = src.charAt(i + 1);
         if (block) {
@@ -656,13 +657,19 @@ export function stripJsonc(src: string): string {
             i++;
             continue;
         }
+        if (trailingCommas && c > ' ') {
+            if (pendingComma && c !== '}' && c !== ']') out += ',';
+            pendingComma = c === ',' && !'{[,:'.includes(previous);
+            previous = c;
+            if (pendingComma) continue;
+        }
         if (c === '"' || c === "'") {
             inStr = true;
             quote = c;
         }
         out += c;
     }
-    return out;
+    return pendingComma ? out + ',' : out;
 }
 
 export function safeParse<T = unknown>(json: string): T {
