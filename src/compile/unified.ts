@@ -17,6 +17,7 @@ import type {
     SourceSnapshot,
     TransformInput,
     ModuleHostOptions,
+    ModuleRequire,
 } from '../load/providers';
 import { SourceCacheMode } from '../load/providers';
 import { sourceLocationUrl } from '../load/location';
@@ -67,7 +68,7 @@ export interface UnifiedCompilerOptions extends ModuleHostOptions {
     readonly importScanner?: ImportScanner;
     readonly conditions?: readonly string[];
     readonly assertActive?: () => void;
-    readonly initializeMeta: (location: SourceLocation, meta: Record<string, unknown>) => void;
+    readonly initializeMeta: (location: SourceLocation, meta: Record<string, unknown>, require: ModuleRequire) => void;
     readonly onLinked?: (locations: readonly SourceLocation[]) => void;
     readonly artifactCache?: ArtifactCache;
     readonly transformKey?: string;
@@ -608,7 +609,7 @@ export class UnifiedCompiler {
         }
         const frozenLocation = Object.freeze({ ...location });
         context.locations.set(record.id, frozenLocation);
-        context.transaction.initializeMeta(record, meta => this.options.initializeMeta(frozenLocation, meta));
+        context.transaction.initializeMeta(record, meta => this.options.initializeMeta(frozenLocation, meta, hosts.module.require));
 
         for (let ordinal = 0; ordinal < requests.length; ordinal++) {
             const request = requests[ordinal]!;

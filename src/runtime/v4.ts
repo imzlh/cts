@@ -8,6 +8,7 @@ import {
 } from '../model/module';
 import type {
     ModuleHostOptions,
+    ModuleRequire,
     SourceLoader,
     SourceLocation,
     SourceResolveOptions,
@@ -39,6 +40,7 @@ export interface V4RuntimeOptions extends ModuleHostOptions {
     readonly artifactCache?: ArtifactCache;
     readonly transformKey?: string;
     readonly hiddenNamespaceExports?: (location: SourceLocation) => readonly string[];
+    readonly initializeImportMeta?: (location: SourceLocation, meta: Record<string, unknown>, require: ModuleRequire) => void;
 }
 
 type LocationRef = SourceLocation | string;
@@ -158,7 +160,10 @@ export class V4Runtime {
             transformKey: options.transformKey,
             hiddenNamespaceExports: options.hiddenNamespaceExports,
             assertActive: () => this.assertOpen(),
-            initializeMeta: (location, meta) => this.initializeMeta(location, meta),
+            initializeMeta: (location, meta, require) => {
+                this.initializeMeta(location, meta);
+                options.initializeImportMeta?.(location, meta, require);
+            },
             onLinked: locations => {
                 for (const location of locations) this.locations.set(location.specPath, location);
                 for (const location of locations) {
