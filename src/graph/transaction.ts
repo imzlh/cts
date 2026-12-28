@@ -182,8 +182,7 @@ class GraphTransaction implements ModuleGraphTransaction {
         this.assertOpen();
         this.assertOwned(record);
         const stagedTarget = this.staged.get(target.id);
-        const committedTarget = this.graph.get(target.id);
-        if (stagedTarget !== target && committedTarget !== target) {
+        if (stagedTarget !== target && this.graph.get(target.id) !== target) {
             throw new ModuleGraphError('ERR_MODULE_TARGET_OWNER', `Dependency '${target.id}' belongs to another module graph`);
         }
         if (target.state < ModuleRecordState.Linked && stagedTarget !== target) {
