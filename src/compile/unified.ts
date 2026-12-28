@@ -444,18 +444,7 @@ export class UnifiedCompiler {
             const resolutions = await Promise.allSettled(requests.map((request, ordinal) =>
                 request.operation !== ModuleOperation.StaticImport
                     ? Promise.resolve(null)
-                    : Promise.resolve().then(() => this.options.loader.resolveAsync(
-                            this.requestSpecifier(location, request),
-                            location.specPath,
-                            {
-                                parentURL: sourceLocationUrl(location),
-                                parentLocation: location,
-                                operation: request.operation,
-                                occurrence: sourceOccurrence(request, ordinal),
-                                attributes: request.attributes,
-                                conditions: this.conditions,
-                            },
-                        ))));
+                    : this.resolveStaticRequestAsync(location, request, ordinal)));
             this.assertActive();
 
             for (let ordinal = 0; ordinal < resolutions.length; ordinal++) {
@@ -476,6 +465,29 @@ export class UnifiedCompiler {
             }
         }
         return prepared;
+    }
+
+    private resolveStaticRequestAsync(
+        parent: SourceLocation,
+        request: ImportRequest,
+        ordinal: number,
+    ): Promise<SourceLocation> {
+        try {
+            return this.options.loader.resolveAsync(
+                this.requestSpecifier(parent, request),
+                parent.specPath,
+                {
+                    parentURL: sourceLocationUrl(parent),
+                    parentLocation: parent,
+                    operation: request.operation,
+                    occurrence: sourceOccurrence(request, ordinal),
+                    attributes: request.attributes,
+                    conditions: this.conditions,
+                },
+            );
+        } catch (error) {
+            return Promise.reject(error);
+        }
     }
 
     private validateArtifactAncestors(fallback: ArtifactFallbackContext): boolean {
