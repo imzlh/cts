@@ -127,7 +127,11 @@ export class ModuleRecord {
     }
 
     get dependencyRecords(): readonly ModuleRecord[] {
-        return [...new Set([...this.#occurrences.values()].flatMap(binding => binding.target ? [binding.target] : []))];
+        const targets = new Set<ModuleRecord>();
+        for (const binding of this.#occurrences.values()) {
+            if (binding.target) targets.add(binding.target);
+        }
+        return [...targets];
     }
 
     attach(authority: object, request: ModuleRequest, target: ModuleRecord, nativeIndex?: number): void {

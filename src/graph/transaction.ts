@@ -260,11 +260,10 @@ class GraphTransaction implements ModuleGraphTransaction {
             this.publication.published = true;
         }, () => this.validateRecords(records), () => {
             for (const record of records) {
-                for (const edge of record.edges) {
-                    if (edge.nativeIndex === undefined) continue;
-                    const target = record.nativeTargetAt(this.authority, edge.nativeIndex);
-                    if (!target) throw new ModuleGraphError('ERR_MODULE_EDGE_MISSING', `Missing dependency ${edge.nativeIndex} in ${record.id}`);
-                    record.bindDependency(this.authority, edge.nativeIndex, target);
+                for (let index = 0; index < record.nativeRequests.length; index++) {
+                    const target = record.nativeTargetAt(this.authority, index);
+                    if (!target) throw new ModuleGraphError('ERR_MODULE_EDGE_MISSING', `Missing dependency ${index} in ${record.id}`);
+                    record.bindDependency(this.authority, index, target);
                 }
             }
             this.nativeTransaction.commit();
@@ -292,8 +291,7 @@ class GraphTransaction implements ModuleGraphTransaction {
             if (existing && existing !== record) throw new ModuleGraphError('ERR_MODULE_ALREADY_PUBLISHED', `Module '${record.id}' was published by another transaction`);
             for (const target of record.dependencyRecords) {
                 const stagedTarget = this.staged.get(target.id);
-                const committedTarget = getCommitted(target.id);
-                if (stagedTarget !== target && committedTarget !== target) {
+                if (stagedTarget !== target && getCommitted(target.id) !== target) {
                     throw new ModuleGraphError('ERR_MODULE_TARGET_OWNER', `Dependency '${target.id}' belongs to another module graph`);
                 }
                 if (target.state === ModuleRecordState.Disposed ||
