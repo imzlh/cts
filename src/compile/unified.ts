@@ -308,13 +308,17 @@ export class UnifiedCompiler {
         }
     }
 
-    private buildOnce(location: SourceLocation, useArtifacts: boolean): ModuleRecord {
+    private buildOnce(
+        location: SourceLocation,
+        useArtifacts: boolean,
+        prepared?: ReadonlyMap<string, PrefetchedModule>,
+    ): ModuleRecord {
         this.assertActive();
         const existing = this.options.graph.get(location.specPath);
         if (existing) return existing;
-        if (this.asyncBuilds.has(location.specPath)) throw this.modulePreparingError(location);
+        if (prepared === undefined && this.asyncBuilds.has(location.specPath)) throw this.modulePreparingError(location);
 
-        const context = this.newBuildContext(undefined, useArtifacts);
+        const context = this.newBuildContext(prepared, useArtifacts);
         let root: ModuleRecord;
         let published: readonly ModuleRecord[];
         try {
@@ -342,43 +346,18 @@ export class UnifiedCompiler {
             const prepared = await this.prefetchArtifactsAsync(location);
             if (prepared) {
                 try {
-                    return this.commitPreparedAsync(location, prepared, true);
+                    return this.buildOnce(location, true, prepared);
                 } catch (error) {
                     if (!(error instanceof ArtifactRestoreError)) throw error;
                 }
             }
             const sourcePrepared = await this.prefetchAsync(location, false);
-            return this.commitPreparedAsync(location, sourcePrepared, false);
+            return this.buildOnce(location, false, sourcePrepared);
         }).finally(() => {
             if (this.asyncBuilds.get(location.specPath) === build) this.asyncBuilds.delete(location.specPath);
         }));
         this.asyncBuilds.set(location.specPath, build);
         return build;
-    }
-
-    private commitPreparedAsync(
-        location: SourceLocation,
-        prepared: ReadonlyMap<string, PrefetchedModule>,
-        useArtifacts: boolean,
-    ): ModuleRecord {
-        this.assertActive();
-        const committed = this.options.graph.get(location.specPath);
-        if (committed) return committed;
-        const context = this.newBuildContext(prepared, useArtifacts);
-        let root: ModuleRecord;
-        let published: readonly ModuleRecord[];
-        try {
-            root = this.driveSync(this.stage(location, context));
-            this.assertActive();
-            published = context.transaction.commit();
-        } catch (error) {
-            context.transaction.rollback();
-            throw error;
-        } finally {
-            this.releaseReservations(context);
-        }
-        this.notifyLinked(context, published);
-        return root;
     }
 
     private modulePreparingError(location: SourceLocation): UnifiedCompilerError {
