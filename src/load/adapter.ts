@@ -31,6 +31,11 @@ const crypto = import.meta.use('crypto');
 const engine = import.meta.use('engine');
 const RESOLVER_SCHEMES = new Set(['http', 'https', 'npm', 'jsr', 'node', 'data', 'blob', 'pack', 'ctsview', 'bun']);
 
+interface SavedLoadContext {
+    readonly conditions: readonly string[];
+    readonly importAttributes: Readonly<Record<string, string>>;
+}
+
 function urlSuffix(url: string): string {
     const query = url.indexOf('?');
     const hash = url.indexOf('#');
@@ -148,7 +153,7 @@ function hookFormat(kind: PayloadKind, lang?: string): string {
 
 /** Bridges the legacy resolver/file cache to the v4 source-provider contract. */
 export class ResolverSourceLoader implements SourceLoader {
-    private readonly loadContexts = new WeakMap<SourceLocation, ModuleLoadContext>();
+    private readonly loadContexts = new WeakMap<SourceLocation, SavedLoadContext>();
     private readonly locations = new Map<string, SourceLocation>();
     private readonly views = new Map<string, SourceLocation>();
 
@@ -360,8 +365,8 @@ export class ResolverSourceLoader implements SourceLoader {
         const resolved = Object.freeze({ ...location });
         this.locations.set(resolved.specPath, resolved);
         this.loadContexts.set(resolved, {
-            conditions: [...request.conditions],
-            importAttributes: { ...request.attributes },
+            conditions: request.conditions,
+            importAttributes: request.attributes,
         });
         return resolved;
     }
