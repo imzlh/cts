@@ -43,4 +43,4 @@ export type { ModuleInfo, FileKind, ImportRequest, ConfigOptions, RuntimeConfig 
 export { formatError, err, ErrorKind, TransformError, isErrorKind, isResolutionMiss } from '../errors';
 export { loadPack, PackSession, PackBlobStore } from '../pack/reader';
 export type { LoadedPack, PackLoadStats } from '../pack/reader';
-export type { PackManifest, PackModuleEntry, PackContainer, PackBlobSource } from '../pack/format';
+export type { PackManifest, ValidatedPackManifest, PackModuleEntry, PackContainer, PackBlobSource } from '../pack/format';

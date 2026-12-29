@@ -155,47 +155,28 @@ export function fmtBytes(n: number): string {
     return `${(n / 1024 / 1024).toFixed(1)}MB`;
 }
 
-function pad(v: string): [number, number, number, string] {
-    const nums: [number, number, number] = [0, 0, 0];
-    let part = 0, value = 0, hasDigit = false, i = 0;
-    for (; i < v.length; i++) {
-        const c = v.charCodeAt(i);
-        if (c >= 48 && c <= 57) {
-            value = value * 10 + c - 48;
-            hasDigit = true;
-            continue;
-        }
-        if (c === 46) {
-            if (part < 3) nums[part] = hasDigit ? value : 0;
+type Version = [major: number, minor: number, patch: number, prerelease: string];
+type VersionTest = (version: Version) => boolean;
+
+function parseVersion(input: string): Version {
+    const parts: Version = [0, 0, 0, ''];
+    let part = 0;
+    let value = 0;
+    for (let index = 0; index < input.length; index++) {
+        const code = input.charCodeAt(index);
+        if (code >= 48 && code <= 57) {
+            value = value * 10 + code - 48;
+        } else if (code === 46) {
+            if (part < 3) parts[part] = value;
             part++;
             value = 0;
-            hasDigit = false;
-            continue;
-        }
-        break;
-    }
-    if (part < 3) nums[part] = hasDigit ? value : 0;
-    return [nums[0], nums[1], nums[2], v.charCodeAt(i) === 45 ? v.slice(i + 1) : ''];
-}
-
-function coreVersion(v: string): string {
-    const [major, minor, patch] = pad(v);
-    return `${major}.${minor}.${patch}`;
-}
-
-function hasPrerelease(v: string): boolean {
-    return pad(v)[3] !== '';
-}
-
-function rangeHasPrerelease(range: string): boolean {
-    for (let i = 0; i < range.length - 1; i++) {
-        if (range.charCodeAt(i) !== 45) continue;
-        const c = range.charCodeAt(i + 1);
-        if ((c >= 48 && c <= 57) || (c >= 65 && c <= 90) || c === 95 || (c >= 97 && c <= 122)) {
-            return true;
+        } else {
+            if (code === 45) parts[3] = input.slice(index + 1);
+            break;
         }
     }
-    return false;
+    if (part < 3) parts[part] = value;
+    return parts;
 }
 
 export function isDigitCode(c: number): boolean {
@@ -203,286 +184,116 @@ export function isDigitCode(c: number): boolean {
 }
 
 export function hasSemverPrefix(value: string): boolean {
-    let dots = 0, partDigits = 0;
-    for (let i = 0; i < value.length; i++) {
-        const c = value.charCodeAt(i);
-        if (isDigitCode(c)) {
-            partDigits++;
-            continue;
-        }
-        if (c !== 46 || partDigits === 0) break;
-        dots++;
-        if (dots === 3) return false;
-        if (dots === 2) return i + 1 < value.length && isDigitCode(value.charCodeAt(i + 1));
-        partDigits = 0;
+    return /^\d+\.\d+\.\d/.test(value);
+}
+
+function compareParsed(left: Version, right: Version): number {
+    const diff = left[0] - right[0] || left[1] - right[1] || left[2] - right[2];
+    if (diff || left[3] === right[3]) return diff;
+    if (!left[3]) return 1;
+    if (!right[3]) return -1;
+    return left[3].localeCompare(right[3]);
+}
+
+export function compareVersions(left: string, right: string): number {
+    return compareParsed(parseVersion(left), parseVersion(right));
+}
+
+function rangePart(part: string): VersionTest {
+    if (/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(part)) {
+        const exact = parseVersion(part);
+        return version => compareParsed(version, exact) === 0;
     }
-    return false;
-}
-
-function isSemverIdentCode(c: number): boolean {
-    return isDigitCode(c) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c === 45 || c === 46;
-}
-
-function isOneOrTwoPartNumericRange(r: string): boolean {
-    let dots = 0, digits = 0, partDigits = 0;
-    for (let i = 0; i < r.length; i++) {
-        const c = r.charCodeAt(i);
-        if (isDigitCode(c)) {
-            digits++;
-            partDigits++;
-            continue;
+    if (part.startsWith('^') || part.startsWith('~')) {
+        const base = part.slice(1);
+        const lower = parseVersion(base);
+        const major = lower[0];
+        const minor = lower[1];
+        const caret = part[0] === '^';
+        let upper: Version;
+        if ((caret && major > 0) || !/^\d+\.\d/.test(base)) {
+            upper = [major + 1, 0, 0, ''];
+        } else if (caret && minor === 0 && hasSemverPrefix(base)) {
+            upper = [0, 0, lower[2] + 1, ''];
+        } else {
+            upper = [major, minor + 1, 0, ''];
         }
-        if (c !== 46 || dots === 1 || partDigits === 0) return false;
-        dots++;
-        partDigits = 0;
+        return version => compareParsed(version, lower) >= 0 && compareParsed(version, upper) < 0;
     }
-    return digits > 0 && partDigits > 0;
-}
-
-function isExactVersionRange(r: string): boolean {
-    let dots = 0, digits = 0, partDigits = 0, prerelease = false;
-    for (let i = 0; i < r.length; i++) {
-        const c = r.charCodeAt(i);
-        if (!prerelease) {
-            if (isDigitCode(c)) {
-                digits++;
-                partDigits++;
-                continue;
+    if (/^\d+(?:\.\d+)?$/.test(part) || /[xX*]/.test(part)) {
+        const components = part.toLowerCase().split('.');
+        return version => {
+            for (let index = 0; index < components.length; index++) {
+                const field = components[index];
+                if (field !== 'x' && field !== '*' && field !== String(version[index])) return false;
             }
-            if (c === 46 && dots < 2 && partDigits > 0) {
-                dots++;
-                partDigits = 0;
-                continue;
-            }
-            if (c === 45 && dots === 2 && partDigits > 0 && i + 1 < r.length) {
-                prerelease = true;
-                continue;
-            }
-            return false;
-        }
-        if (!isSemverIdentCode(c)) return false;
+            return true;
+        };
     }
-    return dots === 2 && digits > 0 && partDigits > 0;
+    const comparator = /^(>=|<=|>|<|=)(.*)$/.exec(part);
+    if (!comparator?.[2]) return () => false;
+    const target = parseVersion(comparator[2]);
+    switch (comparator[1]) {
+        case '>=': return version => compareParsed(version, target) >= 0;
+        case '>': return version => compareParsed(version, target) > 0;
+        case '<=': return version => compareParsed(version, target) <= 0;
+        case '<': return version => compareParsed(version, target) < 0;
+        default: return version => compareParsed(version, target) === 0;
+    }
 }
 
-function hasWildcardRange(r: string): boolean {
-    for (let i = 0; i < r.length; i++) {
-        const c = r.charCodeAt(i);
-        if (c === 42 || c === 88 || c === 120) return true;
+function compileRange(range: string): VersionTest {
+    if (range.includes('||')) {
+        const choices = range.split('||').map(compileRange);
+        return version => choices.some(test => test(version));
     }
-    return false;
+    range = range.trim();
+    const separator = range.indexOf(' - ');
+    let matches: VersionTest;
+    if (separator !== -1) {
+        const lower = parseVersion(range.slice(0, separator));
+        const upper = parseVersion(range.slice(separator + 3));
+        matches = version => compareParsed(version, lower) >= 0 && compareParsed(version, upper) <= 0;
+    } else {
+        const parts = range.replace(/([<>]=?|=)[\x00-\x20]+/g, '$1').split(/[\x00-\x20]+/).map(rangePart);
+        matches = parts.length === 1 ? parts[0]! : version => parts.every(test => test(version));
+    }
+    return /-\w/.test(range) ? matches : version => !version[3] && matches(version);
 }
 
-function comparatorRange(r: string): [string, string] | null {
-    const first = r.charCodeAt(0);
-    if (first !== 60 && first !== 61 && first !== 62) return null;
-    let op = r.charAt(0);
-    let start = 1;
-    if ((first === 60 || first === 62) && r.charCodeAt(1) === 61) {
-        op += '=';
-        start = 2;
-    }
-    while (start < r.length && r.charCodeAt(start) <= 32) start++;
-    if (start >= r.length) return null;
-    return [op, r.slice(start)];
+export function versionSatisfies(version: string, range: string): boolean {
+    return version === range || (!!version && compileRange(range)(parseVersion(version)));
 }
 
-function numericRangeParts(r: string): number {
-    let parts = 0;
-    let hasDigit = false;
-    for (let i = 0; i < r.length; i++) {
-        const c = r.charCodeAt(i);
-        if (c >= 48 && c <= 57) {
-            hasDigit = true;
-            continue;
-        }
-        if (c === 46 && hasDigit) {
-            parts++;
-            hasDigit = false;
-            continue;
-        }
-        break;
+export function latestVersion(versions: string[]): string | null {
+    let selected: string | null = null;
+    let best: Version | undefined;
+    for (const name of versions) {
+        if (name === undefined) continue;
+        const current = parseVersion(name);
+        if (best && Boolean(current[3]) === Boolean(best[3])) {
+            if (compareParsed(current, best) <= 0) continue;
+        } else if (best && current[3]) continue;
+        selected = name;
+        best = current;
     }
-    return parts + (hasDigit ? 1 : 0);
+    return selected;
 }
 
-function caretUpperBound(r: string): string {
-    const [major, minor, patch] = pad(r);
-    if (major > 0) return `${major + 1}.0.0`;
-    const parts = numericRangeParts(r);
-    if (parts < 2) return '1.0.0';
-    if (minor > 0 || parts < 3) return `0.${minor + 1}.0`;
-    return `0.0.${patch + 1}`;
-}
-
-export function compareVersions(a: string, b: string): number {
-    const [a0, a1, a2, ap] = pad(a), [b0, b1, b2, bp] = pad(b);
-    const d = a0 - b0 || a1 - b1 || a2 - b2;
-    if (d) return d;
-    if (!ap && !bp) return 0;
-    if (!ap) return 1;
-    if (!bp) return -1;
-    return ap.localeCompare(bp);
-}
-
-function satisfies(ver: string, range: string, includePrerelease = rangeHasPrerelease(range)): boolean {
-    if (!ver || !range) return false;
-    if (hasPrerelease(ver) && !includePrerelease) return false;
-    if (range.includes('||')) return satisfiesAnyRange(ver, range);
-    const v = coreVersion(ver);
-    let r = range.trim();
-    if (r.includes(' - ')) {
-        const sep = r.indexOf(' - ');
-        const lo = r.slice(0, sep);
-        const hi = r.slice(sep + 3);
-        if (!lo || !hi) return false;
-        return compareVersions(ver, lo) >= 0 && compareVersions(ver, hi) <= 0;
-    }
-    r = compactComparatorSpaces(r);
-    if (hasWhitespace(r)) return satisfiesEveryRangePart(ver, r, includePrerelease);
-    if (isOneOrTwoPartNumericRange(r)) r += '.x';
-    if (isExactVersionRange(r)) return compareVersions(ver, r) === 0;
-    if (r.startsWith('^')) {
-        const base = r.slice(1);
-        return compareVersions(ver, base) >= 0 && compareVersions(ver, caretUpperBound(base)) < 0;
-    }
-    if (r.startsWith('~')) {
-        const base = r.slice(1);
-        const [M, m] = pad(base);
-        // Major-only (`~1`) bumps the major; with a minor (`~1.2`) bump the minor.
-        const upper = numericRangeParts(base) < 2 ? `${M + 1}.0.0` : `${M}.${m + 1}.0`;
-        return compareVersions(ver, base) >= 0 && compareVersions(ver, upper) < 0;
-    }
-    if (hasWildcardRange(r)) {
-        return wildcardVersionSatisfies(v, r);
-    }
-    const comparator = comparatorRange(r);
-    if (comparator) {
-        const c = compareVersions(ver, comparator[1]);
-        return comparator[0] === '>=' ? c >= 0 : comparator[0] === '>' ? c > 0 :
-               comparator[0] === '<=' ? c <= 0 : comparator[0] === '<'  ? c < 0 : c === 0;
-    }
-    return false;
-}
-
-function satisfiesAnyRange(ver: string, range: string): boolean {
-    let start = 0;
-    for (let i = 0; i <= range.length; i++) {
-        if (i !== range.length && !(range.charCodeAt(i) === 124 && range.charCodeAt(i + 1) === 124)) continue;
-        if (satisfies(ver, range.slice(start, i))) return true;
-        start = i + 2;
-        i++;
-    }
-    return false;
-}
-
-function compactComparatorSpaces(range: string): string {
-    let out = '';
-    for (let i = 0; i < range.length; i++) {
-        const c = range.charCodeAt(i);
-        out += range.charAt(i);
-        if (c !== 60 && c !== 61 && c !== 62) continue;
-        if (range.charCodeAt(i + 1) === 61) {
-            i++;
-            out += '=';
-        }
-        while (range.charCodeAt(i + 1) <= 32 && i + 1 < range.length) i++;
-    }
-    return out;
-}
-
-function hasWhitespace(value: string): boolean {
-    for (let i = 0; i < value.length; i++) {
-        if (value.charCodeAt(i) <= 32) return true;
-    }
-    return false;
-}
-
-function satisfiesEveryRangePart(ver: string, range: string, includePrerelease: boolean): boolean {
-    let start = 0;
-    let sawPart = false;
-    for (let i = 0; i <= range.length; i++) {
-        if (i !== range.length && range.charCodeAt(i) > 32) continue;
-        if (i > start) {
-            sawPart = true;
-            if (!satisfies(ver, range.slice(start, i), includePrerelease)) return false;
-        }
-        start = i + 1;
-    }
-    return sawPart;
-}
-
-function wildcardVersionSatisfies(v: string, range: string): boolean {
-    const vp = pad(v);
-    let start = 0, part = 0;
-    for (let i = 0; i <= range.length; i++) {
-        if (i !== range.length && range.charCodeAt(i) !== 46) continue;
-        const len = i - start;
-        if (len === 1) {
-            const c = range.charCodeAt(start);
-            if (c === 42 || c === 88 || c === 120) {
-                start = i + 1;
-                part++;
-                continue;
-            }
-        }
-        if (String(vp[part]) !== range.slice(start, i).toLowerCase()) return false;
-        start = i + 1;
-        part++;
-    }
-    return true;
-}
-
-export function latestVersion(vs: string[]): string | null {
-    let latestStable: string | null = null;
-    let latestPrerelease: string | null = null;
-    for (let i = 0; i < vs.length; i++) {
-        const version = vs[i];
-        if (version === undefined) continue;
-        if (hasPrerelease(version)) {
-            if (latestPrerelease === null || compareVersions(version, latestPrerelease) > 0) latestPrerelease = version;
-        } else if (latestStable === null || compareVersions(version, latestStable) > 0) {
-            latestStable = version;
+export function matchLatestVersion(versions: string[], range: string): string | null {
+    if (!versions.length) return null;
+    const matches = compileRange(range);
+    let selected: string | null = null;
+    let best: Version | undefined;
+    for (const name of versions) {
+        if (!name) continue;
+        const current = parseVersion(name);
+        if ((!best || compareParsed(current, best) > 0) && matches(current)) {
+            selected = name;
+            best = current;
         }
     }
-    return latestStable ?? latestPrerelease;
-}
-
-export function latestRecordVersion(vs: Record<string, unknown>): string | null {
-    let latestStable: string | null = null;
-    let latestPrerelease: string | null = null;
-    for (const version in vs) {
-        if (hasPrerelease(version)) {
-            if (latestPrerelease === null || compareVersions(version, latestPrerelease) > 0) latestPrerelease = version;
-        } else if (latestStable === null || compareVersions(version, latestStable) > 0) {
-            latestStable = version;
-        }
-    }
-    return latestStable ?? latestPrerelease;
-}
-
-export const matchLatestVersion = (vs: string[], r: string): string | null => {
-    let latest: string | null = null;
-    for (let i = 0; i < vs.length; i++) {
-        const version = vs[i];
-        if (version !== undefined &&
-            satisfies(version, r) &&
-            (latest === null || compareVersions(version, latest) > 0)) {
-            latest = version;
-        }
-    }
-    return latest;
-};
-
-export function matchLatestRecordVersion(vs: Record<string, unknown>, r: string): string | null {
-    let latest: string | null = null;
-    for (const version in vs) {
-        if (satisfies(version, r) &&
-            (latest === null || compareVersions(version, latest) > 0)) {
-            latest = version;
-        }
-    }
-    return latest;
+    return selected;
 }
 
 export function npmNameVersion(specPath: string): { name: string; version: string } | null {
@@ -771,5 +582,3 @@ export function parseArgs<T extends ArgTemplate>(argv: string[], tpl: T): ArgRes
     }
     return out as ArgResult<T>;
 }
-
-export { satisfies as versionSatisfies };

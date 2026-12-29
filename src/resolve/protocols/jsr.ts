@@ -3,7 +3,7 @@ import type { ProtocolHandler } from './base';
 import { guessFileKind } from './base';
 import { expectFetch, expectText, StepType, type Flow, type ProgressCallback } from '../../flow';
 import { joinPaths, dirname, normalizePath } from '../../utils/path';
-import { safeParse, isCacheExpired, matchLatestRecordVersion, hasSemverPrefix } from '../../utils/misc';
+import { safeParse, isCacheExpired, matchLatestVersion, hasSemverPrefix } from '../../utils/misc';
 import { LRU } from '../../utils/lru';
 import { log } from '../../utils/log';
 import { isatty } from '../../utils/progress';
@@ -138,7 +138,7 @@ export class JsrHandler implements ProtocolHandler {
 
     private *resolveVersion(scope: string, name: string, ver: string): Flow<string> {
         const meta = yield* this.metadata(scope, name);
-        const resolved = matchLatestRecordVersion(meta.versions, ver);
+        const resolved = matchLatestVersion(Object.keys(meta.versions), ver);
         if (!resolved) throw err(ErrorKind.VersionNotFound, `No version matching "${ver}" in @${scope}/${name}`);
         return resolved;
     }

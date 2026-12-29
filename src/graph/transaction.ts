@@ -146,6 +146,7 @@ class GraphTransaction implements ModuleGraphTransaction {
     private readonly capabilities = new Map<ModuleRecord, ModuleResultCapability>();
     private closed = false;
     private readonly publication = { published: false };
+    private readonly isPublished: () => boolean;
 
     constructor(
         private readonly graph: ModuleGraph,
@@ -154,6 +155,8 @@ class GraphTransaction implements ModuleGraphTransaction {
         private readonly driver: NativeModuleDriver,
     ) {
         this.nativeTransaction = driver.beginTransaction();
+        const publication = this.publication;
+        this.isPublished = () => publication.published;
     }
 
     prepare(identity: ModuleIdentity, source: ModuleSource, options: PrepareOptions = {}): ModuleRecord {
@@ -171,7 +174,7 @@ class GraphTransaction implements ModuleGraphTransaction {
             ? this.nativeTransaction.compile(source.source, canonicalIdentity.specPath, hostNames)
             : this.nativeTransaction.restore(options.bytecode, canonicalIdentity.specPath, hostNames);
         const record = new ModuleRecord(canonicalIdentity, descriptor, native, this.driver, this.epoch,
-            this.authority, () => this.publication.published);
+            this.authority, this.isPublished);
         record.markPrepared(this.authority);
         this.staged.set(canonicalIdentity.specPath, record);
         this.handles.set(record, native);

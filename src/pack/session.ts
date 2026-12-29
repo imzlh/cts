@@ -5,8 +5,8 @@ import {
     readBlob,
     readSourceBlob,
     type PackContainer,
-    type PackManifest,
     type PackModuleEntry,
+    type ValidatedPackManifest,
 } from './format';
 import { log } from '../utils';
 import type { VirtualFileStore } from '../utils/memfs';
@@ -59,13 +59,13 @@ export class PackBlobStore implements VirtualFileStore {
 
 /** open: map+decode; install: PackBlobStore + pack: handler. Load: jsc → blob → source. */
 export class PackSession {
-    readonly manifest: PackManifest;
+    readonly manifest: ValidatedPackManifest;
     readonly store: PackBlobStore;
     readonly stats: PackLoadStats;
     private installed = false;
 
     private constructor(
-        manifest: PackManifest,
+        manifest: ValidatedPackManifest,
         store: PackBlobStore,
         stats: PackLoadStats,
     ) {

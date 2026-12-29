@@ -2,8 +2,8 @@ import { transformCnoCode } from '../../deps/sucrase/src/cno';
 import { transformCnoCapture } from '../../deps/sucrase/src/cnoCapture';
 import { dirname, joinPaths, hasSchemeId, isAbsolute, normalizePath, toPosixPath, readText, errMsg, log, moduleExtension } from '../utils';
 import { err, ErrorKind, TransformError } from '../errors';
-import { OxcSourceFeature, type OxcTranspiler } from '../oxc';
-import { decodeStringToken, extractImportRequestsFromFile } from '../scan';
+import type { OxcTranspiler } from '../oxc';
+import { analyzeImportsFromFile, analyzeJavaScript, decodeStringToken, SourceFeature, type RuntimeExportAnalysis } from '../scan';
 import type { ConfigOptions, ImportRequest, SourceRequest } from '../types';
 import type { SourceAnalysis } from '../import-scanner';
 import { parse } from '../../deps/sucrase/src/parser';
@@ -22,9 +22,7 @@ const KIND_CTS = 4;
 const KIND_JSON = 5;
 const KIND_JS_TRANSFORM = 6;
 const BUNDLE_SPECIFIER = 'bun:bundle';
-const BUNDLE_SPECIFIER_BYTES = engine.encodeString('bun:bundle');
-const ESCAPE_BYTE = new Uint8Array([92]);
-const DECORATOR_BYTE = new Uint8Array([64]);
+const BUNDLE_SPECIFIER_BYTES = engine.encodeString(BUNDLE_SPECIFIER);
 
 export interface TransformerOptions extends Pick<ConfigOptions, 'jsx' | 'jsxImportSource' | 'jsxPragma' | 'jsxFragmentPragma'> {
     sourceMaps?: boolean;
@@ -37,6 +35,7 @@ interface TransformCaptureResult<Code extends string | Uint8Array> {
     sourceMap?: SourceMapInput;
     requests?: readonly ImportRequest[];
     originalRequests?: readonly SourceRequest[];
+    runtimeExports?: RuntimeExportAnalysis;
 }
 
 interface TransformAnalysis {
@@ -44,6 +43,7 @@ interface TransformAnalysis {
     hasDecorators?: boolean;
     hasBundleImport?: boolean;
     requests?: readonly ImportRequest[];
+    runtimeExports?: RuntimeExportAnalysis;
 }
 
 interface SucraseInput {
@@ -136,12 +136,13 @@ export class Transformer {
         let kind = sourceKind(filename, lang);
         if (kind === KIND_JSX && canScanJsxAsJavaScript(source, filename)) kind = KIND_OTHER;
         if (kind !== KIND_OTHER) return { kind };
-        if (analysis?.featureFlags === 0) return { kind, requests: analysis.requests };
+        if (analysis?.featureFlags === 0) {
+            return { kind, requests: analysis.requests, runtimeExports: analysis.runtimeExports };
+        }
         const decoratorCandidate = typeof source === 'string'
             ? source.includes('@')
-            : algorithm.bytesIndexOf(source, DECORATOR_BYTE) !== -1;
-        const bundleCandidate = hasBundleFeatureCandidate(source);
-        if (!decoratorCandidate && !bundleCandidate) return { kind };
+            : algorithm.bytesIndexOf(source, 0x40) !== -1;
+        if (!decoratorCandidate && !hasBundleFeatureCandidate(source)) return { kind };
         const analysisSource = typeof source !== 'string' && hasShebang(source)
             ? stripShebang(engine.decodeString(source))
             : source;
@@ -149,33 +150,21 @@ export class Transformer {
         const native = typeof analysisSource === 'string'
             ? oxc?.analyzeSource(analysisSource, filename, 'js')
             : oxc?.analyzeSourceBytes(analysisSource, filename, 'js');
-        if (native !== undefined && native !== null) {
-            return {
-                kind: native.featureFlags === 0 ? kind : KIND_JS_TRANSFORM,
-                hasDecorators: (native.featureFlags & OxcSourceFeature.Decorators) !== 0,
-                hasBundleImport: (native.featureFlags & OxcSourceFeature.BundleImport) !== 0,
-                requests: native.featureFlags === 0 ? native.requests : undefined,
-            };
-        }
-        const text = typeof analysisSource === 'string' ? analysisSource : engine.decodeString(analysisSource);
-        let file: ReturnType<typeof parse>;
-        try {
-            file = parse(text, true, false, false);
-        } catch {
+        const facts = native ?? analyzeJavaScript(
+            typeof analysisSource === 'string' ? analysisSource : engine.decodeString(analysisSource),
+        );
+        if (!facts) {
             return {
                 kind: decoratorCandidate ? KIND_JS_TRANSFORM : kind,
                 hasDecorators: decoratorCandidate,
                 hasBundleImport: false,
             };
         }
-        const hasDecorators = decoratorCandidate && file.tokens.some(token => token.type === TokenType.at);
-        const requests = extractImportRequestsFromFile(text, file);
-        const hasBundleImport = bundleCandidate && requests.some(request => request.specifier === BUNDLE_SPECIFIER);
+        if (facts.featureFlags === 0) return { kind, requests: facts.requests, runtimeExports: facts.runtimeExports };
         return {
-            kind: hasDecorators || hasBundleImport ? KIND_JS_TRANSFORM : kind,
-            hasDecorators,
-            hasBundleImport,
-            requests: hasDecorators || hasBundleImport ? undefined : requests,
+            kind: KIND_JS_TRANSFORM,
+            hasDecorators: (facts.featureFlags & SourceFeature.Decorators) !== 0,
+            hasBundleImport: (facts.featureFlags & SourceFeature.BundleImport) !== 0,
         };
     }
 
@@ -232,7 +221,9 @@ export class Transformer {
                 // shebang sources pre-load in transformBytes; passthrough
                 // shebang sources load via the bytes-tail path.
                 if (inputMap !== undefined) validateSourceMap(inputMap);
-                return { code, sourceMap: inputMap, requests: analysis.requests };
+                return {
+                    code, sourceMap: inputMap, requests: analysis.requests, runtimeExports: analysis.runtimeExports,
+                };
         }
     }
 
@@ -295,6 +286,7 @@ export class Transformer {
                     code: this.passthroughBytes(bytes, filename, mapKey, inputMap),
                     sourceMap: this.takeSourceMap(mapKey ?? filename),
                     requests: hasShebang(bytes) ? undefined : analysis.requests,
+                    runtimeExports: hasShebang(bytes) ? undefined : analysis.runtimeExports,
                 };
         }
     }
@@ -494,11 +486,8 @@ export class Transformer {
         keepUnusedImports: boolean,
     ): SucraseInput {
         const file = parse(code, isJSXEnabled, isTypeScriptEnabled, false);
-        const originalRequests = extractImportRequestsFromFile(code, file, { keepUnusedImports });
-        const hasBundleImport = hasBundleFeatureCandidate(code) &&
-            extractImportRequestsFromFile(code, file, { includeTypeOnlyImports: true })
-                .some(request => request.specifier === BUNDLE_SPECIFIER);
-        return { file, originalRequests, hasBundleImport };
+        const { requests, featureFlags } = analyzeImportsFromFile(code, file, { keepUnusedImports });
+        return { file, originalRequests: requests, hasBundleImport: (featureFlags & SourceFeature.BundleImport) !== 0 };
     }
 
     private toTransformError(error: unknown, filename: string): Error {
@@ -584,37 +573,39 @@ function hasBundleFeatureCandidate(source: string | Uint8Array): boolean {
     const hasRawSpecifier = typeof source === 'string'
         ? source.includes(BUNDLE_SPECIFIER)
         : algorithm.bytesIndexOf(source, BUNDLE_SPECIFIER_BYTES) !== -1;
-    if (!hasRawSpecifier) {
-        const hasEscape = typeof source === 'string'
-            ? source.includes('\\')
-            : algorithm.bytesIndexOf(source, ESCAPE_BYTE) !== -1;
-        if (!hasEscape || !hasEscapedBundleLiteral(source)) return false;
-    }
-    return true;
-}
+    if (hasRawSpecifier) return true;
+    let offset = 0;
+    while (offset < source.length) {
+        const escape = typeof source === 'string'
+            ? source.indexOf('\\', offset)
+            : algorithm.bytesIndexOf(source, 0x5c, offset);
+        if (escape < 0) break;
+        offset = escape + 1;
+        let start = escape - 1;
+        const lower = Math.max(0, escape - BUNDLE_SPECIFIER.length);
+        while (start >= lower) {
+            const code = codeAt(source, start);
+            if (code === 34 || code === 39 || code === 96) break;
+            start--;
+        }
+        if (start < lower) continue;
+        let prefix = start + 1;
+        while (prefix < escape && codeAt(source, prefix) === BUNDLE_SPECIFIER_BYTES[prefix - start - 1]) prefix++;
+        if (prefix !== escape) continue;
 
-function hasEscapedBundleLiteral(source: string | Uint8Array): boolean {
-    for (let index = 0; index < source.length; index++) {
-        const quote = codeAt(source, index);
-        if ((quote !== 34 && quote !== 39 && quote !== 96) ||
-            (codeAt(source, index + 1) !== 98 && codeAt(source, index + 1) !== 92)) continue;
-
-        let end = index + 1;
-        let hasEscape = false;
-        while (end < source.length && end - index <= 128) {
+        const quote = codeAt(source, start);
+        let end = escape;
+        while (end < source.length && end - start <= 128) {
             const code = codeAt(source, end);
             if (code === quote) {
-                if (hasEscape) {
-                    const token = typeof source === 'string'
-                        ? source.slice(index, end + 1)
-                        : engine.decodeString(source.subarray(index, end + 1));
-                    if (decodeStringToken(token, 0, token.length) === BUNDLE_SPECIFIER) return true;
-                }
+                const token = typeof source === 'string'
+                    ? source.slice(start, end + 1)
+                    : engine.decodeString(source.subarray(start, end + 1));
+                if (decodeStringToken(token, 0, token.length) === BUNDLE_SPECIFIER) return true;
                 break;
             }
             if (code === 10 || code === 13 || code === 0x2028 || code === 0x2029) break;
             if (code === 92) {
-                hasEscape = true;
                 const next = codeAt(source, end + 1);
                 if (next === 10 || next === 13 || next === 0x2028 || next === 0x2029 ||
                     (next === 0xe2 && codeAt(source, end + 2) === 0x80 &&
@@ -623,7 +614,7 @@ function hasEscapedBundleLiteral(source: string | Uint8Array): boolean {
             }
             end++;
         }
-        if (end - index > 128) return true;
+        if (end - start > 128) return true;
     }
     return false;
 }

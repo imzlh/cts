@@ -1,9 +1,9 @@
 import type { ModuleResolver } from '../resolve/index';
-import type { PackManifest } from './format';
+import type { ValidatedPackManifest } from './format';
 import { PackSession } from './session';
 
 export interface LoadedPack {
-    manifest: PackManifest;
+    manifest: ValidatedPackManifest;
     session: PackSession;
 }
 

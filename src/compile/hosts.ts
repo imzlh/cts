@@ -2,9 +2,6 @@ import type { ModuleRecord, ModuleResultCapability } from '../graph/record';
 import type { ModuleHostFacade, ModuleHostOptions, ModuleRequire, SourceLocation } from '../load/providers';
 import { ModuleRecordState } from '../model/module';
 import { dirname, toHostPath } from '../utils/path';
-import { parse } from '../../deps/sucrase/src/parser';
-import { getIdentifierName } from '../../deps/sucrase/src/util/getLiteralName';
-import { TokenType } from '../../deps/sucrase/src/parser/tokenizer/types';
 
 const engine = import.meta.use('engine');
 
@@ -12,25 +9,6 @@ export interface ModuleHosts {
     readonly module: ModuleHostFacade;
     readonly exports: Record<string, unknown>;
     readonly complete: () => void;
-}
-
-export function moduleCompletionBindingName(...sources: readonly string[]): string {
-    const names = new Set<string>();
-    for (const source of sources) {
-        try {
-            const { tokens } = parse(source, true, true, false);
-            for (const token of tokens) {
-                if (token.type === TokenType.name) names.add(getIdentifierName(source, token));
-            }
-        } catch {
-            // A failed parse cannot be compiled by the same source pipeline.
-        }
-    }
-    const prefix = '__ctsModuleExportsComplete';
-    for (let index = 0; ; index++) {
-        const name = `${prefix}${index}`;
-        if (!names.has(name)) return name;
-    }
 }
 
 export function createModuleHosts(
@@ -56,7 +34,6 @@ export function createModuleHosts(
     let hasInitialExports = false;
     let hasReplacement = false;
     let currentReplacement: unknown;
-    let currentReplacementGetter: (() => unknown) | undefined;
     let finalizing = false;
     let finalized = false;
 
@@ -107,7 +84,6 @@ export function createModuleHosts(
         publishingInitial = value === exportsObject;
         hasReplacement = true;
         currentReplacement = value;
-        currentReplacementGetter = getter;
         result.replace(value, getter);
         if (finalizing) return;
         if (getter) {
@@ -155,14 +131,11 @@ export function createModuleHosts(
         if (finalizing || finalized) return;
         finalizing = true;
         try {
-            const replacement = currentReplacementGetter
-                ? currentReplacementGetter()
-                : currentReplacement;
-            const properties = replacement !== null &&
-                (typeof replacement === 'object' || typeof replacement === 'function')
-                ? replacement as Record<string, unknown>
+            const properties = currentReplacement !== null &&
+                (typeof currentReplacement === 'object' || typeof currentReplacement === 'function')
+                ? currentReplacement as Record<string, unknown>
                 : undefined;
-            const namespace = properties !== undefined && engine.isModuleNamespaceObject(replacement);
+            const namespace = properties !== undefined && engine.isModuleNamespaceObject(properties);
             const exports = new Map<string, PropertyDescriptor>();
             if (properties) {
                 for (const key of Object.keys(properties)) {

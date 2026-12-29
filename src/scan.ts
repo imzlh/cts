@@ -2,7 +2,7 @@ import { ModuleOperation, type ImportRequest, type SourceImportRequest, type Sou
 import { parse, type File } from '../deps/sucrase/src/parser';
 import {
     IdentifierRole,
-    isBlockScopedDeclaration,
+    isDeclaration,
     isFunctionScopedDeclaration,
     isTopLevelDeclaration,
 } from '../deps/sucrase/src/parser/tokenizer';
@@ -13,10 +13,25 @@ import { moduleExtension } from './utils/path';
 
 /** Per-statement window for hasImportAttributes (was 4000 — too small for minified bundles). */
 const STATEMENT_SCAN_CAP = 64 * 1024;
+const RUNTIME_EXPORT_COMPLETION_PREFIX = '__ctsModuleExportsComplete';
+export const DEFAULT_RUNTIME_EXPORT_COMPLETION_BINDING = `${RUNTIME_EXPORT_COMPLETION_PREFIX}0`;
+
+export enum SourceFeature {
+    Decorators = 1,
+    BundleImport = 2,
+}
+
+export interface JavaScriptAnalysis {
+    featureFlags: number;
+    requests: readonly SourceRequest[];
+    runtimeExports?: RuntimeExportAnalysis;
+}
 
 interface ImportScanOptions {
     includeTypeOnlyImports?: boolean;
     keepUnusedImports?: boolean;
+    jsx?: boolean;
+    runtimeExports?: boolean;
 }
 
 /**
@@ -53,113 +68,106 @@ export function extractImportRequests(
 ): SourceRequest[] {
     let file: ReturnType<typeof parse>;
     try {
-        file = parse(source, true, isTs, false);
+        file = parse(source, options.jsx ?? true, isTs, false);
     } catch (e) {
         if (strict) throw e;
         return [];
     }
 
-    return extractImportRequestsFromFile(source, file, options);
+    return analyzeImportsFromFile(source, file, options).requests;
 }
 
-export function extractImportRequestsFromFile(
+export function analyzeJavaScript(source: string, strict = false): JavaScriptAnalysis | null {
+    let file: File;
+    try {
+        file = parse(source, true, false, false);
+    } catch (error) {
+        if (strict) throw error;
+        return null;
+    }
+    return analyzeImportsFromFile(source, file, { runtimeExports: true });
+}
+
+export function analyzeImportsFromFile(
     source: string,
     file: File,
     options: ImportScanOptions = {},
-): SourceRequest[] {
+): { requests: SourceRequest[]; featureFlags: number; runtimeExports?: RuntimeExportAnalysis } {
     const tokens = file.tokens;
-    const requireShadowScopes = findRequireShadowScopes(source, tokens, file.scopes);
+    const runtime = options.runtimeExports === true && hasRuntimeExportCandidate(source);
+    const bindings = runtime || source.includes('require') || source.includes('\\u')
+        ? collectHostBindings(source, file, runtime) : undefined;
     const requests: SourceRequest[] = [];
+    let featureFlags = 0;
+    const collect = (request: SourceRequest, typeOnly = false): void => {
+        if (request.specifier === 'bun:bundle') {
+            featureFlags |= SourceFeature.BundleImport;
+            if (!options.includeTypeOnlyImports) return;
+        }
+        if (!typeOnly || options.includeTypeOnlyImports) requests.push(request);
+    };
 
     const tokenCount = tokens.length;
-    let shadowIndex = 0;
-    let shadowEnd = 0;
     for (let tokenIndex = 0; tokenIndex < tokenCount; tokenIndex++) {
         const tok = tokens[tokenIndex];
         if (!tok) continue;
-        if (tok.type === tt._import) {
+        if (tok.type === tt.at) {
+            featureFlags |= SourceFeature.Decorators;
+            continue;
+        }
+        if (tok.type === tt._import || tok.type === tt._export) {
+            const isImport = tok.type === tt._import;
             const next = tokens[tokenIndex + 1];
             if (!next) continue;
-            if (next.type === tt.parenL) {
-                if (tok.isType && !options.includeTypeOnlyImports) continue;
+            if (isImport && next.type === tt.parenL) {
                 const request = callImportRequestAt(tokens, source, tokenIndex + 1, ModuleOperation.DynamicImport, tok.start);
-                if (request !== null) requests.push(request);
+                if (request !== null) collect(request, tok.isType);
                 continue;
             }
-            if (next.type === tt.string) {
-                requests.push({
-                    specifier: decodeStringToken(source, next.start, next.end),
-                    operation: ModuleOperation.StaticImport,
-                    ...staticImportAttributes(tokens, source, tokenIndex + 2, next.end),
-                    specifierStart: next.start,
-                    specifierEnd: next.end,
-                });
-                continue;
-            }
-            // `import x = require('y')` — TS import-equals. Sucrase leaves that
-            // `require` token without IdentifierRole.Access, so the generic
-            // require branch below never sees it.
-            const eqReq = importEqualsRequireRequest(tokens, source, tokenIndex + 1);
-            if (eqReq !== null) {
-                requests.push(eqReq);
-                continue;
-            }
-            // A default binding named `type` remains a runtime import.
-            if (!options.includeTypeOnlyImports &&
-                next.type === tt.name && next.contextualKeyword === ContextualKeyword._type &&
-                next.identifierRole !== IdentifierRole.ImportDeclaration) continue;
-            const si = findFromString(tokens, tokenIndex + 1, true);
-            if (si !== -1 && (options.includeTypeOnlyImports || options.keepUnusedImports ||
-                hasRuntimeImportSpecifier(tokens, tokenIndex + 1, si))) {
-                const specToken = tokens[si];
-                if (specToken) {
-                    requests.push({
-                        specifier: decodeStringToken(source, specToken.start, specToken.end),
-                        operation: ModuleOperation.StaticImport,
-                        ...staticImportAttributes(tokens, source, si + 1, specToken.end),
-                        specifierStart: specToken.start,
-                        specifierEnd: specToken.end,
-                    });
+            const typeOnly = next.type === tt.name && next.contextualKeyword === ContextualKeyword._type &&
+                next.identifierRole !== IdentifierRole.ImportDeclaration;
+            const start = tokenIndex + (typeOnly ? 2 : 1);
+            if (isImport) {
+                const assignment = importEqualsRequireRequest(tokens, source, start);
+                if (assignment) {
+                    collect(assignment, typeOnly);
+                    continue;
                 }
             }
+            const specIndex = isImport && next.type === tt.string ? tokenIndex + 1 : findFromString(tokens, start, isImport);
+            if (specIndex === -1) continue;
+            const specToken = tokens[specIndex]!;
+            const specifier = decodeStringToken(source, specToken.start, specToken.end);
+            const erased = typeOnly || (!options.keepUnusedImports && !(isImport
+                ? hasRuntimeImportSpecifier(tokens, start, specIndex)
+                : hasRuntimeExportSpecifier(tokens, start, specIndex)));
+            if (erased && !isImport) {
+                if (specifier === 'bun:bundle') featureFlags |= SourceFeature.BundleImport;
+                continue;
+            }
+            collect({
+                specifier, operation: ModuleOperation.StaticImport,
+                ...staticImportAttributes(tokens, source, specIndex + 1, specToken.end),
+                specifierStart: specToken.start, specifierEnd: specToken.end,
+            }, erased);
             continue;
         }
-        if (tok.type === tt._export) {
-            // `export type { X } from '...'` / `export type * from '...'` — type-only, skip.
-            const next = tokens[tokenIndex + 1];
-            if (next && next.type === tt.name && next.contextualKeyword === ContextualKeyword._type) continue;
-            const si = findFromString(tokens, tokenIndex + 1);
-            if (si !== -1 && (options.keepUnusedImports || hasRuntimeExportSpecifier(tokens, tokenIndex + 1, si))) {
-                const specToken = tokens[si];
-                if (specToken) {
-                    requests.push({
-                        specifier: decodeStringToken(source, specToken.start, specToken.end),
-                        operation: ModuleOperation.StaticImport,
-                        ...staticImportAttributes(tokens, source, si + 1, specToken.end),
-                        specifierStart: specToken.start,
-                        specifierEnd: specToken.end,
-                    });
-                }
-            }
-            continue;
-        }
-        const parenIndex = tokenIndex + (tokens[tokenIndex + 1]?.type === tt.questionDot ? 2 : 1);
-        const parenToken = tokens[parenIndex];
-        if (tok.type === tt.name &&
-            tok.identifierRole === IdentifierRole.Access &&
-            isRequireToken(source, tok.start, tok.end) &&
-            parenToken && parenToken.type === tt.parenL)
-        {
-            while (shadowIndex < requireShadowScopes.length &&
-                requireShadowScopes[shadowIndex].startTokenIndex <= tokenIndex) {
-                shadowEnd = Math.max(shadowEnd, requireShadowScopes[shadowIndex++].endTokenIndex);
-            }
-            if (tokenIndex < shadowEnd) continue;
-            const request = callImportRequestAt(tokens, source, parenIndex, ModuleOperation.Require, tok.start);
-            if (request !== null) requests.push(request);
-        }
+        if (tok.type !== tt.name || tok.isType || tok.identifierRole !== IdentifierRole.Access ||
+            !isRequireToken(source, tok.start, tok.end)) continue;
+        const parenIndex = requireCallParenIndex(tokens, tokenIndex);
+        if (parenIndex < 0) continue;
+        if (tokens[parenIndex]?.type !== tt.parenL || !isRequireCall(tokens, tokenIndex, parenIndex) ||
+            isShadowed(bindings?.requireShadows, tokenIndex)) continue;
+        const request = callImportRequestAt(tokens, source, parenIndex, ModuleOperation.Require, tok.start);
+        if (request !== null) collect(request);
     }
-    return requests;
+    if (!options.runtimeExports || featureFlags !== 0) return { requests, featureFlags };
+    const runtimeExports = bindings?.openExports ? {
+        openExports: true,
+        completionBinding: bindings.completionConflict
+            ? completionBindingName([{ source, file }]) : DEFAULT_RUNTIME_EXPORT_COMPLETION_BINDING,
+    } : { openExports: false };
+    return { requests, featureFlags, runtimeExports };
 }
 
 /** Skip whitespace and // or /* *\/ comments starting at idx. */
@@ -293,104 +301,109 @@ function isWordAt(source: string, idx: number, word: string): boolean {
 type Tokens = ReturnType<typeof parse>['tokens'];
 type Scopes = ReturnType<typeof parse>['scopes'];
 
-interface TokenRange {
-    startTokenIndex: number;
-    endTokenIndex: number;
+interface HostUses {
+    readonly shadows: Scopes;
+    readonly accesses: number[];
 }
 
-function scopeAt(scopes: Scopes, tokenIndex: number, functionOnly = false): Scopes[number] | undefined {
-    // Sucrase records scopes in ascending end-token order. Find the first
-    // containing end position, then choose the narrowest scope among scopes
-    // that close at the same token. The parser's lexical scopes are nested, so
-    // no later-ending scope can be narrower than a containing earlier one.
-    let low = 0;
-    let high = scopes.length;
-    while (low < high) {
-        const middle = (low + high) >>> 1;
-        if (scopes[middle]!.endTokenIndex <= tokenIndex) low = middle + 1;
-        else high = middle;
-    }
-    for (let index = low; index < scopes.length;) {
-        const endTokenIndex = scopes[index]!.endTokenIndex;
-        let result: Scopes[number] | undefined;
-        do {
-            const scope = scopes[index]!;
-            if ((!functionOnly || scope.isFunctionScope) && scope.startTokenIndex <= tokenIndex &&
-                (!result || scope.startTokenIndex > result.startTokenIndex)) {
-                result = scope;
-            }
-            index++;
-        } while (index < scopes.length && scopes[index]!.endTokenIndex === endTokenIndex);
-        if (result) return result;
-    }
-    return undefined;
-}
-
-function bindingCoversToken(binding: ReturnType<typeof parse>['tokens'][number],
-    bindingIndex: number, useIndex: number, scopes: Scopes): boolean {
-    if (isTopLevelDeclaration(binding)) return true;
-    const functionScoped = isFunctionScopedDeclaration(binding);
-    if (!functionScoped && !isBlockScopedDeclaration(binding)) return false;
-    let scope = scopeAt(scopes, bindingIndex);
-    if (functionScoped && scope && !scope.isFunctionScope) scope = scopeAt(scopes, bindingIndex, true);
-    // If the parser did not expose the declaration's scope, keep the source
-    // open rather than breaking runtime exports through a shadowing binding.
-    if (!scope) return true;
-    return scope.startTokenIndex <= useIndex && scope.endTokenIndex > useIndex;
-}
-
-function referencesRuntimeExports(source: string, file: ReturnType<typeof parse>): boolean {
-    const { tokens, scopes } = file;
-    const declarations = new Map<string, number[]>();
-    for (let index = 0; index < tokens.length; index++) {
-        const token = tokens[index];
-        if (!token || token.type !== tt.name || token.isType ||
-            token.identifierRole === null || token.identifierRole === IdentifierRole.Access ||
-            token.identifierRole === IdentifierRole.ExportAccess || token.identifierRole === IdentifierRole.ImportAccess ||
-            token.identifierRole === IdentifierRole.ObjectShorthand) continue;
-        const name = source.slice(token.start, token.end);
-        if (name !== 'module' && name !== 'exports' && name !== 'eval') continue;
-        const indices = declarations.get(name);
-        if (indices) indices.push(index);
-        else declarations.set(name, [index]);
-    }
-    const resolvesToHost = (name: string, useIndex: number): boolean => {
-        for (const bindingIndex of declarations.get(name) ?? []) {
-            if (bindingCoversToken(tokens[bindingIndex]!, bindingIndex, useIndex, scopes)) return false;
+function collectHostBindings(source: string, { tokens, scopes }: File, runtime: boolean) {
+    const hosts = new Map<string, HostUses>();
+    const scopeStack: Scopes = [];
+    const functionScopes: Scopes = [];
+    let scopeIndex = scopes.length - 1;
+    let completionConflict = false;
+    // Scopes are appended on close, so reverse traversal visits enclosing ranges first.
+    for (let tokenIndex = tokens.length - 1; tokenIndex >= 0; tokenIndex--) {
+        const token = tokens[tokenIndex];
+        if (!token || token.type !== tt.name || token.end - token.start < 4) continue;
+        const first = source[token.start];
+        if (first !== 'r' && first !== '\\' && first !== 'e' && first !== 'm' && first !== '_') continue;
+        const raw = source.slice(token.start, token.end);
+        const name = raw.includes('\\u') ? getIdentifierName(source, token) : raw;
+        if (name === DEFAULT_RUNTIME_EXPORT_COMPLETION_BINDING) {
+            completionConflict = true;
+            continue;
         }
-        return true;
-    };
-    for (let index = 0; index < tokens.length; index++) {
-        const token = tokens[index];
-        if (!token || token.type !== tt.name || token.isType) continue;
-        const name = source.slice(token.start, token.end);
-        if (name !== 'module' && name !== 'exports' && name !== 'eval') continue;
-        if (token.identifierRole !== IdentifierRole.Access && token.identifierRole !== IdentifierRole.ExportAccess &&
-            token.identifierRole !== IdentifierRole.ObjectShorthand) continue;
-        const previous = tokens[index - 1];
-        if (name !== 'eval' && (previous?.type === tt.dot || previous?.type === tt.questionDot)) continue;
-        if (!resolvesToHost(name, index)) continue;
-        if (name !== 'eval') return true;
-        if (tokens[index + 1]?.type === tt.parenL) return true;
+        if (token.isType) continue;
+        if (name !== 'require' && (!runtime || name !== 'module' && name !== 'exports' && name !== 'eval')) continue;
+        let host = hosts.get(name);
+        if (!host) {
+            host = { shadows: [], accesses: [] };
+            hosts.set(name, host);
+        }
+        const role = token.identifierRole;
+        if (role === IdentifierRole.Access || role === IdentifierRole.ExportAccess ||
+            role === IdentifierRole.ObjectShorthand) {
+            if (name === 'require') continue;
+            const previous = tokens[tokenIndex - 1];
+            if (name === 'eval' ? isDirectEvalCall(tokens, tokenIndex) :
+                previous?.type !== tt.dot && previous?.type !== tt.questionDot) {
+                host.accesses.push(tokenIndex);
+            }
+            continue;
+        }
+        if (role !== IdentifierRole.ImportDeclaration && !isDeclaration(token)) continue;
+        while (scopeStack.length > 0 && scopeStack[scopeStack.length - 1].startTokenIndex > tokenIndex) {
+            if (scopeStack.pop()!.isFunctionScope) functionScopes.pop();
+        }
+        while (scopeIndex >= 0 && scopes[scopeIndex].endTokenIndex > tokenIndex) {
+            const scope = scopes[scopeIndex--];
+            if (scope.startTokenIndex > tokenIndex) continue;
+            scopeStack.push(scope);
+            if (scope.isFunctionScope) functionScopes.push(scope);
+        }
+        const candidates = isFunctionScopedDeclaration(token) ? functionScopes : scopeStack;
+        const scope = isTopLevelDeclaration(token) ? scopes[scopes.length - 1] : candidates[candidates.length - 1];
+        if (scope && host.shadows[host.shadows.length - 1] !== scope) host.shadows.push(scope);
+    }
+    let openExports = false;
+    for (const { shadows, accesses } of hosts.values()) {
+        shadows.sort((first, second) => second.startTokenIndex - first.startTokenIndex);
+        for (let index = accesses.length - 1; !openExports && index >= 0; index--) {
+            openExports = !isShadowed(shadows, accesses[index]!);
+        }
+    }
+    return { requireShadows: hosts.get('require')?.shadows, openExports, completionConflict };
+}
+
+function isShadowed(shadows: Scopes | undefined, tokenIndex: number): boolean {
+    if (!shadows) return false;
+    while (shadows.length > 0) {
+        const scope = shadows[shadows.length - 1]!;
+        if (scope.startTokenIndex > tokenIndex) return false;
+        if (scope.endTokenIndex > tokenIndex) return true;
+        shadows.pop();
     }
     return false;
+}
+
+function isDirectEvalCall(tokens: Tokens, tokenIndex: number): boolean {
+    let left = tokenIndex;
+    let right = tokenIndex;
+    while (tokens[left - 1]?.type === tt.parenL && tokens[left - 1]?.contextId === null &&
+        tokens[right + 1]?.type === tt.parenR && tokens[right + 1]?.contextId === null) {
+        left--;
+        right++;
+    }
+    return tokens[left - 1]?.type !== tt._new && tokens[right + 1]?.type === tt.parenL;
 }
 
 function completionBindingName(
     sources: readonly { source: string; file: ReturnType<typeof parse> }[],
 ): string {
-    const prefix = '__ctsModuleExportsComplete';
     const used = new Set<string>();
     for (const { source, file } of sources) {
+        if (!source.includes(RUNTIME_EXPORT_COMPLETION_PREFIX) && !source.includes('\\u')) continue;
         for (const token of file.tokens) {
-            if (token.type !== tt.name ||
-                (!source.startsWith(prefix, token.start) && source.charCodeAt(token.start) !== 0x5c)) continue;
-            const name = getIdentifierName(source, token);
-            if (name.startsWith(prefix)) used.add(name);
+            if (token.type !== tt.name || token.end - token.start < DEFAULT_RUNTIME_EXPORT_COMPLETION_BINDING.length) continue;
+            const rawName = source.slice(token.start, token.end);
+            if (!rawName.startsWith(RUNTIME_EXPORT_COMPLETION_PREFIX) && !rawName.includes('\\u')) continue;
+            const name = rawName.includes('\\u') ? getIdentifierName(source, token) : rawName;
+            if (name.startsWith(RUNTIME_EXPORT_COMPLETION_PREFIX)) used.add(name);
         }
     }
     for (let index = 0; ; index++) {
-        const name = `${prefix}${index}`;
+        const name = `${RUNTIME_EXPORT_COMPLETION_PREFIX}${index}`;
         if (!used.has(name)) return name;
     }
 }
@@ -400,15 +413,22 @@ export interface RuntimeExportAnalysis {
     readonly completionBinding?: string;
 }
 
+export function hasRuntimeExportCandidate(source: string): boolean {
+    return source.includes('module') || source.includes('exports') || source.includes('eval') || source.includes('\\u');
+}
+
 /** Analyze runtime CommonJS exports and choose a collision-free completion binding. */
 export function analyzeRuntimeExports(source: string, ...additionalSources: readonly string[]): RuntimeExportAnalysis {
+    if (!hasRuntimeExportCandidate(source) && additionalSources.every(value => !hasRuntimeExportCandidate(value))) {
+        return { openExports: false };
+    }
     let file: ReturnType<typeof parse> | undefined;
     try {
         file = parse(source, true, false, false);
     } catch {
         file = undefined;
     }
-    const openExports = file === undefined || referencesRuntimeExports(source, file);
+    const openExports = file === undefined || collectHostBindings(source, file, true).openExports;
     if (!openExports) return { openExports: false };
 
     const parsed = new Map<string, ReturnType<typeof parse>>();
@@ -436,42 +456,7 @@ export function mayCreateRuntimeExports(source: string): boolean {
     } catch {
         return true;
     }
-    return referencesRuntimeExports(source, file);
-}
-
-function findRequireShadowScopes(source: string, tokens: Tokens, scopes: Scopes): TokenRange[] {
-    const ranges = new Set<TokenRange>();
-    const scopeStack: Scopes = [];
-    const functionScopes: Scopes = [];
-    let scopeIndex = scopes.length - 1;
-    // Scopes are appended on close, so reverse traversal visits enclosing ranges first.
-    for (let tokenIndex = tokens.length - 1; tokenIndex >= 0; tokenIndex--) {
-        const token = tokens[tokenIndex];
-        if (!token || token.type !== tt.name || token.isType ||
-            !isRequireToken(source, token.start, token.end)) {
-            continue;
-        }
-        if (isTopLevelDeclaration(token)) {
-            return [{ startTokenIndex: 0, endTokenIndex: tokens.length }];
-        }
-        const functionScoped = isFunctionScopedDeclaration(token);
-        if (!functionScoped && !isBlockScopedDeclaration(token)) continue;
-
-        while (scopeStack.length > 0 &&
-            scopeStack[scopeStack.length - 1].startTokenIndex > tokenIndex) {
-            if (scopeStack.pop()!.isFunctionScope) functionScopes.pop();
-        }
-        while (scopeIndex >= 0 && scopes[scopeIndex].endTokenIndex > tokenIndex) {
-            const scope = scopes[scopeIndex--];
-            if (scope.startTokenIndex > tokenIndex) continue;
-            scopeStack.push(scope);
-            if (scope.isFunctionScope) functionScopes.push(scope);
-        }
-        const candidates = functionScoped ? functionScopes : scopeStack;
-        const scope = candidates[candidates.length - 1];
-        if (scope) ranges.add(scope);
-    }
-    return [...ranges].sort((first, second) => first.startTokenIndex - second.startTokenIndex);
+    return collectHostBindings(source, file, true).openExports;
 }
 
 export function decodeStringToken(source: string, start: number, end: number): string {
@@ -646,25 +631,95 @@ function hasRuntimeExportSpecifier(tokens: Tokens, start: number, fromStringInde
     return !sawExportAccess;
 }
 
-/**
- * `import(`./a.js`)` — index of the template token, or -1.
- * Requires ` template ` then ) or , so a substitution (${ after the template)
- * is excluded.
- */
-function staticTemplateSpec(tokens: Tokens, start: number): number {
-    if (tokens[start]?.type !== tt.backQuote) return -1;
-    const spec = tokens[start + 1];
-    if (!spec || spec.type !== tt.template) return -1;
-    if (tokens[start + 2]?.type !== tt.backQuote) return -1;
-    const after = tokens[start + 3];
-    if (!after || (after.type !== tt.parenR && after.type !== tt.comma)) return -1;
-    return start + 1;
+function staticCallSpecifier(tokens: Tokens, start: number, end: number):
+    { readonly startIndex: number; readonly endIndex: number } | undefined {
+    let literal: { readonly startIndex: number; readonly endIndex: number; readonly runtime: boolean } | undefined;
+    for (let index = start; index < end; index++) {
+        const token = tokens[index]!;
+        if (token.type === tt.string) {
+            if (!literal || !token.isType && !literal.runtime) {
+                literal = { startIndex: index, endIndex: index, runtime: !token.isType };
+            } else if (!token.isType && literal.runtime) return undefined;
+        } else if (token.type === tt.backQuote) {
+            if (tokens[index + 1]?.type !== tt.template || tokens[index + 2]?.type !== tt.backQuote) {
+                return undefined;
+            }
+            if (!literal || !token.isType && !literal.runtime) {
+                literal = { startIndex: index, endIndex: index + 2, runtime: !token.isType };
+            } else if (!token.isType && literal.runtime) return undefined;
+            index += 2;
+        } else if (!token.isType && token.type !== tt.bang && token.type !== tt.nonNullAssertion) {
+            return undefined;
+        }
+    }
+    if (!literal) return undefined;
+    return { startIndex: literal.startIndex, endIndex: literal.endIndex };
+}
+
+function matchingDelimiterIndex(tokens: Tokens, openIndex: number): number | undefined {
+    const firstType = tokens[openIndex]?.type;
+    const firstClose = firstType === tt.parenL ? tt.parenR
+        : firstType === tt.braceL ? tt.braceR
+        : firstType === tt.bracketL ? tt.bracketR
+        : firstType === tt.dollarBraceL ? tt.braceR : undefined;
+    if (firstClose === undefined) return undefined;
+
+    const stack = [firstClose];
+    for (let index = openIndex + 1; index < tokens.length; index++) {
+        const type = tokens[index]?.type;
+        if (type === tt.parenL) stack.push(tt.parenR);
+        else if (type === tt.braceL || type === tt.dollarBraceL) stack.push(tt.braceR);
+        else if (type === tt.bracketL) stack.push(tt.bracketR);
+        else if (type === stack[stack.length - 1]) {
+            stack.pop();
+            if (stack.length === 0) return index;
+        }
+    }
+    return undefined;
+}
+
+function requireCallParenIndex(tokens: Tokens, tokenIndex: number): number {
+    for (let index = tokenIndex + 1; index < tokens.length; index++) {
+        const token = tokens[index]!;
+        if (token.type === tt.questionDot && token.subscriptStartIndex !== null) {
+            let callIndex = index + 1;
+            while (tokens[callIndex]?.isType) callIndex++;
+            return tokens[callIndex]?.type === tt.parenL ? callIndex : -1;
+        }
+        if (token.type === tt.parenL) return token.subscriptStartIndex !== null ? index : -1;
+        if (token.type !== tt.parenR && token.type !== tt.questionDot && !token.isType) return -1;
+    }
+    return -1;
+}
+
+function optionalCallTokenIndex(tokens: Tokens, tokenIndex: number, callParenIndex: number): number {
+    let index = callParenIndex - 1;
+    while (index > tokenIndex && tokens[index]?.isType) index--;
+    return tokens[index]?.type === tt.questionDot && tokens[index]?.subscriptStartIndex !== undefined ? index : -1;
+}
+
+function isRequireCall(tokens: Tokens, tokenIndex: number, parenIndex: number): boolean {
+    let calleeEnd = parenIndex;
+    const optionalIndex = optionalCallTokenIndex(tokens, tokenIndex, parenIndex);
+    const optionalCall = optionalIndex >= 0;
+    const callStart = optionalCall
+        ? tokens[optionalIndex]?.subscriptStartIndex
+        : tokens[parenIndex]?.subscriptStartIndex;
+    if (callStart === null || callStart === undefined) return false;
+    if (optionalCall) calleeEnd = optionalIndex;
+    if (tokenIndex < callStart || tokenIndex >= calleeEnd) return false;
+    for (let index = callStart; index < calleeEnd; index++) {
+        const token = tokens[index]!;
+        if (index === tokenIndex || token.isType || token.type === tt.parenL || token.type === tt.parenR) continue;
+        return false;
+    }
+    return true;
 }
 
 /**
  * Request for a call whose `(` is at `parenIndex`, or null when not static.
- * Accepts a string literal or a no-substitution template, then `)` or `,`
- * (a second argument is import()'s attributes bag / a require() shim's).
+ * Accepts a literal wrapped in parentheses or erased TypeScript syntax; other
+ * expressions remain unknown. A second argument may carry import attributes.
  */
 function callImportRequestAt(
     tokens: Tokens,
@@ -674,12 +729,33 @@ function callImportRequestAt(
     callStart?: number,
 ): SourceRequest | null {
     if (tokens[parenIndex]?.type !== tt.parenL) return null;
-    const specToken = tokens[parenIndex + 1];
-    const afterSpec = tokens[parenIndex + 2];
-    if (specToken && specToken.type === tt.string &&
-        afterSpec && (afterSpec.type === tt.parenR || afterSpec.type === tt.comma)) {
+    const callEndIndex = matchingDelimiterIndex(tokens, parenIndex);
+    if (callEndIndex === undefined) return null;
+    let argumentEndIndex = callEndIndex;
+    let index = parenIndex + 1;
+    while (index < callEndIndex) {
+        const token = tokens[index]!;
+        if (token.type === tt.comma) {
+            argumentEndIndex = index;
+            break;
+        }
+        const closeIndex = matchingDelimiterIndex(tokens, index);
+        index = closeIndex === undefined ? index + 1 : closeIndex + 1;
+    }
+
+    let specIndex = parenIndex + 1;
+    let expressionEndIndex = argumentEndIndex;
+    while (tokens[specIndex]?.type === tt.parenL) {
+        const closeIndex = matchingDelimiterIndex(tokens, specIndex);
+        if (closeIndex !== expressionEndIndex - 1) break;
+        specIndex++;
+        expressionEndIndex = closeIndex;
+    }
+    const literal = staticCallSpecifier(tokens, specIndex, expressionEndIndex);
+    if (literal && tokens[literal.startIndex]?.type === tt.string) {
+        const specToken = tokens[literal.startIndex]!;
         const requestAttributes = operation === ModuleOperation.DynamicImport
-            ? dynamicImportAttributes(tokens, source, parenIndex + 2)
+            ? dynamicImportAttributes(tokens, source, argumentEndIndex)
             : { attributes: {}, attributesKnown: true };
         return {
             specifier: decodeStringToken(source, specToken.start, specToken.end),
@@ -689,11 +765,7 @@ function callImportRequestAt(
             specifierEnd: specToken.end,
         };
     }
-    // import(`./a.js`): no-substitution template is as static as a string.
-    // Tokens are ` template ` — a substitution puts ${ after the template, so
-    // requiring backQuote here excludes dynamic ones.
-    const spec = staticTemplateSpec(tokens, parenIndex + 1);
-    if (spec === -1) {
+    if (!literal) {
         const expression = tokens[parenIndex + 1];
         const end = matchingCallEnd(tokens, parenIndex);
         if (!expression) return null;
@@ -708,14 +780,16 @@ function callImportRequestAt(
         };
     }
     const requestAttributes = operation === ModuleOperation.DynamicImport
-        ? dynamicImportAttributes(tokens, source, spec + 2)
+        ? dynamicImportAttributes(tokens, source, argumentEndIndex)
         : { attributes: {}, attributesKnown: true };
+    const first = tokens[literal.startIndex]!;
+    const last = tokens[literal.endIndex]!;
     return {
-        specifier: decodeStringToken(source, tokens[spec - 1]!.start, tokens[spec + 1]!.end),
+        specifier: decodeStringToken(source, first.start, last.end),
         operation,
         ...requestAttributes,
-        specifierStart: tokens[spec - 1]!.start,
-        specifierEnd: tokens[spec + 1]!.end,
+        specifierStart: first.start,
+        specifierEnd: last.end,
     };
 }
 
@@ -852,8 +926,6 @@ function findFromString(
 ): number {
     let index = start;
     if (isImport) {
-        if (tokens[index]?.contextualKeyword === ContextualKeyword._type &&
-            tokens[index]?.identifierRole !== IdentifierRole.ImportDeclaration) index++;
         if (tokens[index]?.contextualKeyword === ContextualKeyword._module &&
             tokens[index]?.identifierRole !== IdentifierRole.ImportDeclaration) index++;
         if (tokens[index]?.identifierRole === IdentifierRole.ImportDeclaration) {

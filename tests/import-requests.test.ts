@@ -1,5 +1,6 @@
 import { deepStrictEqual, strictEqual, throws } from 'node:assert';
 import { ImportScanner } from '../src/import-scanner.ts';
+import { tryLoadOxc } from '../src/oxc.ts';
 import { extractImportRequests, extractImports } from '../src/scan.ts';
 import { ModuleOperation } from '../src/types.ts';
 
@@ -57,6 +58,59 @@ Deno.test('import request spans retain raw literals with cooked specifiers', () 
         "'./braced.js'",
         "'./escaped-head.js'",
     ]);
+});
+
+Deno.test('dynamic imports and require calls unwrap literal and callee parentheses', () => {
+    const source = [
+        'import((("./nested-dynamic.js")), { with: { type: "json" } });',
+        'import(("./unknown-dynamic.js" + suffix));',
+        'import(("./as-import.js" as string));',
+        'import((<string>"./asserted-import.js"));',
+        "(require)((`./nested-require.js`));",
+        'require<string>(("./typed-require.js"));',
+        'require(("./satisfies-require.js" satisfies string));',
+        'require(("./nonnull-require.js"!));',
+        '(require)?.(("./optional-require.js"));',
+        'require(prefix);',
+        'if (require) ("./conditional.js");',
+        'foo?.(require)("./optional-member.js");',
+        'new (require)("./constructed.js");',
+        '(0, require)("./sequence.js");',
+    ].join('\n');
+    const requests = extractImportRequests(source, true, true, { jsx: false });
+    deepStrictEqual(requests.map(({ specifier, operation, attributesKnown, attributes }) => [
+        specifier, operation, attributesKnown, { ...attributes },
+    ]), [
+        ['./nested-dynamic.js', ModuleOperation.DynamicImport, true, { type: 'json' }],
+        [null, ModuleOperation.DynamicImport, true, {}],
+        ['./as-import.js', ModuleOperation.DynamicImport, true, {}],
+        ['./asserted-import.js', ModuleOperation.DynamicImport, true, {}],
+        ['./nested-require.js', ModuleOperation.Require, true, {}],
+        ['./typed-require.js', ModuleOperation.Require, true, {}],
+        ['./satisfies-require.js', ModuleOperation.Require, true, {}],
+        ['./nonnull-require.js', ModuleOperation.Require, true, {}],
+        ['./optional-require.js', ModuleOperation.Require, true, {}],
+        [null, ModuleOperation.Require, true, {}],
+    ]);
+    deepStrictEqual(requests.map(({ specifierStart, specifierEnd }) =>
+        source.slice(specifierStart, specifierEnd)), [
+        '"./nested-dynamic.js"',
+        'import(("./unknown-dynamic.js" + suffix))',
+        '"./as-import.js"',
+        '"./asserted-import.js"',
+        '`./nested-require.js`',
+        '"./typed-require.js"',
+        '"./satisfies-require.js"',
+        '"./nonnull-require.js"',
+        '"./optional-require.js"',
+        'require(prefix)',
+    ]);
+    const analyzed = new ImportScanner(tryLoadOxc()).scanRequests(source, 'subject.ts', 'ts', true);
+    deepStrictEqual(analyzed.map(({ specifier, operation, runtimeUnknown, specifierStart, specifierEnd }) => [
+        specifier, operation, runtimeUnknown, specifierStart, specifierEnd,
+    ]), requests.map(({ specifier, operation, runtimeUnknown, specifierStart, specifierEnd }) => [
+        specifier, operation, runtimeUnknown, specifierStart, specifierEnd,
+    ]));
 });
 
 Deno.test('import requests stop at static clause boundaries with ASI and repeated edges', () => {
@@ -171,6 +225,41 @@ Deno.test('import requests omit type-only calls and retain unknown runtime reque
         deepStrictEqual(scanner.scanRequestsBytes(bytes, filename, lang, true).map(request => request.specifier),
             expected, `${filename} (${lang}): byte source`);
     }
+});
+
+Deno.test('fallback scanner distinguishes TypeScript assertions from JSX and honors language overrides', () => {
+    const scanner = new ImportScanner(null);
+    const assertion = "import type { Element } from './type.ts'; const id = (<Element> child).id; import './dep.ts';";
+    const view = "const view = <span>{import('./dep.ts')}</span>;";
+    for (const [filename, lang, source] of [
+        ['subject.ts', undefined, assertion], ['subject.MTS', undefined, assertion],
+        ['subject.cts', undefined, assertion], ['subject.tsx', 'ts', assertion],
+        ['subject.js', undefined, view],
+        ['subject.tsx', undefined, view], ['subject.ts', '.TSX', view], ['subject.jsx', undefined, view],
+    ] as const) {
+        const bytes = engine.encodeString(source);
+        const requests = scanner.analyzeRequestsBytes(bytes, filename, lang, true).requests;
+        deepStrictEqual(requests.map(request => request.specifier), ['./dep.ts']);
+        deepStrictEqual(requests, scanner.scanRequests(source, filename, lang, true));
+        strictEqual(source.slice(requests[0]!.specifierStart, requests[0]!.specifierEnd), "'./dep.ts'");
+    }
+});
+
+Deno.test('precache scanner fast path skips dependency parse only without candidates', () => {
+    const scanner = new ImportScanner(null);
+    const analyze = (source: string, defer = true) =>
+        scanner.analyzeRequestsBytes(engine.encodeString(source), 'subject.js', 'js', true, defer);
+    const analysis = analyze('export const answer = 42;');
+    deepStrictEqual(analysis.requests, []);
+    strictEqual(analysis.featureFlags, 0);
+    strictEqual(analysis.runtimeExports?.openExports, false);
+    strictEqual(analyze('module.exports = 42;').runtimeExports, undefined);
+    const importsOnly = analyze("import './dep.js'; export const answer = 42;", false);
+    deepStrictEqual(importsOnly.requests.map(request => request.specifier), ['./dep.js']);
+    strictEqual(importsOnly.runtimeExports?.openExports, false);
+    strictEqual(analyze("req\\u0075ire('./dep.js');").requests[0]?.specifier, './dep.js');
+    throws(() => analyze('const = ;', false));
+    throws(() => analyze('import {'));
 });
 
 Deno.test('import requests preserve non-strict and strict parse error behavior', () => {

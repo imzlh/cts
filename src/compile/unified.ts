@@ -4,7 +4,6 @@ import type { ModuleEvaluationResult } from '../model/module';
 import {
     ModuleOperation,
     type ImportRequest,
-    type SourceRequest,
 } from '../types';
 import {
     PayloadKind,
@@ -15,23 +14,23 @@ import type {
     SourceLocation,
     SourceLoader,
     SourceSnapshot,
-    TransformInput,
     ModuleHostOptions,
     ModuleRequire,
 } from '../load/providers';
 import { SourceCacheMode } from '../load/providers';
 import { sourceLocationUrl } from '../load/location';
-import { createModuleHosts, moduleCompletionBindingName, type ModuleHosts } from './hosts';
+import { createModuleHosts, type ModuleHosts } from './hosts';
 import { prepareWasmPayload } from './wasm-payload';
 import { Transformer } from '../source/transform';
 import type { SourceMapInput } from '../source/source-map';
 import type { ArtifactCache, CompiledArtifact } from '../source/artifact';
 import { ImportScanner, type SourceAnalysisHint } from '../import-scanner';
-import { analyzeRuntimeExports } from '../scan';
+import { analyzeRuntimeExports, DEFAULT_RUNTIME_EXPORT_COMPLETION_BINDING } from '../scan';
 import { tryLoadOxc } from '../oxc';
 
 const engine = import.meta.use('engine');
 const crypto = import.meta.use('crypto');
+const algorithm = import.meta.use('algorithm');
 const parseJson = JSON.parse;
 const stringifyJson = JSON.stringify;
 
@@ -107,6 +106,15 @@ type BuildStep =
     };
 
 type BuildResponse = SourceSnapshot | SourceLocation;
+
+interface StageChildStep {
+    readonly stageChild: SourceLocation;
+}
+
+interface StageFrame {
+    readonly steps: Generator<BuildStep | StageChildStep, ModuleRecord, BuildResponse | ModuleRecord | undefined>;
+    response: BuildResponse | ModuleRecord | undefined;
+}
 
 interface PreparedSource {
     readonly source: string | Uint8Array;
@@ -418,13 +426,14 @@ export class UnifiedCompiler {
         fallback?: ArtifactFallbackContext,
     ): Promise<ReadonlyMap<string, PrefetchedModule>> {
         const prepared = fallback?.prepared ?? new Map<string, PrefetchedModule>();
-        const queued = new Set<string>();
-        const queue = [root];
-        queued.add(root.specPath);
+        const queued = new Set([root.specPath]);
+        const queue: Array<SourceLocation | undefined> = [root];
 
-        while (queue.length > 0) {
+        for (let head = 0; head < queue.length; head++) {
             this.assertActive();
-            const location = queue.shift()!;
+            const location = queue[head];
+            queue[head] = undefined;
+            if (!location) continue;
             if (this.options.graph.get(location.specPath)) continue;
 
             if (fallback) fallback.currentLocation = location.specPath;
@@ -529,6 +538,30 @@ export class UnifiedCompiler {
     }
 
     private *stage(location: SourceLocation, context: BuildContext): Generator<BuildStep, ModuleRecord, BuildResponse> {
+        const frames: StageFrame[] = [{ steps: this.stageModule(location, context), response: undefined }];
+        for (;;) {
+            const frame = frames[frames.length - 1]!;
+            const state = frame.steps.next(frame.response);
+            frame.response = undefined;
+            if (state.done === true) {
+                frames.pop();
+                if (frames.length === 0) return state.value;
+                frames[frames.length - 1]!.response = state.value;
+                continue;
+            }
+            const step = state.value;
+            if ('stageChild' in step) {
+                frames.push({ steps: this.stageModule(step.stageChild, context), response: undefined });
+                continue;
+            }
+            frame.response = yield step;
+        }
+    }
+
+    private *stageModule(
+        location: SourceLocation,
+        context: BuildContext,
+    ): Generator<BuildStep | StageChildStep, ModuleRecord, BuildResponse | ModuleRecord | undefined> {
         const staged = context.records.get(location.specPath);
         if (staged) return staged;
 
@@ -570,10 +603,9 @@ export class UnifiedCompiler {
             this.options.artifactCache?.invalidate(cacheKey!);
             throw new ArtifactRestoreError(`Cannot restore '${location.specPath}'`, { cause: error });
         }
-        let nativeIndices: Map<number, number>;
         try {
             if (artifact) this.validateArtifactRequestMetadata(requests);
-            nativeIndices = this.validateNativeRequests(record, requests);
+            this.validateNativeRequests(record, requests);
         } catch (error) {
             if (!artifact) throw error;
             this.options.artifactCache?.invalidate(cacheKey!);
@@ -623,6 +655,7 @@ export class UnifiedCompiler {
         context.locations.set(record.id, frozenLocation);
         context.transaction.initializeMeta(record, meta => this.options.initializeMeta(frozenLocation, meta, hosts.module.require));
 
+        let nativeIndex = 0;
         for (let ordinal = 0; ordinal < requests.length; ordinal++) {
             const request = requests[ordinal]!;
             const moduleRequest = this.moduleRequest(request, ordinal);
@@ -649,8 +682,8 @@ export class UnifiedCompiler {
                     `Request '${request.specifier}' was not resolved during prefetch`,
                 );
             }
-            const child = yield* this.stage(childLocation, context);
-            context.transaction.connect(record, moduleRequest, child, nativeIndices.get(ordinal)!);
+            const child = (yield { stageChild: childLocation }) as ModuleRecord;
+            context.transaction.connect(record, moduleRequest, child, nativeIndex++);
         }
         return record;
     }
@@ -761,11 +794,9 @@ export class UnifiedCompiler {
         });
     }
 
-    private validateNativeRequests(record: ModuleRecord, requests: readonly ImportRequest[]): Map<number, number> {
-        const indices = new Map<number, number>();
+    private validateNativeRequests(record: ModuleRecord, requests: readonly ImportRequest[]): void {
         let nativeIndex = 0;
-        for (let ordinal = 0; ordinal < requests.length; ordinal++) {
-            const request = requests[ordinal]!;
+        for (const request of requests) {
             if (request.operation !== ModuleOperation.StaticImport) continue;
             const native = record.nativeRequests[nativeIndex];
             const attributes = request.attributes ?? {};
@@ -778,7 +809,7 @@ export class UnifiedCompiler {
                     `Static request '${request.specifier}' does not match dependency ${nativeIndex} in ${record.id}`,
                 );
             }
-            indices.set(ordinal, nativeIndex++);
+            nativeIndex++;
         }
         if (nativeIndex !== record.nativeRequests.length) {
             throw new UnifiedCompilerError(
@@ -786,11 +817,10 @@ export class UnifiedCompiler {
                 `Missing dependency ${nativeIndex} in ${record.id}`,
             );
         }
-        return indices;
     }
 
     private scanRequests(location: SourceLocation, prepared: PreparedSource): readonly ImportRequest[] {
-        if (prepared.requests !== undefined) return [...prepared.requests];
+        if (prepared.requests !== undefined) return prepared.requests;
         const filename = location.localPath ?? location.specPath;
         return typeof prepared.source === 'string'
             ? this.importScanner.scanRequests(prepared.source, filename, 'js', true)
@@ -799,8 +829,8 @@ export class UnifiedCompiler {
 
     private prepareSource(location: SourceLocation, snapshot: SourceSnapshot, analysis?: SourceAnalysisHint): PreparedSource {
         this.transformer.takeSourceMap(location.specPath);
-        const input: TransformInput = { source: sourceInput(snapshot.source) };
-        const transformed = this.options.loader.transform(input, location);
+        const rawInput = sourceInput(snapshot.source);
+        const transformed = this.options.loader.transform({ source: rawInput }, location);
         const filename = location.localPath ?? location.specPath;
         const lang = snapshot.descriptor.lang ?? location.lang;
         if (transformed.sourceMap !== undefined && location.payloadKind !== PayloadKind.JavaScript) {
@@ -809,50 +839,33 @@ export class UnifiedCompiler {
 
         switch (location.payloadKind) {
             case PayloadKind.JavaScript: {
-                const rawInput = sourceInput(snapshot.source);
                 const sourceAnalysis = analysis?.featureFlags === 0 && analysis.lang === lang &&
                     analysis.sourceDigest === snapshot.descriptor.sourceDigest &&
                     crypto.hexEncode(crypto.sha256(typeof transformed.source === 'string'
                         ? engine.encodeString(transformed.source) : transformed.source)) === analysis.sourceDigest
                     ? analysis : undefined;
-                let code: string | Uint8Array;
-                let sourceMap: SourceMapInput | undefined;
-                let capturedRequests: readonly ImportRequest[] | undefined;
-                let originalRequests: readonly SourceRequest[] | undefined;
-                if (typeof transformed.source === 'string') {
-                    const captured = this.transformer.transformCapture(
+                const capture = typeof transformed.source === 'string'
+                    ? this.transformer.transformCapture(
                         transformed.source, filename, lang, location.specPath, transformed.sourceMap, sourceAnalysis,
-                    );
-                    code = captured.code;
-                    sourceMap = captured.sourceMap;
-                    capturedRequests = captured.requests;
-                    originalRequests = captured.originalRequests;
-                } else {
-                    const captured = this.transformer.transformCaptureBytes(
+                    )
+                    : this.transformer.transformCaptureBytes(
                         transformed.source, filename, lang, location.specPath, transformed.sourceMap, sourceAnalysis,
-                    );
-                    if (captured === null) {
-                        code = this.transformer.transformBytes(
-                            transformed.source, filename, lang, location.specPath, transformed.sourceMap,
-                        );
-                    } else {
-                        code = captured.code;
-                        sourceMap = captured.sourceMap;
-                        capturedRequests = captured.requests;
-                        originalRequests = captured.originalRequests;
-                    }
-                }
+                    ) ?? { code: this.transformer.transformBytes(
+                        transformed.source, filename, lang, location.specPath, transformed.sourceMap,
+                    ) };
+                let { code } = capture;
                 const fallbackMap = this.transformer.takeSourceMap(location.specPath);
-                sourceMap ??= fallbackMap;
                 const sourceUnchanged = sameSource(rawInput, transformed.source);
                 const codeUnchanged = sameSource(code, transformed.source);
-                let generated: readonly ImportRequest[];
-                if (capturedRequests !== undefined && codeUnchanged) {
-                    generated = capturedRequests;
-                } else if (typeof code === 'string') {
-                    generated = this.importScanner.scanRequests(code, filename, 'js', true);
-                } else {
-                    generated = this.importScanner.scanRequestsBytes(code, filename, 'js', true);
+                const unchanged = sourceUnchanged && codeUnchanged;
+                let generated = codeUnchanged ? capture.requests : undefined;
+                let runtimeExports = capture.runtimeExports;
+                if (!generated) {
+                    const scanned = typeof code === 'string'
+                        ? this.importScanner.analyzeRequests(code, filename, 'js', true, true)
+                        : this.importScanner.analyzeRequestsBytes(code, filename, 'js', true, true);
+                    generated = scanned.requests;
+                    runtimeExports = scanned.runtimeExports;
                 }
                 const requests = !sourceUnchanged
                     ? generated.map(request => Object.freeze({ ...request, sourceOccurrence: null }))
@@ -860,21 +873,21 @@ export class UnifiedCompiler {
                     ? generated.map((request, sourceOccurrence) => Object.freeze({ ...request, sourceOccurrence }))
                     : this.withSourceOccurrences(
                         typeof rawInput === 'string'
-                            ? this.importScanner.scanRequests(rawInput, filename, lang, true, originalRequests)
-                            : this.importScanner.scanRequestsBytes(rawInput, filename, lang, true, originalRequests),
+                            ? this.importScanner.scanRequests(rawInput, filename, lang, true, capture.originalRequests)
+                            : this.importScanner.scanRequestsBytes(rawInput, filename, lang, true, capture.originalRequests),
                         generated,
                     );
-                const codeText = typeof code === 'string' ? code : engine.decodeString(code);
-                const originalText = sourceUnchanged && codeUnchanged
-                    ? undefined
-                    : typeof rawInput === 'string' ? rawInput : engine.decodeString(rawInput);
-                const { openExports, completionBinding } = originalText === undefined
-                    ? analyzeRuntimeExports(codeText)
-                    : analyzeRuntimeExports(codeText, originalText);
+                if (!runtimeExports || (!unchanged && runtimeExports.openExports)) {
+                    const codeText = typeof code === 'string' ? code : engine.decodeString(code);
+                    runtimeExports = unchanged ? analyzeRuntimeExports(codeText)
+                        : analyzeRuntimeExports(codeText, typeof rawInput === 'string' ? rawInput : engine.decodeString(rawInput));
+                }
+                const { openExports, completionBinding } = runtimeExports;
                 if (completionBinding !== undefined) {
-                    const suffix = engine.encodeString(`\n${completionBinding}();\n`);
-                    if (typeof code === 'string') code += `\n${completionBinding}();\n`;
+                    const completion = `\n${completionBinding}();\n`;
+                    if (typeof code === 'string') code += completion;
                     else {
+                        const suffix = engine.encodeString(completion);
                         const output = new Uint8Array(code.byteLength + suffix.byteLength);
                         output.set(code);
                         output.set(suffix, code.byteLength);
@@ -883,7 +896,7 @@ export class UnifiedCompiler {
                 }
                 return {
                     source: code,
-                    sourceMap,
+                    sourceMap: capture.sourceMap ?? fallbackMap,
                     requests,
                     openExports,
                     completionBinding,
@@ -896,7 +909,7 @@ export class UnifiedCompiler {
                 const json = text.charCodeAt(0) === 0xfeff ? text.slice(1) : text;
                 parseJson(json);
                 const code = `export default (module.exports = __cts_parse_json(${stringifyJson(json)}));`;
-                const completionBinding = moduleCompletionBindingName(code);
+                const completionBinding = DEFAULT_RUNTIME_EXPORT_COMPLETION_BINDING;
                 return {
                     source: `${code}\n${completionBinding}();\n`,
                     openExports: true,
@@ -993,12 +1006,6 @@ function sourceInput(source: string | Uint8Array | ArrayBuffer): string | Uint8A
 }
 
 function sameSource(left: string | Uint8Array, right: string | Uint8Array): boolean {
-    if (left === right) return true;
-    if (typeof left !== typeof right) return false;
-    if (typeof left === 'string' || typeof right === 'string') return left === right;
-    if (left.byteLength !== right.byteLength) return false;
-    for (let index = 0; index < left.byteLength; index++) {
-        if (left[index] !== right[index]) return false;
-    }
-    return true;
+    return left === right || (typeof left !== 'string' && typeof right !== 'string' &&
+        left.byteLength === right.byteLength && algorithm.bytesCompare(left, right) === 0);
 }

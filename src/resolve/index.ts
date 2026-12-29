@@ -33,6 +33,17 @@ export interface RequestProfile {
     readonly policyVersion: number;
 }
 
+interface ResolutionRequest {
+    readonly spec: string;
+    readonly parent: string;
+    readonly attr?: Record<string, unknown>;
+    readonly sourceParentPath?: string;
+    readonly nodeResolverEpoch: number;
+    readonly profile: RequestProfile;
+    readonly sourceKey: string;
+    readonly requestKey: string;
+}
+
 // Protocol prefix without a regex: '' for relative/absolute paths, 'http' for
 // 'http://...', etc.
 function protoOf(s: string): string {
@@ -199,8 +210,6 @@ export class ModuleResolver {
     private readonly resolveCache = new LRU<string, ModuleInfo>(4096);
     /** Runtime module-resolution failures, matching the loader's failed-import cache. */
     private readonly resolutionMissCache = new LRU<string, Error>(4096);
-    /** Request-aware source cache for execution in the current runtime. */
-    private readonly sourceInfoCache = new LRU<string, ModuleInfo>(4096);
     private readonly pendingResolutions = new Map<string, Promise<ModuleInfo>>();
     /** Changes whenever the externally supplied Node resolver changes. */
     private nodeResolverEpoch = 0;
@@ -384,6 +393,32 @@ export class ModuleResolver {
         return normalized === canonicalizePath(resolvePath(effective)) ? undefined : normalized;
     }
 
+    private resolutionRequest(
+        spec: string,
+        parent: string,
+        attr?: Record<string, unknown>,
+        sourceParentPath?: string,
+    ): ResolutionRequest {
+        const localParent = this.sourceParentPath(parent, sourceParentPath);
+        const normalizedParent = this.normalizeParentRef(parent);
+        const nodeResolverEpoch = this.nodeResolverEpoch;
+        const profile = this.profileForRequest(attr);
+        const base = '1\0' + requestOperation(attr) + '\0' + spec + '\0' + normalizedParent + '\0' +
+            (attr?.occurrence ?? '') + '\0' + profile.policyVersion + '\0' +
+            JSON.stringify(profile.conditions) + '\0' + JSON.stringify(profile.attributes);
+        const sourceKey = localParent === undefined ? base : JSON.stringify([base, localParent]);
+        return {
+            spec,
+            parent: normalizedParent,
+            attr,
+            sourceParentPath: localParent,
+            nodeResolverEpoch,
+            profile,
+            sourceKey,
+            requestKey: 'resolver-epoch\0' + nodeResolverEpoch + '\0' + sourceKey,
+        };
+    }
+
     profileForRequest(attr?: Record<string, unknown>, packed = false): RequestProfile {
         const attributes: Record<string, string> = Object.create(null);
         if (attr) {
@@ -413,45 +448,36 @@ export class ModuleResolver {
         onProgress?: ProgressCallback,
         sourceParentPath?: string,
     ): Promise<ModuleInfo> {
-        sourceParentPath = this.sourceParentPath(parent, sourceParentPath);
-        const nodeResolverEpoch = this.nodeResolverEpoch;
-        const missKey = attr?.inspect === true ? null : this.resolutionMissKey(spec, parent, attr, sourceParentPath, nodeResolverEpoch);
-        const cachedMiss = missKey === null ? undefined : this.resolutionMissCache.get(missKey);
-        if (cachedMiss !== undefined) throw cachedMiss;
-        const pendingKey = missKey;
-        if (pendingKey !== null) {
-            const pending = this.pendingResolutions.get(pendingKey);
+        const request = this.resolutionRequest(spec, parent, attr, sourceParentPath);
+        const key = attr?.inspect === true ? null : request.requestKey;
+        if (key !== null) {
+            const cachedMiss = this.resolutionMissCache.get(key);
+            if (cachedMiss !== undefined) throw cachedMiss;
+            const pending = this.pendingResolutions.get(key);
             if (pending !== undefined) return pending;
         }
         const work = engine.runOutsideEvaluation(() => Promise.resolve()
-            .then(() => this.resolveAsyncUncached(spec, parent, attr, onProgress, sourceParentPath, nodeResolverEpoch))
+            .then(() => this.resolveAsyncUncached(request, onProgress))
             .catch(error => {
-                throw this.resolutionError(error, requestOperation(attr), missKey);
+                throw this.resolutionError(error, requestOperation(attr), key);
             })
             .finally(() => {
-                if (pendingKey !== null && this.pendingResolutions.get(pendingKey) === work) {
-                    this.pendingResolutions.delete(pendingKey);
+                if (key !== null && this.pendingResolutions.get(key) === work) {
+                    this.pendingResolutions.delete(key);
                 }
             }));
-        if (pendingKey !== null) this.pendingResolutions.set(pendingKey, work);
+        if (key !== null) this.pendingResolutions.set(key, work);
         return work;
     }
 
-    private async resolveAsyncUncached(
-        spec: string,
-        parent: string,
-        attr?: Record<string, unknown>,
-        onProgress?: ProgressCallback,
-        sourceParentPath?: string,
-        nodeResolverEpoch = this.nodeResolverEpoch,
-    ): Promise<ModuleInfo> {
+    private async resolveAsyncUncached(request: ResolutionRequest, onProgress?: ProgressCallback): Promise<ModuleInfo> {
+        const { parent, attr, sourceParentPath } = request;
+        let { spec } = request;
         log.debug('resolver', () => `resolveAsync "${spec}" from "${parent}"`);
 
-        parent = this.normalizeParentRef(parent);
-        const requestSpec = spec;
         if (protoOf(parent) === 'pack') {
             const info = await this.resolvePackTargetAsync(spec, parent, attr, onProgress);
-            return this.publishResolved(requestSpec, info.specPath, parent, info, attr, undefined, sourceParentPath, nodeResolverEpoch);
+            return this.publishResolved(request, info);
         }
 
         const bunInternalParent = this.bunInternalParent(parent);
@@ -463,33 +489,29 @@ export class ModuleResolver {
             throw err(ErrorKind.ModuleNotFound, `Untrusted Bun internal module "${spec}"`);
         }
 
-        if (internalNode) {
-            return this.publishResolved(requestSpec, spec, parent, internalNode, attr, undefined, sourceParentPath, nodeResolverEpoch);
-        }
-        if (nodeRelative) {
-            return this.publishResolved(requestSpec, spec, parent, nodeRelative, attr, undefined, sourceParentPath, nodeResolverEpoch);
-        }
+        if (internalNode) return this.publishResolved(request, internalNode);
+        if (nodeRelative) return this.publishResolved(request, nodeRelative);
 
         if (bunInternalParent && isRelative(spec)) {
             const info = await runAsync(this.bun.resolve(spec, parent));
-            return this.publishResolved(requestSpec, spec, parent, info, attr, undefined, sourceParentPath, nodeResolverEpoch);
+            return this.publishResolved(request, info);
         }
 
         // `bun` and `bun:*` are reserved builtin names. Resolve (or reject) them
         // before pack edges, import maps, lock/frozen checks, or any npm fallback.
         if (isBunSpecifier(spec)) {
             const info = await runAsync(this.bun.resolve(spec, parent));
-            return this.publishResolved(requestSpec, spec, parent, info, attr, undefined, sourceParentPath, nodeResolverEpoch);
+            return this.publishResolved(request, info);
         }
 
-        const frozenEdge = this.resolveFrozenEdge(requestSpec, parent, attr, nodeResolverEpoch);
+        const frozenEdge = this.resolveFrozenEdge(request);
         if (frozenEdge) return frozenEdge;
-        const exactHit = this.getExactResolved(requestSpec, parent, attr, sourceParentPath, nodeResolverEpoch);
+        const exactHit = attr?.inspect === true ? undefined : this.resolveCache.get(request.requestKey);
         if (exactHit) return exactHit;
 
         const mapped = (isRelative(spec) || isAbsolute(spec)) ? spec : this.applyImportMap(spec, parent);
         const splitAbsoluteSuffix = mapped !== spec && isAbsolute(mapped);
-        const known = this.resolveKnown(requestSpec, mapped, parent, attr, splitAbsoluteSuffix, sourceParentPath, nodeResolverEpoch);
+        const known = this.resolveKnown(request, mapped, splitAbsoluteSuffix);
         if (known) return known;
 
         if (this.cfg.frozen) {
@@ -505,10 +527,7 @@ export class ModuleResolver {
             splitAbsoluteSuffix,
             sourceParentPath,
         );
-        return this.publishResolved(requestSpec, mapped, parent, info, attr, {
-            persistModule: true,
-            persistSource: true,
-        }, sourceParentPath, nodeResolverEpoch);
+        return this.publishResolved(request, info, { persistModule: true, persistSource: true });
     }
 
     private async dispatchAsync(
@@ -592,32 +611,25 @@ export class ModuleResolver {
         attr?: Record<string, unknown>,
         sourceParentPath?: string,
     ): ModuleInfo {
-        sourceParentPath = this.sourceParentPath(parent, sourceParentPath);
-        const nodeResolverEpoch = this.nodeResolverEpoch;
-        const missKey = attr?.inspect === true ? null : this.resolutionMissKey(spec, parent, attr, sourceParentPath, nodeResolverEpoch);
+        const request = this.resolutionRequest(spec, parent, attr, sourceParentPath);
+        const missKey = attr?.inspect === true ? null : request.requestKey;
         const cachedMiss = missKey === null ? undefined : this.resolutionMissCache.get(missKey);
         if (cachedMiss !== undefined) throw cachedMiss;
         try {
-            return this.resolveUncached(spec, parent, attr, sourceParentPath, nodeResolverEpoch);
+            return this.resolveUncached(request);
         } catch (error) {
             throw this.resolutionError(error, requestOperation(attr), missKey);
         }
     }
 
-    private resolveUncached(
-        spec: string,
-        parent: string,
-        attr?: Record<string, unknown>,
-        sourceParentPath?: string,
-        nodeResolverEpoch = this.nodeResolverEpoch,
-    ): ModuleInfo {
+    private resolveUncached(request: ResolutionRequest): ModuleInfo {
+        const { parent, attr, sourceParentPath } = request;
+        let { spec } = request;
         log.debug('resolver', () => `resolve "${spec}" from "${parent}"`);
 
-        parent = this.normalizeParentRef(parent);
-        const requestSpec = spec;
         if (protoOf(parent) === 'pack') {
             const info = this.resolvePackTarget(spec, parent, attr);
-            return this.publishResolved(requestSpec, info.specPath, parent, info, attr, undefined, sourceParentPath, nodeResolverEpoch);
+            return this.publishResolved(request, info);
         }
 
         const bunInternalParent = this.bunInternalParent(parent);
@@ -630,16 +642,12 @@ export class ModuleResolver {
             throw err(ErrorKind.ModuleNotFound, `Untrusted Bun internal module "${spec}"`);
         }
 
-        if (internalNode) {
-            return this.publishResolved(requestSpec, spec, parent, internalNode, attr, undefined, sourceParentPath, nodeResolverEpoch);
-        }
-        if (nodeRelative) {
-            return this.publishResolved(requestSpec, spec, parent, nodeRelative, attr, undefined, sourceParentPath, nodeResolverEpoch);
-        }
+        if (internalNode) return this.publishResolved(request, internalNode);
+        if (nodeRelative) return this.publishResolved(request, nodeRelative);
 
         if (bunInternalParent && isRelative(spec)) {
             const info = runSync(this.bun.resolve(spec, parent));
-            return this.publishResolved(requestSpec, spec, parent, info, attr, undefined, sourceParentPath, nodeResolverEpoch);
+            return this.publishResolved(request, info);
         }
 
         // Do not let a project import map or --frozen turn a Bun builtin into a
@@ -647,12 +655,12 @@ export class ModuleResolver {
         // ERR_UNKNOWN_BUILTIN_MODULE.
         if (isBunSpecifier(spec)) {
             const info = runSync(this.bun.resolve(spec, parent));
-            return this.publishResolved(requestSpec, spec, parent, info, attr, undefined, sourceParentPath, nodeResolverEpoch);
+            return this.publishResolved(request, info);
         }
 
-        const frozenEdge = this.resolveFrozenEdge(requestSpec, parent, attr, nodeResolverEpoch);
+        const frozenEdge = this.resolveFrozenEdge(request);
         if (frozenEdge) return frozenEdge;
-        const exactHit = this.getExactResolved(requestSpec, parent, attr, sourceParentPath, nodeResolverEpoch);
+        const exactHit = attr?.inspect === true ? undefined : this.resolveCache.get(request.requestKey);
         if (exactHit) return exactHit;
 
         // Import map: skip for relative and absolute paths (they don't need remapping).
@@ -660,7 +668,7 @@ export class ModuleResolver {
         const mapped = (isRelative(spec) || isAbsolute(spec)) ? spec : this.applyImportMap(spec, parent);
         if (mapped !== spec) log.debug('resolver', () => `importmap: "${spec}" → "${mapped}"`);
         const splitAbsoluteSuffix = mapped !== spec && isAbsolute(mapped);
-        const known = this.resolveKnown(requestSpec, mapped, parent, attr, splitAbsoluteSuffix, sourceParentPath, nodeResolverEpoch);
+        const known = this.resolveKnown(request, mapped, splitAbsoluteSuffix);
         if (known) return known;
 
         // L3 — full dispatch (downloads, package.json reads, etc.)
@@ -672,51 +680,35 @@ export class ModuleResolver {
             );
         }
         const info = this.dispatch(mapped, parent, attr, splitAbsoluteSuffix, sourceParentPath);
-        return this.publishResolved(requestSpec, mapped, parent, info, attr, {
-            persistModule: true,
-            persistSource: true,
-        }, sourceParentPath, nodeResolverEpoch);
+        return this.publishResolved(request, info, { persistModule: true, persistSource: true });
     }
 
     private resolveKnown(
-        requestSpec: string,
+        request: ResolutionRequest,
         mapped: string,
-        parent: string,
-        attr?: Record<string, unknown>,
         splitAbsoluteSuffix = false,
-        sourceParentPath?: string,
-        nodeResolverEpoch = this.nodeResolverEpoch,
     ): ModuleInfo | undefined {
-        const sourceKey = this.sourceCacheKey(requestSpec, parent, attr, sourceParentPath);
-        const requestKey = this.requestCacheKey(requestSpec, parent, attr, sourceParentPath, nodeResolverEpoch);
-        const sourceHit = this.sourceInfoCache.get(requestKey);
-        if (sourceHit) {
-            this.rememberExact(requestSpec, parent, attr, sourceHit, sourceParentPath, nodeResolverEpoch);
-            return sourceHit;
-        }
+        const { parent, attr, sourceParentPath, sourceKey } = request;
 
         // L1 — source index: (mapped, parent) → specPath we've seen before
-        const srcKey = this.canReadSourceIndex(attr) ? this.lock.getSourceByKey(sourceKey) : undefined;
+        const srcKey = attr?.inspect === true ? undefined : this.lock.getSourceByKey(sourceKey);
         if (srcKey) {
             const cached = this.lock.getModule(srcKey);
             if (cached && this.canUseCachedInfo(cached)) {
                 log.debug('resolver', () => `L1 hit: "${mapped}" → "${srcKey}"`);
-                return this.publishResolved(requestSpec, mapped, parent, cached, attr, undefined, sourceParentPath, nodeResolverEpoch);
+                return this.publishResolved(request, cached);
             }
         }
 
         const localPreferred = this.cfg.frozen && attr?.inspect !== true
             ? null : this.tryResolveLocalPackage(mapped, parent, attr, sourceParentPath);
         if (localPreferred) {
-            return this.publishResolved(requestSpec, mapped, parent, localPreferred, attr, {
-                persistModule: true,
-                persistSource: true,
-            }, sourceParentPath, nodeResolverEpoch);
+            return this.publishResolved(request, localPreferred, { persistModule: true, persistSource: true });
         }
 
         // L2 — module index: for canonical specifiers, check without dispatching
         const proto = protoOf(mapped);
-        if (this.canReadSourceIndex(attr) && (isAbsolute(mapped) || proto)) {
+        if (attr?.inspect !== true && (isAbsolute(mapped) || proto)) {
             let key = mapped;
             if (proto === 'file') {
                 key = toFileUrl(canonicalizePath(fileUrlToPath(mapped))) + splitLocalSpecifier(mapped, true).suffix;
@@ -727,25 +719,18 @@ export class ModuleResolver {
             const lockHit = this.lock.getModule(key);
             if (lockHit && this.canUseCachedInfo(lockHit)) {
                 log.debug('resolver', () => `L2 hit: "${mapped}"`);
-                return this.publishResolved(requestSpec, mapped, parent, lockHit, attr, {
-                    persistSource: true,
-                }, sourceParentPath, nodeResolverEpoch);
+                return this.publishResolved(request, lockHit, { persistSource: true });
             }
         }
 
         return undefined;
     }
 
-    private resolveFrozenEdge(
-        spec: string,
-        parent: string,
-        attr?: Record<string, unknown>,
-        nodeResolverEpoch = this.nodeResolverEpoch,
-    ): ModuleInfo | undefined {
+    private resolveFrozenEdge(request: ResolutionRequest): ModuleInfo | undefined {
+        const { spec, parent, attr, profile } = request;
         if (!this.cfg.frozen || attr?.inspect === true || parent.endsWith('/<cache>') ||
             parent.endsWith('/<entry>') || parent.endsWith('/<pack>') || parent.startsWith('node:') ||
             this.bunInternalParent(parent)) return undefined;
-        const profile = this.profileForRequest(attr);
         const query = {
             parentSpecPath: parent,
             specifier: spec,
@@ -763,9 +748,9 @@ export class ModuleResolver {
         }
         if (target === null) throw err(ErrorKind.LockFrozen, `Resolved edge is ambiguous in lock: "${spec}" from "${parent}"`);
         const info = this.lock.getModule(target) ?? this.readLockedView(target);
-        if (info) return this.publishResolved(spec, target, parent, info, attr, undefined, undefined, nodeResolverEpoch);
+        if (info) return this.publishResolved(request, info);
         if (target.startsWith('node:') || isBunSpecifier(target)) {
-            return this.publishResolved(spec, target, parent, this.dispatch(target, parent, attr), attr, undefined, undefined, nodeResolverEpoch);
+            return this.publishResolved(request, this.dispatch(target, parent, attr));
         }
         throw err(ErrorKind.LockFrozen, `Resolved target not in lock: "${target}"`);
     }
@@ -853,7 +838,6 @@ export class ModuleResolver {
         this.resolvedModules.clear();
         this.resolveCache.clear();
         this.resolutionMissCache.clear();
-        this.sourceInfoCache.clear();
         clearNegativeCache();
     }
 
@@ -867,14 +851,15 @@ export class ModuleResolver {
     async preparePackageRoot(
         spec: string, parent: string, seed: PackageSeed, onProgress?: ProgressCallback,
     ): Promise<ModuleInfo | null> {
+        const request = this.resolutionRequest(spec, parent);
         if (this.cfg.frozen) {
             const target = this.lock.getUniqueResolvedImportTarget({
-                ...this.profileForRequest(), parentSpecPath: parent, specifier: spec, operation: ModuleOperation.StaticImport,
+                ...request.profile, parentSpecPath: parent, specifier: spec, operation: ModuleOperation.StaticImport,
             });
             if (target === undefined && seed.optional) return null;
             const info = target && this.lock.getModule(target);
             if (!info) throw err(ErrorKind.LockFrozen, 'Package not in lock: ' + spec);
-            return this.publishResolved(spec, spec, parent, info, undefined);
+            return this.publishResolved(request, info);
         }
         const npm = this.handlers.get('npm');
         assert(npm instanceof NpmHandler, 'npm handler not registered');
@@ -886,7 +871,7 @@ export class ModuleResolver {
                 error.kind === ErrorKind.VersionNotFound || error.kind === ErrorKind.NetworkError)) return null;
             throw error;
         }
-        return info && this.publishResolved(spec, spec, parent, info, undefined, { persistModule: true });
+        return info && this.publishResolved(request, info, { persistModule: true });
     }
 
     /** Put required install-graph packages in the flat store before materialize
@@ -1123,21 +1108,15 @@ export class ModuleResolver {
     }
 
     private publishResolved(
-        requestSpec: string,
-        mapped: string,
-        parent: string,
+        request: ResolutionRequest,
         info: ModuleInfo,
-        attr?: Record<string, unknown>,
         opts?: {
             persistModule?: boolean;
             persistSource?: boolean;
         },
-        sourceParentPath?: string,
-        nodeResolverEpoch = this.nodeResolverEpoch,
     ): ModuleInfo {
+        const { parent, attr, sourceParentPath, nodeResolverEpoch, sourceKey, requestKey } = request;
         const transient = this.isTransientResolve(attr);
-        const sourceKey = this.sourceCacheKey(requestSpec, parent, attr, sourceParentPath);
-        const requestKey = this.requestCacheKey(requestSpec, parent, attr, sourceParentPath, nodeResolverEpoch);
         // A frozen edge may resolve to an explicit runtime view (for example a
         // persisted ctsview:text target) whose payload kind already matches the
         // request attributes. Keep that identity through canonicalization;
@@ -1163,7 +1142,6 @@ export class ModuleResolver {
                 const npm = this.handlers.get('npm');
                 if (npm instanceof NpmHandler) npm.captureLockedLifecycle(canonical);
             }
-            this.sourceInfoCache.set(requestKey, resolved);
             this.rememberRuntimeInfo(resolved);
         }
 
@@ -1189,54 +1167,8 @@ export class ModuleResolver {
             // resolve — so `cno test` modules keep import.meta.main === false.
         }
 
-        this.rememberExact(requestSpec, parent, attr, resolved, sourceParentPath, nodeResolverEpoch);
+        if (!transient) this.resolveCache.set(requestKey, resolved);
         return resolved;
-    }
-
-    /** Populate the execution request cache. */
-    private rememberExact(
-        requestSpec: string,
-        parent: string,
-        attr: Record<string, unknown> | undefined,
-        info: ModuleInfo,
-        sourceParentPath?: string,
-        nodeResolverEpoch = this.nodeResolverEpoch,
-    ): void {
-        if (attr?.inspect === true) return;
-        this.resolveCache.set(this.exactResolveKey(requestSpec, parent, attr, sourceParentPath, nodeResolverEpoch), info);
-    }
-
-    /** Keep inspection requests outside the execution cache. */
-    private getExactResolved(
-        requestSpec: string,
-        parent: string,
-        attr?: Record<string, unknown>,
-        sourceParentPath?: string,
-        nodeResolverEpoch = this.nodeResolverEpoch,
-    ): ModuleInfo | undefined {
-        return attr?.inspect === true
-            ? undefined : this.resolveCache.get(this.exactResolveKey(requestSpec, parent, attr, sourceParentPath, nodeResolverEpoch));
-    }
-
-    /** Use the original specifier and complete request profile. */
-    private exactResolveKey(
-        spec: string,
-        parent: string,
-        attr?: Record<string, unknown>,
-        sourceParentPath?: string,
-        nodeResolverEpoch = this.nodeResolverEpoch,
-    ): string {
-        return this.requestCacheKey(spec, parent, attr, sourceParentPath, nodeResolverEpoch);
-    }
-
-    private resolutionMissKey(
-        spec: string,
-        parent: string,
-        attr?: Record<string, unknown>,
-        sourceParentPath?: string,
-        nodeResolverEpoch = this.nodeResolverEpoch,
-    ): string {
-        return this.requestCacheKey(spec, this.normalizeParentRef(parent), attr, sourceParentPath, nodeResolverEpoch);
     }
 
     private resolutionError(error: unknown, operation: ModuleOperation, key: string | null): unknown {
@@ -1256,33 +1188,6 @@ export class ModuleResolver {
         const protocol = protoOf(info.specPath);
         if (this.cfg.bun && protocol === 'file') return false;
         return protocol !== 'npm' || (!this.cfg.bun && this.cfg.ignoreScripts === true);
-    }
-
-    private sourceCacheKey(
-        spec: string,
-        parent: string,
-        attr?: Record<string, unknown>,
-        sourceParentPath?: string,
-    ): string {
-        const profile = this.profileForRequest(attr);
-        const base = `1\0${requestOperation(attr)}\0${spec}\0${parent}\0${attr?.occurrence ?? ''}\0${profile.policyVersion}\0` +
-            `${JSON.stringify(profile.conditions)}\0${JSON.stringify(profile.attributes)}`;
-        return sourceParentPath === undefined ? base : JSON.stringify([base, sourceParentPath]);
-    }
-
-    private requestCacheKey(
-        spec: string,
-        parent: string,
-        attr?: Record<string, unknown>,
-        sourceParentPath?: string,
-        nodeResolverEpoch = this.nodeResolverEpoch,
-    ): string {
-        const key = this.sourceCacheKey(spec, parent, attr, sourceParentPath);
-        return `resolver-epoch\0${nodeResolverEpoch}\0${key}`;
-    }
-
-    private canReadSourceIndex(attr?: Record<string, unknown>): boolean {
-        return !this.isTransientResolve(attr);
     }
 
     private isTransientResolve(attr?: Record<string, unknown>): boolean {

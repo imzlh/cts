@@ -72,24 +72,47 @@ function sameConditions(left: readonly string[], right: readonly string[]): bool
     return true;
 }
 
+const validatedPackEdgeBuckets = new WeakSet<object>();
+
+function matchesPackEdge(edge: PackEdge, query: PackEdgeQuery): boolean {
+    return edge.specifier === query.specifier && edge.operation === query.operation &&
+        edge.policyVersion === query.policyVersion &&
+        sameAttributes(edge.attributes, query.attributes) &&
+        sameConditions(edge.conditions, query.conditions);
+}
+
 /** Resolve one typed occurrence without collapsing repeated specifiers. */
 export function findPackEdge(
-    manifest: PackManifest,
+    manifest: Pick<ValidatedPackManifest, 'edges'>,
     parent: string,
     query: PackEdgeQuery,
     occurrence?: number,
-): PackEdge | null {
-    const candidates = (manifest.edges[parent] ?? []).filter(edge =>
-        edge.specifier === query.specifier && edge.operation === query.operation &&
-        edge.policyVersion === query.policyVersion &&
-        sameAttributes(edge.attributes, query.attributes) &&
-        sameConditions(edge.conditions, query.conditions) &&
-        (occurrence === undefined || edge.occurrence === occurrence));
-    if (candidates.length > 1 &&
-        candidates.some(edge => edge.target !== candidates[0]!.target)) {
-        throw new Error(`Invalid .jspack file: ambiguous typed edge from "${parent}" for "${query.specifier}"`);
+): Readonly<PackEdge> | null {
+    const bucket = manifest.edges[parent] ?? [];
+    if (occurrence !== undefined && Number.isSafeInteger(occurrence) && occurrence >= 0 &&
+        validatedPackEdgeBuckets.has(bucket)) {
+        let low = 0;
+        let high = bucket.length;
+        while (low < high) {
+            const middle = low + ((high - low) >>> 1);
+            if (bucket[middle]!.occurrence < occurrence) low = middle + 1;
+            else high = middle;
+        }
+        const edge = bucket[low];
+        return edge !== undefined && edge.occurrence === occurrence && matchesPackEdge(edge, query)
+            ? edge
+            : null;
     }
-    return candidates[0] ?? null;
+
+    let candidate: Readonly<PackEdge> | undefined;
+    for (const edge of bucket) {
+        if ((occurrence !== undefined && edge.occurrence !== occurrence) || !matchesPackEdge(edge, query)) continue;
+        if (candidate && candidate.target !== edge.target) {
+            throw new Error(`Invalid .jspack file: ambiguous typed edge from "${parent}" for "${query.specifier}"`);
+        }
+        candidate ??= edge;
+    }
+    return candidate ?? null;
 }
 
 function contentDigest(bytes: Uint8Array): string {
@@ -111,6 +134,18 @@ export interface PackManifest {
     blobLength?: number;
 }
 
+export type ValidatedPackModuleEntry = Readonly<Omit<PackModuleEntry, 'source' | 'artifact'>> & {
+    readonly source: Readonly<PackBlobRange>;
+    readonly artifact?: Readonly<PackCompilerArtifact>;
+};
+
+export type ValidatedPackManifest = Readonly<Omit<PackManifest, 'edges' | 'modules'>> & {
+    readonly modules: Readonly<Record<string, ValidatedPackModuleEntry>>;
+    readonly edges: Readonly<Record<string, readonly Readonly<PackEdge>[]>>;
+};
+
+export type PackManifestInput = PackManifest | ValidatedPackManifest;
+
 /** Random-access view of blob bytes; the writer streams its blob and never
  *  materializes one buffer. */
 export interface PackBlobSource {
@@ -120,11 +155,11 @@ export interface PackBlobSource {
 }
 
 export interface PackContainer {
-    manifest: PackManifest;
+    readonly manifest: ValidatedPackManifest;
     blob: Uint8Array;
 }
 
-export function encodePack(manifest: PackManifest, blob: Uint8Array): Uint8Array {
+export function encodePack(manifest: PackManifestInput, blob: Uint8Array): Uint8Array {
     const header = encodePackHeader(manifest, blobSourceFromBytes(blob));
     const totalLength = header.byteLength + blob.byteLength;
     if (!Number.isSafeInteger(totalLength)) throw new Error('Cannot encode .jspack file: container is too large');
@@ -153,7 +188,9 @@ export function blobSourceFromBytes(blob: Uint8Array): PackBlobSource {
 
 /** Fill in blobLength and per-module digests, returning a copy. A digest already
  *  present is verified, not trusted. */
-export function completePackManifest(manifest: PackManifest, source: PackBlobSource): PackManifest {
+export function completePackManifest(manifest: PackManifest, source: PackBlobSource): PackManifest;
+export function completePackManifest(manifest: ValidatedPackManifest, source: PackBlobSource): PackManifestInput;
+export function completePackManifest(manifest: PackManifestInput, source: PackBlobSource): PackManifestInput {
     const modules: Record<string, PackModuleEntry> = Object.create(null);
     for (const [id, entry] of Object.entries(manifest.modules)) {
         const out: PackModuleEntry = {
@@ -180,7 +217,22 @@ function completeRange(range: PackBlobRange, source: PackBlobSource, id: string,
 }
 
 /** Serialize the header and manifest (the bytes preceding the blob). */
-export function encodePackHeader(manifest: PackManifest, source: PackBlobSource): Uint8Array {
+export function encodePackHeader(manifest: PackManifestInput, source: PackBlobSource): Uint8Array {
+    return encodePackHeaderAndManifest(manifest, source).header;
+}
+
+export function encodePackHeaderAndManifest(
+    manifest: PackManifest,
+    source: PackBlobSource,
+): { readonly header: Uint8Array; readonly manifest: PackManifest };
+export function encodePackHeaderAndManifest(
+    manifest: ValidatedPackManifest,
+    source: PackBlobSource,
+): { readonly header: Uint8Array; readonly manifest: PackManifestInput };
+export function encodePackHeaderAndManifest(
+    manifest: PackManifestInput,
+    source: PackBlobSource,
+): { readonly header: Uint8Array; readonly manifest: PackManifestInput } {
     if (!Number.isSafeInteger(source.byteLength) || source.byteLength < 0) {
         throw new Error('Cannot encode .jspack file: invalid blob length');
     }
@@ -198,7 +250,7 @@ export function encodePackHeader(manifest: PackManifest, source: PackBlobSource)
     view.setUint32(6, manifestBytes.byteLength, true);
     out.set(new Uint8Array(crypto.sha256(manifestBytes)), 10);
     out.set(manifestBytes, HEADER_LEN);
-    return out;
+    return { header: out, manifest: completed };
 }
 
 export function decodePack(bytes: Uint8Array): PackContainer {
@@ -245,7 +297,7 @@ export function decodePack(bytes: Uint8Array): PackContainer {
     }
     const blob = bytes.subarray(manifestEnd);
     const manifest = validateManifest(parsed, blob.byteLength, true);
-    return { manifest, blob };
+    return { manifest: manifest as ValidatedPackManifest, blob };
 }
 
 /** Scan the JSON string at `start`; null if malformed. Escapes are decoded. */
@@ -541,11 +593,17 @@ function validateManifest(value: unknown, blobLength: number, requireDigests: bo
             typeof raw.lang !== 'string' || !raw.lang)) {
             throw new Error(`Invalid .jspack file: invalid source language for "${id}"`);
         }
+        if (requireDigests) {
+            Object.freeze(source);
+            if (artifact !== undefined) Object.freeze(artifact);
+            Object.freeze(raw);
+        }
     }
     if (!Object.prototype.hasOwnProperty.call(modules, entry)) {
         throw new Error(`Invalid .jspack file: entry module "${entry}" is missing`);
     }
     validateBlobLayout(modules);
+    if (requireDigests) Object.freeze(modules);
 
     for (const [parent, rawBucket] of Object.entries(edges)) {
         if (!Object.prototype.hasOwnProperty.call(modules, parent)) {
@@ -594,8 +652,21 @@ function validateManifest(value: unknown, blobLength: number, requireDigests: bo
                 throw new Error(`Invalid .jspack file: invalid source range on edge from "${parent}"`);
             }
             previousOccurrence = rawEdge.occurrence;
+            if (requireDigests) {
+                Object.freeze(rawEdge.attributes);
+                Object.freeze(rawEdge.conditions);
+                Object.freeze(rawEdge);
+            }
+        }
+        if (requireDigests) {
+            Object.freeze(rawBucket);
+            validatedPackEdgeBuckets.add(rawBucket);
         }
     }
 
+    if (requireDigests) {
+        Object.freeze(edges);
+        Object.freeze(value);
+    }
     return value as unknown as PackManifest;
 }

@@ -1,22 +1,13 @@
-/** Durable replacement for packs and bytecode caches. */
-
 import { dirname } from '../utils/path';
 
 const fs = import.meta.use('fs');
 const crypto = import.meta.use('crypto');
+export const { bytesEqual } = import.meta.use('algorithm');
 
-export function bytesEqual(actual: Uint8Array, expected: Uint8Array): boolean {
-    if (actual.byteLength !== expected.byteLength) return false;
-    for (let i = 0; i < expected.byteLength; i++) {
-        if (actual[i] !== expected[i]) return false;
-    }
-    return true;
-}
-
-/** True only when the file exists and every byte matches expected. */
 export function hasExpectedContent(path: string, expected: Uint8Array): boolean {
     try {
-        if (fs.stat(path).size !== expected.byteLength) return false;
+        const stat = fs.lstat(path);
+        if (!stat.isFile || stat.size !== expected.byteLength) return false;
         return bytesEqual(new Uint8Array(fs.readFile(path)), expected);
     } catch {
         return false;
@@ -32,22 +23,11 @@ export function writeAll(fd: number, bytes: Uint8Array): void {
     }
 }
 
-/** Keep the previous file intact if native atomic replacement fails. */
 export function writeAtomically(path: string, bytes: Uint8Array, ensureParent: (dir: string) => void): void {
-    writeTempAtomically(path, fd => writeAll(fd, bytes), ensureParent, bytes);
+    writeAtomicallyStreamed(path, fd => writeAll(fd, bytes), ensureParent, bytes);
 }
 
-/** Stream header then body chunks to path with the same atomic replace rules. */
 export function writeAtomicallyStreamed(
-    path: string,
-    writeBody: (fd: number) => void,
-    ensureParent: (dir: string) => void,
-    expectedFinal?: Uint8Array,
-): void {
-    writeTempAtomically(path, writeBody, ensureParent, expectedFinal);
-}
-
-function writeTempAtomically(
     path: string,
     write: (fd: number) => void,
     ensureParent: (dir: string) => void,
@@ -62,16 +42,13 @@ function writeTempAtomically(
         fs.fsync(fd);
         fs.close(fd);
         fd = null;
-        try {
-            fs.rename(tempPath, path);
-        } catch (error) {
-            if (!expectedFinal || !hasExpectedContent(path, expectedFinal)) throw error;
-        }
-    } finally {
+        fs.rename(tempPath, path);
+    } catch (error) {
         if (fd !== null) {
-            try { fs.close(fd); } catch { /* ignore */ }
+            try { fs.close(fd); } catch {}
         }
-        try { fs.unlink(tempPath); } catch { /* ignore */ }
+        try { fs.unlink(tempPath); } catch {}
+        if (fd !== null || !expectedFinal || !hasExpectedContent(path, expectedFinal)) throw error;
     }
 }
 

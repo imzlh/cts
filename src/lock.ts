@@ -53,22 +53,14 @@ function freezeResolvedImportEdge(edge: ResolvedImportEdge): ResolvedImportEdge 
     });
 }
 
-function isResolvedImportEdge(value: unknown): value is ResolvedImportEdge {
-    if (value === null || typeof value !== 'object') return false;
-    const edge = value as Record<string, unknown>;
-    if (!Array.isArray(edge.conditions) || !edge.conditions.every(condition => typeof condition === 'string') ||
-        edge.attributes === null || typeof edge.attributes !== 'object' || Array.isArray(edge.attributes)) return false;
-    try {
-        freezeResolvedImportEdge(value as ResolvedImportEdge);
-        return true;
-    } catch {
-        return false;
-    }
+function edgeBucket<T>(buckets: Map<string, Map<string, T>>, parent: string): Map<string, T> {
+    let bucket = buckets.get(parent);
+    if (!bucket) buckets.set(parent, bucket = new Map());
+    return bucket;
 }
 
 function resolvedEdgeKey(edge: ResolvedImportEdgeKey): string {
     return JSON.stringify([
-        edge.parentSpecPath,
         edge.occurrence,
         edge.operation,
         edge.specifier,
@@ -80,13 +72,28 @@ function resolvedEdgeKey(edge: ResolvedImportEdgeKey): string {
 
 function resolvedEdgeQueryKey(edge: ResolvedImportEdgeQuery): string {
     return JSON.stringify([
-        edge.parentSpecPath,
         edge.operation,
         edge.specifier,
         edge.conditions,
         edge.attributes,
         edge.policyVersion,
     ]);
+}
+
+function resolvedEdgeMatchesQuery(edge: ResolvedImportEdge, query: ResolvedImportEdgeQuery): boolean {
+    if (edge.operation !== query.operation || edge.specifier !== query.specifier ||
+        edge.policyVersion !== query.policyVersion || edge.conditions.length !== query.conditions.length) return false;
+    for (let index = 0; index < edge.conditions.length; index++) {
+        if (edge.conditions[index] !== query.conditions[index]) return false;
+    }
+    const edgeKeys = Object.keys(edge.attributes);
+    const queryKeys = Object.keys(query.attributes);
+    if (edgeKeys.length !== queryKeys.length) return false;
+    for (let index = 0; index < edgeKeys.length; index++) {
+        const key = edgeKeys[index]!;
+        if (key !== queryKeys[index] || edge.attributes[key] !== query.attributes[key]) return false;
+    }
+    return true;
 }
 
 function freezeResolvedImportEdgeQuery(query: ResolvedImportEdgeQuery): ResolvedImportEdgeQuery {
@@ -201,10 +208,11 @@ export class LockStore {
     private readonly pendingSources = new Map<string, string>();
     private readonly pendingImports = new Map<string, string[]>();
     private readonly pendingImportRequests = new Map<string, readonly ImportRequest[]>();
-    private readonly pendingResolvedImportEdges = new Map<string, ResolvedImportEdge>();
+    private readonly pendingResolvedImportEdges = new Map<string, Map<string, ResolvedImportEdge>>();
+    private pendingResolvedImportEdgeCount = 0;
     private readonly pendingResolvedImportEdgeParents = new Set<string>();
-    private readonly resolvedImportEdgeCache = new Map<string, ResolvedImportEdge | null>();
-    private readonly resolvedImportEdgeQueryCache = new Map<string, readonly ResolvedImportEdge[] | null>();
+    private readonly resolvedImportEdgeCache = new Map<string, Map<string, ResolvedImportEdge | null>>();
+    private readonly resolvedImportEdgeQueryCache = new Map<string, Map<string, readonly ResolvedImportEdge[] | null>>();
     private readonly pendingBins = new Map<string, { path: string; pkg: string }>();
     private readonly pendingRemovedBinPkgs = new Set<string>();
     private readonly moduleCache = new Map<string, ModuleInfo | null>();
@@ -418,7 +426,6 @@ export class LockStore {
             || this.pendingImports.size > 0
             || this.pendingImportRequests.size > 0
             || this.pendingResolvedImportEdges.size > 0
-            || this.pendingResolvedImportEdgeParents.size > 0
             || this.pendingBins.size > 0
             || this.pendingRemovedBinPkgs.size > 0;
     }
@@ -429,6 +436,7 @@ export class LockStore {
         this.pendingImports.clear();
         this.pendingImportRequests.clear();
         this.pendingResolvedImportEdges.clear();
+        this.pendingResolvedImportEdgeCount = 0;
         this.pendingResolvedImportEdgeParents.clear();
         this.pendingBins.clear();
         this.pendingRemovedBinPkgs.clear();
@@ -462,12 +470,8 @@ export class LockStore {
                 this.exec('INSERT OR REPLACE INTO import_requests (spec, requests) VALUES (?, ?)', [spec, JSON.stringify(requests)]);
             for (const parent of this.pendingResolvedImportEdgeParents)
                 this.exec('DELETE FROM resolved_edges WHERE parent = ?', [parent]);
-            for (const edge of this.pendingResolvedImportEdges.values())
-                if (this.pendingResolvedImportEdgeParents.has(edge.parentSpecPath))
-                    this.writeResolvedImportEdge(edge);
-            for (const edge of this.pendingResolvedImportEdges.values())
-                if (!this.pendingResolvedImportEdgeParents.has(edge.parentSpecPath))
-                    this.writeResolvedImportEdge(edge);
+            for (const bucket of this.pendingResolvedImportEdges.values())
+                for (const edge of bucket.values()) this.writeResolvedImportEdge(edge);
             for (const [name, bin] of this.pendingBins)
                 this.exec('INSERT OR REPLACE INTO bins (name, path, pkg) VALUES (?, ?, ?)',
                     [name, bin.path, bin.pkg]);
@@ -643,14 +647,13 @@ export class LockStore {
 
     getResolvedImportEdge(key: ResolvedImportEdgeKey): ResolvedImportEdge | undefined {
         const normalizedKey = freezeResolvedImportEdge({ ...key, childSpecPath: '<query>' });
+        const parent = normalizedKey.parentSpecPath;
         const keyString = resolvedEdgeKey(normalizedKey);
-        const pending = this.pendingResolvedImportEdges.get(keyString);
+        const pending = this.pendingResolvedImportEdges.get(parent)?.get(keyString);
         if (pending !== undefined) return pending;
-        if (this.pendingResolvedImportEdgeParents.has(normalizedKey.parentSpecPath)) {
-            this.resolvedImportEdgeCache.set(keyString, null);
-            return undefined;
-        }
-        const cached = this.resolvedImportEdgeCache.get(keyString);
+        if (this.pendingResolvedImportEdgeParents.has(parent)) return undefined;
+        const cache = edgeBucket(this.resolvedImportEdgeCache, parent);
+        const cached = cache.get(keyString);
         if (cached !== undefined) return cached ?? undefined;
         const rows = this.query(
             'SELECT parent, occurrence, operation, specifier, conditions, attributes, policy_version, target, specifier_start, specifier_end '
@@ -661,17 +664,17 @@ export class LockStore {
                 normalizedKey.policyVersion],
         );
         const edge = rows.length === 1 ? this.parseResolvedImportEdge(rows[0]) : null;
-        this.resolvedImportEdgeCache.set(keyString, edge);
+        cache.set(keyString, edge);
         return edge ?? undefined;
     }
 
     getUniqueResolvedImportTarget(query: ResolvedImportEdgeQuery): string | null | undefined {
         const normalized = freezeResolvedImportEdgeQuery(query);
+        const parent = normalized.parentSpecPath;
         const queryKey = resolvedEdgeQueryKey(normalized);
-        let committed: readonly ResolvedImportEdge[] | null | undefined =
-            this.pendingResolvedImportEdgeParents.has(normalized.parentSpecPath)
-                ? Object.freeze([])
-                : this.resolvedImportEdgeQueryCache.get(queryKey);
+        const pending = this.pendingResolvedImportEdges.get(parent);
+        let committed = this.pendingResolvedImportEdgeParents.has(parent)
+            ? [] : this.resolvedImportEdgeQueryCache.get(parent)?.get(queryKey);
         if (committed === undefined) {
             const rows = this.query(
                 'SELECT parent, occurrence, operation, specifier, conditions, attributes, policy_version, target, specifier_start, specifier_end '
@@ -682,59 +685,58 @@ export class LockStore {
             );
             const parsed = rows.map(row => this.parseResolvedImportEdge(row));
             committed = parsed.some(edge => edge === null) ? null : Object.freeze(parsed as ResolvedImportEdge[]);
-            this.resolvedImportEdgeQueryCache.set(queryKey, committed);
+            if (!pending) edgeBucket(this.resolvedImportEdgeQueryCache, parent).set(queryKey, committed);
         }
-        if (committed === null && !this.pendingResolvedImportEdgeParents.has(normalized.parentSpecPath)) {
+        if (committed === null) {
             return undefined;
         }
-        const edgesByKey = new Map<string, ResolvedImportEdge>();
-        if (committed !== null) {
-            for (const edge of committed) edgesByKey.set(resolvedEdgeKey(edge), edge);
+        let edges: Iterable<ResolvedImportEdge> = committed;
+        if (pending) {
+            const byOccurrence = new Map<number, ResolvedImportEdge>();
+            for (const edge of committed) byOccurrence.set(edge.occurrence, edge);
+            for (const edge of pending.values()) {
+                if (resolvedEdgeMatchesQuery(edge, normalized)) byOccurrence.set(edge.occurrence, edge);
+            }
+            edges = byOccurrence.values();
         }
-        for (const edge of this.pendingResolvedImportEdges.values()) {
-            if (resolvedEdgeQueryKey(edge) === queryKey) edgesByKey.set(resolvedEdgeKey(edge), edge);
+        let target: string | undefined;
+        for (const edge of edges) {
+            if (target !== undefined && edge.childSpecPath !== target) return null;
+            target = edge.childSpecPath;
         }
-        const edges = [...edgesByKey.values()];
-        if (!edges.length) return undefined;
-        const target = edges[0]!.childSpecPath;
-        return edges.every(edge => edge.childSpecPath === target) ? target : null;
+        return target;
     }
 
     setResolvedImportEdge(edge: ResolvedImportEdge): void {
         if (this.readOnly) return;
         const frozen = freezeResolvedImportEdge(edge);
+        const parent = frozen.parentSpecPath;
         const key = resolvedEdgeKey(frozen);
-        this.pendingResolvedImportEdges.set(key, frozen);
-        this.resolvedImportEdgeCache.set(key, frozen);
-        const queryKey = resolvedEdgeQueryKey(frozen);
-        this.resolvedImportEdgeQueryCache.delete(queryKey);
+        const pending = edgeBucket(this.pendingResolvedImportEdges, parent);
+        if (!pending.has(key)) this.pendingResolvedImportEdgeCount++;
+        pending.set(key, frozen);
+        this.resolvedImportEdgeCache.get(parent)?.set(key, frozen);
+        this.resolvedImportEdgeQueryCache.get(parent)?.delete(resolvedEdgeQueryKey(frozen));
     }
 
     replaceResolvedImportEdges(parentSpecPath: string, edges: readonly ResolvedImportEdge[]): void {
         if (typeof parentSpecPath !== 'string' || !parentSpecPath) throw new TypeError('Invalid resolved import edge parent');
-        const normalized = edges.map(edge => freezeResolvedImportEdge(edge));
-        const seen = new Set<string>();
-        for (const edge of normalized) {
+        const bucket = new Map<string, ResolvedImportEdge>();
+        for (const value of edges) {
+            const edge = freezeResolvedImportEdge(value);
             if (edge.parentSpecPath !== parentSpecPath) {
                 throw new TypeError('Resolved import edge parent does not match replacement bucket');
             }
             const key = resolvedEdgeKey(edge);
-            if (seen.has(key)) throw new TypeError('Duplicate resolved import edge');
-            seen.add(key);
+            if (bucket.has(key)) throw new TypeError('Duplicate resolved import edge');
+            bucket.set(key, edge);
         }
         if (this.readOnly) return;
-        for (const key of [...this.pendingResolvedImportEdges.keys()]) {
-            const edge = this.pendingResolvedImportEdges.get(key);
-            if (edge?.parentSpecPath === parentSpecPath) this.pendingResolvedImportEdges.delete(key);
-        }
-        for (const edge of normalized) this.pendingResolvedImportEdges.set(resolvedEdgeKey(edge), edge);
+        this.pendingResolvedImportEdgeCount += bucket.size - (this.pendingResolvedImportEdges.get(parentSpecPath)?.size ?? 0);
+        this.pendingResolvedImportEdges.set(parentSpecPath, bucket);
         this.pendingResolvedImportEdgeParents.add(parentSpecPath);
-        for (const key of [...this.resolvedImportEdgeCache.keys()]) {
-            if (key.startsWith(`[${JSON.stringify(parentSpecPath)},`)) this.resolvedImportEdgeCache.delete(key);
-        }
-        for (const key of [...this.resolvedImportEdgeQueryCache.keys()]) {
-            if (key.startsWith(`[${JSON.stringify(parentSpecPath)},`)) this.resolvedImportEdgeQueryCache.delete(key);
-        }
+        this.resolvedImportEdgeCache.delete(parentSpecPath);
+        this.resolvedImportEdgeQueryCache.delete(parentSpecPath);
     }
 
     private parseResolvedImportEdge(row: LockRow): ResolvedImportEdge | null {
@@ -756,8 +758,7 @@ export class LockStore {
                     specifierEnd: Number(row.specifier_end),
                 }),
             };
-            if (!isResolvedImportEdge(edge)) return null;
-            const frozen = freezeResolvedImportEdge(edge);
+            const frozen = freezeResolvedImportEdge(edge as ResolvedImportEdge);
             if (JSON.stringify(frozen.conditions) !== row.conditions || JSON.stringify(frozen.attributes) !== row.attributes) return null;
             return frozen;
         } catch {
@@ -836,7 +837,7 @@ export class LockStore {
             + this.pendingSources.size
             + this.pendingImports.size
             + this.pendingImportRequests.size
-            + this.pendingResolvedImportEdges.size
+            + this.pendingResolvedImportEdgeCount
             + this.pendingBins.size
             + this.pendingRemovedBinPkgs.size;
     }

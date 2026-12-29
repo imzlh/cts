@@ -9,47 +9,51 @@ import { isatty } from '../../utils/progress';
 import { err, ErrorKind } from '../../errors';
 import { URL } from '../../utils/url';
 
+let nextHttpHandlerScope = 0;
+
 export class HttpHandler implements ProtocolHandler {
     readonly protocols = ['http', 'https'];
     private readonly resolved = new Map<string, string>();
+    private readonly flowScope = ++nextHttpHandlerScope;
 
     constructor(private readonly cfg: RuntimeConfig) {}
 
-    *resolve(spec: string, parent: string, attr?: Record<string, unknown>, onProgress?: ProgressCallback): Flow<ModuleInfo> {
+    *resolve(spec: string, parent: string, _attr?: Record<string, unknown>, onProgress?: ProgressCallback): Flow<ModuleInfo> {
         const url = this.normalizeUrl(spec, parent);
-        const cachePath = this.cachePath(url);
-        if (!this.resolved.has(url)) {
-            const cached = yield { type: StepType.FS_EXISTS, path: cachePath };
-            if (!cached) {
-                if (this.cfg.cachedOnly) {
-                    throw err(ErrorKind.ModuleNotFound,
-                        `HTTP module not found in cache: "${url}", --cached-only is specified.`);
-                }
-                if (!this.cfg.silent && !isatty) log.download(url);
-                const result = expectFetch(yield {
-                    type: StepType.NET_FETCH,
-                    url,
-                    timeout: this.cfg.requestTimeout,
-                    onProgress,
-                });
-                if (result.status < 200 || result.status >= 300) {
-                    // Only 404/410 are a resolution miss (as in npm.ts); other
-                    // statuses are transport failures and must not fall through.
-                    if (result.status === 404 || result.status === 410) {
-                        // One message for every non-2xx, so the text a consumer
-                        // logs never changes when a status moves between the two kinds.
-                        throw err(ErrorKind.ModuleNotFound,
-                            `HTTP ${result.status} fetching ${url}`);
-                    }
-                    throw err(ErrorKind.NetworkError,
-                        `HTTP ${result.status} fetching ${url}`);
-                }
-                yield { type: StepType.FS_ENSURE_DIR, path: dirname(cachePath) };
-                yield { type: StepType.FS_WRITE_BYTES, path: cachePath, data: result.body };
-            }
+        let cachePath = this.resolved.get(url);
+        if (cachePath === undefined) {
+            cachePath = this.cachePath(url);
+            yield {
+                type: StepType.FLOW,
+                key: 'http-handler-' + this.flowScope + ':' + url,
+                flow: this.ensureCached(url, cachePath, onProgress),
+            };
             this.resolved.set(url, cachePath);
         }
         return { specPath: url, localPath: cachePath, fileKind: guessFileKind(cachePath) };
+    }
+
+    private *ensureCached(url: string, cachePath: string, onProgress?: ProgressCallback): Flow<void> {
+        const cached = yield { type: StepType.FS_EXISTS, path: cachePath };
+        if (cached) return;
+        if (this.cfg.cachedOnly) {
+            throw err(ErrorKind.ModuleNotFound,
+                `HTTP module not found in cache: "${url}", --cached-only is specified.`);
+        }
+        if (!this.cfg.silent && !isatty) log.download(url);
+        const result = expectFetch(yield {
+            type: StepType.NET_FETCH,
+            url,
+            timeout: this.cfg.requestTimeout,
+            onProgress,
+        });
+        if (result.status < 200 || result.status >= 300) {
+            const missing = result.status === 404 || result.status === 410;
+            throw err(missing ? ErrorKind.ModuleNotFound : ErrorKind.NetworkError,
+                `HTTP ${result.status} fetching ${url}`);
+        }
+        yield { type: StepType.FS_ENSURE_DIR, path: dirname(cachePath) };
+        yield { type: StepType.FS_WRITE_BYTES, path: cachePath, data: result.body, atomic: true };
     }
 
     localPath(specPath: string): string {

@@ -1,7 +1,7 @@
 import { ModuleOperation, type ModuleInfo } from '../../types';
 import type { ProtocolHandler } from './base';
 import type { Flow } from '../../flow';
-import { findPackEdge, payloadFileKind, type PackEdge, type PackManifest, type PackModuleEntry, type PackEdgeQuery } from '../../pack/format';
+import { findPackEdge, payloadFileKind, type PackEdge, type PackEdgeQuery, type PackModuleEntry, type ValidatedPackManifest } from '../../pack/format';
 import { err, ErrorKind } from '../../errors';
 
 interface RequestProfile {
@@ -26,7 +26,7 @@ export class PackHandler implements ProtocolHandler {
     readonly protocols = ['pack', 'ctsview'];
 
     constructor(
-        private readonly manifest: PackManifest,
+        private readonly manifest: ValidatedPackManifest,
         private readonly profileForRequest: RequestProfileFor = () => ({
             attributes: Object.freeze({}),
             conditions: Object.freeze(['default', 'import', 'module-sync', 'node', 'node-addons']),
@@ -55,7 +55,7 @@ export class PackHandler implements ProtocolHandler {
     }
 
     /** Select an edge without resolving its target; the resolver dispatches builtin targets. */
-    resolveEdge(spec: string, parent: string, attr?: Record<string, unknown>): PackEdge {
+    resolveEdge(spec: string, parent: string, attr?: Record<string, unknown>): Readonly<PackEdge> {
         const profile = this.profileForRequest(attr);
         const query: PackEdgeQuery = {
             specifier: spec,

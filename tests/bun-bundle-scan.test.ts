@@ -5,25 +5,10 @@ import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { createConfig } from '../src/config.ts';
 import { DepScanner } from '../../src/loader/dependencies.ts';
-import { extractImports, isCompileTimeOnlyImport } from '../src/scan.ts';
-import { ImportScanner } from '../src/import-scanner.ts';
-import { LockStore } from '../src/lock.ts';
-import { OxcTranspiler } from '../src/oxc.ts';
+import { extractImports } from '../src/scan.ts';
+import { OxcTranspiler, tryLoadOxc } from '../src/oxc.ts';
 import { ModuleResolver } from '../src/resolve/index.ts';
 import { Transformer } from '../src/source/transform.ts';
-
-function testOxc(fallback = false): OxcTranspiler {
-    return new OxcTranspiler({
-        transpile(source) {
-            return { code: source, deps: [] };
-        },
-        scanImports(source) {
-            if (fallback) throw new Error('injected scanner fallback');
-            return extractImports(source).filter(spec => !isCompileTimeOnlyImport(spec));
-        },
-        version: 'test',
-    });
-}
 
 Deno.test('bun:bundle detection can include type-only imports without changing graph edges', () => {
     for (const declaration of [
@@ -31,6 +16,8 @@ Deno.test('bun:bundle detection can include type-only imports without changing g
         `import type Feature from 'bun:bundle';`,
         `import type * as Bundle from 'bun:bundle';`,
         `import { type feature } from 'bun:bundle';`,
+        `import type Feature = require('bun:bundle');`,
+        `type Feature = import('bun:bundle').feature;`,
         `import type { feature } from 'bun:\\x62undle';`,
     ]) {
         const source = `${declaration}\nimport './dependency.ts';`;
@@ -59,51 +46,59 @@ Deno.test('bun:bundle is omitted from precache edges across scanner paths only',
     const source = [
         `import { feature } from 'bun:bundle';`,
         `import './dependency.ts';`,
+        `import './dependency.ts';`,
         `import 'bun:not-a-real-module';`,
         `if (feature('DISABLED')) throw new Error('disabled branch');`,
     ].join('\n');
-    const paths = [
-        { name: 'oxc', oxc: testOxc() },
-        { name: 'oxc-fallback', oxc: testOxc(true) },
-        { name: 'sucrase', oxc: null },
-    ] as const;
-
     try {
         writeFileSync(dependency, 'export const value = 1;\n');
-        for (const path of paths) {
-            const entry = join(root, `${path.name}.ts`);
+        let fallbackScans = 0;
+        const failing = new OxcTranspiler({
+            version: 'test',
+            transpile(code) { return { code, deps: [] }; },
+            scanImports() { return []; },
+            scanRequestsBytes() {
+                fallbackScans++;
+                throw new Error('injected scanner fallback');
+            },
+        });
+        const native = tryLoadOxc();
+        const scanners = new Map<string, OxcTranspiler | null>([['sucrase', null], ['oxc-fallback', failing]]);
+        if (native) scanners.set('oxc', native);
+        for (const [name, oxc] of scanners) {
+            const entry = join(root, `${name}.ts`);
             const cfg = createConfig({
-                cacheDir: join(root, `cache-${path.name}`),
-                enableOxc: path.oxc !== null,
+                cacheDir: join(root, `cache-${name}`),
+                disableLock: true,
+                enableOxc: oxc !== null,
                 silent: true,
             });
             writeFileSync(entry, source);
             const resolver = new ModuleResolver(cfg, root, false);
             try {
-                const result = await new DepScanner(
-                    resolver,
-                    cfg,
-                    null,
-                    path.oxc,
-                ).scan(entry, entry);
+                const result = await new DepScanner(resolver, cfg, null, oxc).scanFromSpecifiers([entry], root);
 
-                deepStrictEqual(result.errors.map(item => item.spec), ['bun:not-a-real-module'], path.name);
+                const parent = pathToFileURL(entry).href;
+                deepStrictEqual(result.errors.map(item => [item.spec, item.occurrence]), [['bun:not-a-real-module', 2]], name);
                 ok(result.modules.some(module => module.localPath === dependency),
-                    `${path.name} must retain ordinary dependency edges`);
+                    `${name} must retain ordinary dependency edges`);
                 deepStrictEqual(
-                    result.scannedRequests.find(item => item.parentSpecPath === pathToFileURL(entry).href)?.requests
-                        .filter(request => request.specifier === null || !isCompileTimeOnlyImport(request.specifier))
+                    result.scannedRequests.find(item => item.parentSpecPath === parent)?.requests
                         .map(request => request.specifier),
-                    ['./dependency.ts', 'bun:not-a-real-module'],
-                    `${path.name} must cache the same normalized graph edges`,
+                    ['./dependency.ts', './dependency.ts', 'bun:not-a-real-module'], name,
                 );
-                strictEqual(isCompileTimeOnlyImport('bun:bundle'), true);
-                strictEqual(isCompileTimeOnlyImport('bun:not-a-real-module'), false);
+                deepStrictEqual(
+                    result.resolutions.filter(edge => edge.parentSpecPath === parent).map(edge => [
+                        edge.occurrence, edge.specifier, source.slice(edge.specifierStart, edge.specifierEnd),
+                    ]),
+                    [[0, './dependency.ts', "'./dependency.ts'"], [1, './dependency.ts', "'./dependency.ts'"]], name,
+                );
             } finally {
-                resolver.lockStore.close();
+                resolver.close();
             }
         }
 
+        ok(fallbackScans > 0, 'injected OXC failure must reach the fallback');
         const transformer = new Transformer({ sourceMaps: false });
         transformer.setOxcLoader(() => null);
         let rejected = false;
@@ -115,7 +110,6 @@ Deno.test('bun:bundle is omitted from precache edges across scanner paths only',
         }
         strictEqual(rejected, true, 'graph filtering must not make transform fallback accept invalid feature() use');
     } finally {
-        try { LockStore.closeAll(); } catch {}
         rmSync(root, { recursive: true, force: true });
     }
 });

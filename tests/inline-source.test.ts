@@ -5,6 +5,8 @@ import { join, relative } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { createConfig } from '../src/config.ts';
 import { ExtensionErrorCode, LoaderExtensions, sourceRequest } from '../src/extensions/registry.ts';
+import { EngineModuleDriver, ModuleGraph } from '../src/graph/index.ts';
+import { ImportScanner } from '../src/import-scanner.ts';
 import { ResolverSourceLoader } from '../src/load/adapter.ts';
 import { SourceCacheMode, type SourceLoader, type SourceLocation, type TransformHook } from '../src/load/providers.ts';
 import { PayloadKind } from '../src/model/module.ts';
@@ -12,6 +14,7 @@ import { registerModuleHooks } from '../src/module-hooks.ts';
 import { ModuleResolver } from '../src/resolve/index.ts';
 import { V4Runtime } from '../src/runtime/v4.ts';
 import type { ArtifactCache, CompiledArtifact } from '../src/source/artifact.ts';
+import { Transformer } from '../src/source/transform.ts';
 import { ModuleOperation } from '../src/types.ts';
 import { cwd, toPosixPath } from '../src/utils/path.ts';
 
@@ -25,6 +28,35 @@ const loader: SourceLoader = {
     async load(location) { throw new Error(`Unexpected load: ${location.specPath}`); },
     transform(input) { return input; },
 };
+
+Deno.test('cts published modules outlive staging transactions and remain linkable', async () => {
+    const graph = new ModuleGraph(new EngineModuleDriver());
+    const publish = () => {
+        const transaction = graph.begin();
+        const record = transaction.prepare({ specPath: 'inline:published' }, {
+            descriptor: { payloadKind: PayloadKind.JavaScript, sourceDigest: 'published' },
+            source: 'export const answer = 42;',
+        });
+        transaction.result(record).initialize({});
+        transaction.commit();
+        return new WeakRef(transaction);
+    };
+    const previous = publish();
+    await new Promise(resolve => setTimeout(resolve, 0));
+    engine.gc.run();
+    strictEqual(previous.deref(), undefined);
+
+    const transaction = graph.begin();
+    const consumer = transaction.prepare({ specPath: 'inline:consumer' }, {
+        descriptor: { payloadKind: PayloadKind.JavaScript, sourceDigest: 'consumer' },
+        source: 'export { answer } from "inline:published";',
+    });
+    transaction.connect(consumer, {
+        ordinal: 0, operation: ModuleOperation.StaticImport, specifier: 'inline:published',
+    }, graph.get('inline:published')!, 0);
+    transaction.commit();
+    strictEqual((await graph.evaluate(consumer)).namespace.answer, 42);
+});
 
 Deno.test('cts inline entries resolve dependencies from their local source location', async () => {
     const root = mkdtempSync(join(tmpdir(), 'cts-inline-parent-'));
@@ -418,6 +450,37 @@ Deno.test('cts rejects conflicting inline metadata without replacing the active 
     }
 });
 
+Deno.test('cts fallback keeps block functions local when linking lexical hosts', async () => {
+    const runtime = new V4Runtime({ loader, transformer: new Transformer(), importScanner: new ImportScanner(null) });
+    try {
+        const namespace = await runtime.evaluateSource(`
+            {
+                require('./local.js');
+                function require() {}
+                function exports() {}
+                exports.hidden = true;
+            }
+            exports.answer = 42;
+            export const lazy = () => require('./external.js');
+        `, 'inline:block-exports');
+        strictEqual(namespace.answer, 42);
+        strictEqual('hidden' in namespace, false);
+        deepStrictEqual(runtime.graph.get('inline:block-exports')!.edges.map(edge => edge.request.specifier),
+            ['./external.js']);
+
+        const replacement = await runtime.evaluateSource(`
+            function publish() {
+                { async function* module() {} }
+                module.exports = { answer: 43 };
+            }
+            publish();
+        `, 'inline:block-module');
+        strictEqual(replacement.answer, 43);
+    } finally {
+        runtime.dispose();
+    }
+});
+
 Deno.test('cts module host identity is embedder-defined and stable after creation', async () => {
     const runtime: V4Runtime = new V4Runtime({
         loader,
@@ -565,7 +628,7 @@ Deno.test('cts JSON payloads share their exact result with default imports', asy
     strictEqual(restores >= cases.length + 2, true);
 });
 
-Deno.test('cts runtime export accessors stay lazy across shared namespace cells', async () => {
+Deno.test('cts keeps module.exports accessors lazy and snapshots named properties at completion', async () => {
     const sources = new Map([
         ['inline:accessor-bundle', `
             export let reads = 0;
@@ -604,7 +667,7 @@ Deno.test('cts runtime export accessors stay lazy across shared namespace cells'
             var current = 'initial';
             export function update(value) { current = value; }
             export function redefine(value) {
-                Object.defineProperty(exports, 'value', { get() { return this === exports ? value : 'wrong receiver'; } });
+                Object.defineProperty(exports, 'value', { get() { reads++; return this === exports ? value : 'wrong receiver'; } });
             }
             export function remove() { delete exports.value; }
         `],
@@ -681,12 +744,14 @@ Deno.test('cts runtime export accessors stay lazy across shared namespace cells'
         const replacement = await runtime.evaluate(resolve('inline:accessor-replacement'));
         strictEqual(Object.keys(bundle).includes('never'), true);
         strictEqual(Object.keys(replacement).includes('never'), true);
-        strictEqual(bundle.reads, 0);
-        strictEqual(initial.reads, 0);
+        strictEqual(bundle.reads, 1);
+        strictEqual(initial.reads, 1);
+        strictEqual(bundle.never, undefined);
+        strictEqual(initial.never, undefined);
         strictEqual(bundle.fixed, 'static');
         strictEqual(bundle.receiver, true);
         strictEqual(bundle.setterOnly, undefined);
-        strictEqual(bundle.snapshot, 1);
+        strictEqual(bundle.snapshot, 2);
         const result = runtime.requireLocation(resolve('inline:accessor-bundle')) as Record<string, unknown>;
         strictEqual(bundle.default, result);
         strictEqual(result.snapshot, 2);
@@ -698,33 +763,37 @@ Deno.test('cts runtime export accessors stay lazy across shared namespace cells'
         strictEqual((consumer.readValue as () => unknown)(), 'initial');
         (bundle.update as (value: string) => void)('next');
         (initial.update as (value: string) => void)('updated');
-        strictEqual(bundle.PNG, 'next');
-        strictEqual(consumer.forwardedPNG, 'next');
-        strictEqual((consumer.readPNG as () => unknown)(), 'next');
-        strictEqual(initial.value, 'updated');
-        strictEqual(replacement.value, 'updated');
-        strictEqual(consumer.forwardedValue, 'updated');
-        strictEqual((consumer.readValue as () => unknown)(), 'updated');
+        strictEqual(result.PNG, 'next');
+        strictEqual((initial.default as Record<string, unknown>).value, 'updated');
+        strictEqual(bundle.PNG, 'first');
+        strictEqual(consumer.forwardedPNG, 'first');
+        strictEqual((consumer.readPNG as () => unknown)(), 'first');
+        strictEqual(initial.value, 'initial');
+        strictEqual(replacement.value, 'initial');
+        strictEqual(consumer.forwardedValue, 'initial');
+        strictEqual((consumer.readValue as () => unknown)(), 'initial');
         (bundle.redefine as () => void)();
         strictEqual(result.PNG, 'replacement descriptor');
-        strictEqual(bundle.PNG, 'next');
-        strictEqual(Object.getOwnPropertyDescriptor(bundle, 'PNG')?.value, 'next');
-        strictEqual(Object.getOwnPropertyDescriptor(replacement, 'value')?.value, 'updated');
-        strictEqual(replacement.reads, 0);
+        strictEqual(bundle.PNG, 'first');
+        strictEqual(Object.getOwnPropertyDescriptor(bundle, 'PNG')?.value, 'first');
+        strictEqual(Object.getOwnPropertyDescriptor(replacement, 'value')?.value, 'initial');
+        strictEqual(replacement.reads, 1);
         (initial.redefine as (value: string) => void)('redefined');
+        strictEqual(initial.reads, 2);
         strictEqual(initial.value, 'redefined');
         strictEqual(consumer.forwardedInitial, 'redefined');
         strictEqual((consumer.readInitial as () => unknown)(), 'redefined');
-        strictEqual(replacement.value, 'updated');
-        strictEqual(consumer.forwardedValue, 'updated');
-        strictEqual((consumer.readValue as () => unknown)(), 'updated');
+        strictEqual(initial.reads, 5);
+        strictEqual(replacement.value, 'initial');
+        strictEqual(consumer.forwardedValue, 'initial');
+        strictEqual((consumer.readValue as () => unknown)(), 'initial');
         (initial.remove as () => void)();
         strictEqual(initial.value, undefined);
         strictEqual(consumer.forwardedInitial, undefined);
         strictEqual((consumer.readInitial as () => unknown)(), undefined);
-        strictEqual(replacement.value, 'updated');
-        strictEqual(consumer.forwardedValue, 'updated');
-        strictEqual((consumer.readValue as () => unknown)(), 'updated');
+        strictEqual(replacement.value, 'initial');
+        strictEqual(consumer.forwardedValue, 'initial');
+        strictEqual((consumer.readValue as () => unknown)(), 'initial');
         const swap = await runtime.evaluate(resolve('inline:accessor-swap'));
         (swap.replaceSelf as () => void)();
         strictEqual(runtime.requireLocation(resolve('inline:accessor-swap')), swap);

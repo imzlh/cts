@@ -1,5 +1,6 @@
 import { log, errMsg } from './utils';
 import { readEnv } from './utils/env';
+import { DEFAULT_RUNTIME_EXPORT_COMPLETION_BINDING, type JavaScriptAnalysis } from './scan';
 import { moduleExtension } from './utils/path';
 import { err, ErrorKind, TransformError } from './errors';
 import type { SourceImportRequest, SourceRequest, SourceUnknownRuntimeImportRequest } from './types';
@@ -10,15 +11,7 @@ const smap = import.meta.use('sourcemap');
 
 // ── oxc native extension types ────────────────────────────────────────────────
 
-export enum OxcSourceFeature {
-    Decorators = 1,
-    BundleImport = 2,
-}
-
-export interface OxcSourceAnalysis {
-    featureFlags: number;
-    requests: readonly SourceRequest[];
-}
+export { SourceFeature as OxcSourceFeature, type JavaScriptAnalysis as OxcSourceAnalysis } from './scan';
 
 export interface OxcModule {
     transpile(source: string, opts?: OxcOptions): { code: string; deps: string[]; sourceMap?: string };
@@ -55,6 +48,7 @@ type NativeSourceRequest = Omit<SourceRequest, 'specifier' | 'runtimeUnknown'> &
 interface NativeSourceAnalysis {
     featureFlags: number;
     requests: readonly NativeSourceRequest[];
+    openExports?: boolean;
 }
 type OxcOptionKind = 'js' | 'jsx' | 'ts' | 'tsx' | 'cts';
 
@@ -241,7 +235,7 @@ export class OxcTranspiler {
         }
     }
 
-    analyzeSource(source: string, filename: string, lang?: string): OxcSourceAnalysis | null {
+    analyzeSource(source: string, filename: string, lang?: string): JavaScriptAnalysis | null {
         if (!this.analyzeSourceFn) return null;
         try {
             const kind = this.sourceKind(filename, lang);
@@ -252,7 +246,7 @@ export class OxcTranspiler {
         }
     }
 
-    analyzeSourceBytes(source: Uint8Array, filename: string, lang?: string): OxcSourceAnalysis | null {
+    analyzeSourceBytes(source: Uint8Array, filename: string, lang?: string): JavaScriptAnalysis | null {
         if (!this.analyzeSourceBytesFn) return null;
         try {
             const kind = this.sourceKind(filename, lang);
@@ -277,11 +271,14 @@ export class OxcTranspiler {
     }
 }
 
-function normalizeNativeAnalysis(analysis: NativeSourceAnalysis): OxcSourceAnalysis {
-    return {
-        featureFlags: analysis.featureFlags,
-        requests: normalizeNativeRequests(analysis.requests),
-    };
+function normalizeNativeAnalysis({ featureFlags, requests, openExports }: NativeSourceAnalysis): JavaScriptAnalysis {
+    const result: JavaScriptAnalysis = { featureFlags, requests: normalizeNativeRequests(requests) };
+    if (openExports !== undefined) {
+        result.runtimeExports = openExports
+            ? { openExports, completionBinding: DEFAULT_RUNTIME_EXPORT_COMPLETION_BINDING }
+            : { openExports };
+    }
+    return result;
 }
 
 function normalizeNativeRequests(requests: readonly NativeSourceRequest[]): SourceRequest[] {

@@ -34,6 +34,7 @@ function write(s: string): void {
 
 const SPIN = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
 const PAINT_MS = 200;
+const CLEAR_LINE = '\x1b[1A\x1b[2K';
 
 /**
  * TTY progress for precache/pack. Callers only mutate state; the class owns all
@@ -94,7 +95,7 @@ export class PrecacheProgress {
     }
 
     setActivity(label: string | null): void {
-        this.activity = label ? short(label) : null;
+        this.activity = label;
         this.ensureTimer();
     }
 
@@ -111,7 +112,7 @@ export class PrecacheProgress {
             const item = this.items.get(spec);
             if (!item) {
                 this.addItem(spec, `fetch ${short(spec)}`, total, true);
-            } else {
+            } else if (!item.downloaded) {
                 item.label = `fetch ${short(spec)}`;
                 item.downloaded = true;
             }
@@ -177,8 +178,7 @@ export class PrecacheProgress {
             clearInterval(this.timer);
             this.timer = null;
         }
-        if (isatty && this.drawn) this.clearLines(this.drawn);
-        this.drawn = 0;
+        this.clearForOutput();
         // Drop scan/download rows so the next phase does not show stale ✓ lines.
         this.items.clear();
         this.retainedFinished = [];
@@ -194,7 +194,7 @@ export class PrecacheProgress {
 
     /** Temporarily clear the spinner region so log lines can print. */
     clearForOutput(): void {
-        if (isatty && this.drawn) this.clearLines(this.drawn);
+        if (isatty && this.drawn) write(CLEAR_LINE.repeat(this.drawn));
         this.drawn = 0;
     }
 
@@ -235,10 +235,6 @@ export class PrecacheProgress {
         }
     }
 
-    private clearLines(n: number): void {
-        for (let i = 0; i < n; i++) write('\x1b[1A\x1b[2K');
-    }
-
     private render(): void {
         if (!isatty || this.stopped) return;
         const now = Date.now();
@@ -262,22 +258,16 @@ export class PrecacheProgress {
         const lines = [`${spin} ${C.bold(this.title)}: ${parts.join(', ')} ${C.dim(`${elapsedStr}s`)}`];
 
         if (this.activity) {
-            lines.push(`  ${C.cyan(spin)} ${truncate(this.activity, termWidth - 8)}`);
+            lines.push(`  ${C.cyan(spin)} ${truncate(short(this.activity), termWidth - 8)}`);
         }
 
-        const active: Array<{ item: DownloadItem; age: number }> = [];
-        for (const item of this.items.values()) {
-            if (item.finished) continue;
-            active.push({ item, age: now - item.startedMs });
-        }
-        active.sort((a, b) => b.age - a.age);
-
-        const room = Math.max(0, this.maxLines
+        let room = Math.max(0, this.maxLines
             - (this.activity ? 1 : 0)
             - (this.lastFinished ? 1 : 0)
             - this.retainedFinished.length);
-        for (let i = 0; i < active.length && i < room; i++) {
-            const { item, age } = active[i]!;
+        for (const item of this.items.values()) {
+            if (room-- === 0) break;
+            const age = now - item.startedMs;
             const ageStr = age >= 2000 ? C.yellow(` ${Math.floor(age / 1000)}s`) : '';
             const lbl = truncate(item.label, termWidth - 36);
             const bar = item.total ? renderBar(item.done, item.total, 12) : '';
@@ -300,8 +290,7 @@ export class PrecacheProgress {
             else lines.push(`  ${C.green('✓')} ${lbl} ${item.total ? C.dim(fmtBytes(item.total)) : ''}`);
         }
 
-        if (this.drawn) this.clearLines(this.drawn);
-        write(lines.join('\n') + '\n');
+        write(CLEAR_LINE.repeat(this.drawn) + lines.join('\n') + '\n');
         this.drawn = lines.length;
     }
 }
