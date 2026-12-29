@@ -771,3 +771,5 @@ export function parseArgs<T extends ArgTemplate>(argv: string[], tpl: T): ArgRes
     }
     return out as ArgResult<T>;
 }
+
+export { satisfies as versionSatisfies };
