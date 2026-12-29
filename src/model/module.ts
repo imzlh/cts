@@ -54,37 +54,10 @@ export enum ModuleRecordState {
 }
 
 /** A live result slot. `undefined` is a valid value after replacement. */
-export class ModuleResultSlot {
-    private current: unknown;
-    private initialized = false;
-    private replaced = false;
-
-    get hasValue(): boolean {
-        return this.initialized;
-    }
-
-    get hasReplacement(): boolean {
-        return this.replaced;
-    }
-
-    initialize(value: unknown): void {
-        if (this.initialized) return;
-        this.current = value;
-        this.initialized = true;
-    }
-
-    replace(value: unknown): void {
-        this.current = value;
-        this.initialized = true;
-        this.replaced = true;
-    }
-
-    read(): unknown {
-        if (!this.hasValue) {
-            throw new ModuleGraphError('ERR_MODULE_RESULT_UNAVAILABLE', 'Module result is not initialized');
-        }
-        return this.current;
-    }
+export interface ModuleResultSlot {
+    readonly hasValue: boolean;
+    readonly hasReplacement: boolean;
+    read(): unknown;
 }
 
 export function sameAttributes(
@@ -99,7 +72,7 @@ export function sameAttributes(
 
 export interface ModuleEvaluationResult {
     readonly namespace: Record<string, unknown>;
-    readonly resultSlot: Pick<ModuleResultSlot, 'hasValue' | 'hasReplacement' | 'read'>;
+    readonly resultSlot: ModuleResultSlot;
 }
 
 export class ModuleGraphError extends Error {
