@@ -429,17 +429,22 @@ export class UnifiedCompiler {
             prepared.set(location.specPath, {
                 location, snapshot, source, artifact, cacheKey, requests, children,
             });
-            const resolutions = await Promise.allSettled(requests.map((request, ordinal) =>
-                request.operation !== ModuleOperation.StaticImport
-                    ? Promise.resolve(null)
-                    : this.resolveStaticRequestAsync(location, request, ordinal)));
+            const ordinals: number[] = [];
+            const pending: Promise<SourceLocation>[] = [];
+            for (let ordinal = 0; ordinal < requests.length; ordinal++) {
+                const request = requests[ordinal]!;
+                if (request.operation !== ModuleOperation.StaticImport) continue;
+                ordinals.push(ordinal);
+                pending.push(this.resolveStaticRequestAsync(location, request, ordinal));
+            }
+            const resolutions = await Promise.allSettled(pending);
             this.assertActive();
 
-            for (let ordinal = 0; ordinal < resolutions.length; ordinal++) {
-                const resolution = resolutions[ordinal]!;
+            for (let index = 0; index < resolutions.length; index++) {
+                const resolution = resolutions[index]!;
                 if (resolution.status === 'rejected') throw resolution.reason;
                 const child = resolution.value;
-                if (!child) continue;
+                const ordinal = ordinals[index]!;
                 children.set(ordinal, child);
                 if (fallback) {
                     let parents = fallback.parentsByChild.get(child.specPath);
