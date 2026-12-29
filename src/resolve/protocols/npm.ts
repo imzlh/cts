@@ -4,13 +4,14 @@ import { guessFileKind } from './base';
 import { expectFetch, expectTarFiles, expectText, StepType, type Flow, type TarFile, type ProgressCallback } from '../../flow';
 import { fileUrlToPath, hasLeadingSlashDrive, joinPaths, dirname, basename, normalizePath, toPosixPath, pathRoot, cwd, schemeId, isPathWithin, relativePath, toFileUrl } from '../../utils/path';
 import { readText, resolveFile, clearNegativeCache, ensureDir, FILE_EXTENSIONS, isMissingFileError } from '../../utils/io';
-import { matchLatestVersion, latestVersion, latestRecordVersion, matchLatestRecordVersion, safeParse, fmtBytes, hashString, matchesIntegrity, hasSupportedIntegrity, isValidNpmPackageName, npmDepTarget, parseNpmAliasDep, errMsg, isDigitCode, hasSemverPrefix, isNpmUrlStoreVersion } from '../../utils/misc';
+import { matchLatestVersion, latestVersion, versionSatisfies, safeParse, fmtBytes, hashString, matchesIntegrity, hasSupportedIntegrity, isValidNpmPackageName, npmDepTarget, parseNpmAliasDep, errMsg, isDigitCode, hasSemverPrefix, isNpmUrlStoreVersion } from '../../utils/misc';
 import {
     readPkg, createCtx, resolveMain, resolveSubpath, resolveImports, getBinMap, resolvePackagePath, resolvePackageBinPath,
     fileLookup, resolveLocalFilePath, isPackageSubpathBlockedByExports, isRootExportRuntimeless,
     packagePathNotExportedError, packageImportNotDefinedError, type ResolvedPath,
 } from '../pkg';
 import { loadNpmConfig, npmAuthHeaders, type NpmConfig } from '../npm-config';
+import { registryStoreVersions, type StoreListings } from '../npm-store';
 import { collectDeclaredDeps, supportsOptionalPackage, type PackageSeed } from '../dependencies';
 import { err, ErrorKind } from '../../errors';
 import { log } from '../../utils/log';
@@ -299,7 +300,7 @@ function localPackageMatchesRange(version: string | undefined, range: string): b
     if (canUseLocalPackageForRange(range)) return true;
     // URL / github ranges pin a dist, not a semver — never treat a local copy as a match.
     if (isOpaqueVersionRange(range)) return false;
-    return version === range || matchLatestVersion([version], range) === version;
+    return versionSatisfies(version, range);
 }
 
 function packageJsonVersionFromTar(files: TarFile[]): string | null {
@@ -396,10 +397,7 @@ export class NpmHandler implements ProtocolHandler {
             if (!oldest.done) this.pendingMeta.delete(oldest.value);
         }
     }
-    /** lockedVersionForRange results per `name\0range` — the lock LIKE-scan is
-     *  O(all cached modules); entries are dropped when a module is persisted
-     *  into the lock (onLockModulePersisted), so mid-run installs stay fresh. */
-    private readonly lockedRangeCache = new Map<string, string | null>();
+    private readonly lockedRangeCache = new Map<string, Map<string, string | null>>();
     /** parentOrigin results per parent string — parents repeat across a graph
      *  and the classification is run-stable (same assumption as ownerDirCache). */
     private readonly parentOriginCache = new Map<string, 'cache' | 'node_modules' | 'project'>();
@@ -407,12 +405,9 @@ export class NpmHandler implements ProtocolHandler {
     private readonly realPathCache = new Map<string, string | null>();
     private readonly pendingLifecycle: LifecycleScriptEntry[] = [];
     private readonly queuedLifecycle = new Set<string>();
-    /** Flat-store version lists per package name (avoids readdir thrash). */
-    private readonly storeVersionsCache = new Map<string, string[]>();
+    private readonly storeListings: StoreListings = new Map();
     /** Packages already warned about an unattested/stale store fallback (once each). */
     private readonly warnedStoreFallback = new Set<string>();
-    /** One readdir of cacheDir / scope dirs for listStoreVersions. */
-    private readonly storeListings = new Map<string, string[]>();
 
     constructor(
         private readonly cfg: RuntimeConfig,
@@ -435,7 +430,6 @@ export class NpmHandler implements ProtocolHandler {
         this.lockedRangeCache.clear();
         this.parentOriginCache.clear();
         this.realPathCache.clear();
-        this.storeVersionsCache.clear();
         this.warnedStoreFallback.clear();
         this.storeListings.clear();
         this.npmCfg = null;
@@ -489,7 +483,7 @@ export class NpmHandler implements ProtocolHandler {
         onProgress?: ProgressCallback,
     ): Flow<void> {
         const seen = new Set<string>();
-        const queue: Array<{ name: string; version: string }> = [];
+        let queue: Array<{ name: string; version: string }> = [];
         for (const s of seeds) {
             if (!s.name || !s.version) continue;
             const key = `${s.name}@${s.version}`;
@@ -499,7 +493,8 @@ export class NpmHandler implements ProtocolHandler {
         }
         while (queue.length > 0) {
             // Batch one BFS layer so FLOW_ALL can parallelize ensureInstalled.
-            const layer = queue.splice(0, queue.length);
+            const layer = queue;
+            queue = [];
             const flows: Flow<void>[] = [];
             for (const seed of layer) {
                 flows.push(this.ensureInstallGraphNode(seed.name, seed.version, seen, queue, onProgress));
@@ -1245,8 +1240,8 @@ export class NpmHandler implements ProtocolHandler {
     }
 
     private lockedVersionForRange(name: string, range: string): string | null {
-        const key = `${name}\0${range}`;
-        const hit = this.lockedRangeCache.get(key);
+        let ranges = this.lockedRangeCache.get(name);
+        const hit = ranges?.get(range);
         if (hit !== undefined) return hit;
         const lock = this.cfg.lockStore;
         if (!lock) return null;
@@ -1272,24 +1267,16 @@ export class NpmHandler implements ProtocolHandler {
                 ? latestVersion(list)
                 : matchLatestVersion(list, range) ?? (list.includes(range) ? range : null);
         }
-        this.lockedRangeCache.set(key, result);
+        if (!ranges) this.lockedRangeCache.set(name, ranges = new Map());
+        ranges.set(range, result);
         return result;
     }
 
-    /** Lock gained a module — locked-range memos for its package may now have an
-     *  answer and must not keep serving a stale miss. */
     onLockModulePersisted(specPath: string): void {
-        if (!specPath.startsWith('npm:')) return;
-        let name: string;
+        if (!this.lockedRangeCache.size || !specPath.startsWith('npm:')) return;
         try {
-            name = parseNpmSpec(specPath).name;
-        } catch {
-            return;
-        }
-        const prefix = `${name}\0`;
-        for (const key of this.lockedRangeCache.keys()) {
-            if (key.startsWith(prefix)) this.lockedRangeCache.delete(key);
-        }
+            this.lockedRangeCache.delete(parseNpmSpec(specPath).name);
+        } catch {}
     }
 
     private parentOrigin(parent?: string, sourceParentPath?: string): 'cache' | 'node_modules' | 'project' | 'none' {
@@ -1623,7 +1610,7 @@ export class NpmHandler implements ProtocolHandler {
         yield { type: StepType.FS_ENSURE_DIR, path: pkgDir };
         log.debug('npm', () => `write ${name}@${ver} (url) -> ${pkgDir}`);
         yield* this.writeArchive(pkgDir, files);
-        this.invalidateStoreListing(name);
+        this.storeListings.delete(packageScope(name) ?? '');
         clearNegativeCache();
         this.indexBins(pkgDir, `${name}@${ver}`, true);
         this.linkCacheAlias(name, pkgDir);
@@ -1732,14 +1719,14 @@ export class NpmHandler implements ProtocolHandler {
         if (cached !== undefined) return cached;
         const meta = yield* this.fetchMeta(name, onProgress);
         const tags = meta['dist-tags'] ?? {};
-        let resolved: string;
+        let resolved: string | null;
         if (!norm || norm === 'latest') {
-            resolved = tags.latest ?? latestRecordVersion(meta.versions);
+            resolved = tags.latest ?? latestVersion(Object.keys(meta.versions));
             if (!resolved) throw err(ErrorKind.VersionNotFound, 'No versions found in npm metadata');
         } else if (tags[norm]) resolved = tags[norm];
         else if (hasSemverPrefix(norm) && meta.versions[norm]) resolved = norm;
         else {
-            const matched = matchLatestRecordVersion(meta.versions, norm);
+            const matched = matchLatestVersion(Object.keys(meta.versions), norm);
             if (!matched) throw err(ErrorKind.VersionNotFound, `Could not find npm package '${name}' matching '${range}'.`);
             resolved = matched;
         }
@@ -1777,7 +1764,7 @@ export class NpmHandler implements ProtocolHandler {
      * the network, so it is safe under `--cached-only`.
      */
     private *attestedStoreVersion(name: string, cause: unknown): Flow<string | null> {
-        const store = this.listStoreVersions(name).filter(v => !isNpmUrlStoreVersion(v));
+        const store = registryStoreVersions(this.cacheDir, name, this.storeListings);
         if (store.length === 0) return null;
         const meta = yield* this.readMetaFromDiskAnyAge(name);
         if (meta) {
@@ -1962,7 +1949,7 @@ export class NpmHandler implements ProtocolHandler {
         const writeStarted = Date.now();
         yield* this.writeArchive(dir, files);
         log.debug('npm', () => `wrote ${name}@${ver} in ${Date.now() - writeStarted}ms`);
-        this.invalidateStoreListing(name);
+        this.storeListings.delete(packageScope(name) ?? '');
         this.linkCacheAlias(name, dir);
         // Clear negative exists cache poisoned by mid-extract sibling resolves.
         clearNegativeCache();
@@ -2145,27 +2132,22 @@ export class NpmHandler implements ProtocolHandler {
             const dir = joinPaths(this.cacheDir, `${name}@${locked}`);
             if (fs.exists(joinPaths(dir, 'package.json'))) return dir;
         }
+        if (unconstrained && !allowUnconstrainedStoreHit) return null;
         const norm = stripLeadingV(range);
         if (isExactSemver(norm)) {
             const dir = joinPaths(this.cacheDir, `${name}@${norm}`);
             if (fs.exists(joinPaths(dir, 'package.json'))) return dir;
         }
-        // Match among flat-store versions without registry meta (warm re-cache).
-        // Skip URL-tagged dirs so a github pin cannot satisfy ^1.0.0 by accident.
-        const versions = this.listStoreVersions(name).filter(v => !isNpmUrlStoreVersion(v));
+        const versions = registryStoreVersions(this.cacheDir, name, this.storeListings);
         if (versions.length > 0) {
             const matched = unconstrained
-                ? (allowUnconstrainedStoreHit ? latestVersion(versions) : null)
+                ? latestVersion(versions)
                 : (matchLatestVersion(versions, norm) ?? (versions.includes(norm) ? norm : null));
             if (matched) {
                 const dir = joinPaths(this.cacheDir, `${name}@${matched}`);
                 if (fs.exists(joinPaths(dir, 'package.json'))) return dir;
             }
         }
-        // The bare `<cacheDir>/<name>` alias is also store contents, and
-        // localPackageMatchesRange() accepts ANY version for an unconstrained
-        // range — so it needs the same gate or it reopens the same hole.
-        if (unconstrained && !allowUnconstrainedStoreHit) return null;
         const alias = joinPaths(this.cacheDir, name);
         try {
             if (fs.exists(joinPaths(alias, 'package.json'))) {
@@ -2186,46 +2168,6 @@ export class NpmHandler implements ProtocolHandler {
         } catch {
             return target; // broken symlink still names the intended slot
         }
-    }
-
-    /** Versions present as `<cache>/npm/<name>@<ver>` (scoped under scope dir). */
-    private listStoreVersions(name: string): string[] {
-        if (!isValidNpmPackageName(name)) return [];
-        const hit = this.storeVersionsCache.get(name);
-        // [] is a valid negative listing — do not re-readdir every miss.
-        if (hit !== undefined) return hit;
-        const versions: string[] = [];
-        const slash = name.indexOf('/');
-        const prefix = `${name.slice(slash + 1)}@`;
-        const entries = this.listStoreEntries(slash === -1 ? '' : name.slice(0, slash));
-        for (const entry of entries) {
-            if (entry.startsWith(prefix)) {
-                const ver = entry.slice(prefix.length);
-                if (ver && (slash !== -1 || !ver.includes('/'))) versions.push(ver);
-            }
-        }
-        this.storeVersionsCache.set(name, versions);
-        return versions;
-    }
-
-    private listStoreEntries(scope: string): string[] {
-        const hit = this.storeListings.get(scope);
-        if (hit !== undefined) return hit;
-        let listing: string[] = [];
-        try {
-            listing = fs.readdir(scope ? joinPaths(this.cacheDir, scope) : this.cacheDir);
-        } catch {
-            listing = [];
-        }
-        this.storeListings.set(scope, listing);
-        return listing;
-    }
-
-    /** Drop cached readdir after a package is written into the store. */
-    private invalidateStoreListing(name?: string): void {
-        this.storeListings.clear();
-        if (name) this.storeVersionsCache.delete(name);
-        else this.storeVersionsCache.clear();
     }
 
     /** Try to install each optionalDependency. Failures are non-fatal (platform mismatch, etc). */
