@@ -389,7 +389,7 @@ export class Transformer {
     private loadInlineSourceMapBytes(moduleKey: string, localPath: string, bytes: Uint8Array): void {
         if (!this.inlineSourceMaps || bytes.byteLength === 0) return;
         const windowStart = Math.max(0, bytes.byteLength - INLINE_SOURCEMAP_TAIL_BYTES);
-        const url = embeddedSourceMapUrlFromTail(engine.decodeString(bytes.subarray(windowStart)));
+        const url = embeddedSourceMapUrl(engine.decodeString(bytes.subarray(windowStart)));
         if (url !== undefined) this.loadResolvedInlineSourceMap(moduleKey, localPath, url);
     }
 
@@ -519,12 +519,7 @@ export class Transformer {
     }
 }
 
-/**
- * Extract the sourceMappingURL from the complete last source line. String
- * callers already own the source, so retaining a long data URL or path here is
- * cheap and avoids silently truncating a valid annotation. Byte callers keep
- * their bounded tail scan below so multi-MB files are not decoded wholesale.
- */
+/** String callers retain the full source line; byte callers pass a bounded tail. */
 function embeddedSourceMapUrl(code: string): string | undefined {
     let end = code.length;
     while (end > 0) {
@@ -537,23 +532,6 @@ function embeddedSourceMapUrl(code: string): string | undefined {
 }
 
 const INLINE_SOURCEMAP_TAIL_BYTES = 4096;
-
-/**
- * Tail variant for byte pipelines. When the window begins mid-line
- * (lineStart === 0) the full-line match is unavailable, so the annotation is
- * matched end-anchored instead — minified single-line bundles end with it
- * glued after code.
- */
-function embeddedSourceMapUrlFromTail(tail: string): string | undefined {
-    let end = tail.length;
-    while (end > 0) {
-        const ch = tail.charCodeAt(end - 1);
-        if (ch !== 10 && ch !== 13 && ch !== 32 && ch !== 9) break;
-        end--;
-    }
-    const lineStart = Math.max(tail.lastIndexOf('\n', end - 1), tail.lastIndexOf('\r', end - 1)) + 1;
-    return matchSourceMapAnnotation(tail.slice(lineStart, end), lineStart === 0);
-}
 
 /** Full-line first; end-anchored only where the line start is provably present. */
 const SOURCEMAP_FULL_LINE = /^[\t ]*\/\/[#@][\t ]*sourceMappingURL=([^\s]+)[\t ]*$/;
