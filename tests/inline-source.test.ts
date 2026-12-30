@@ -49,13 +49,16 @@ Deno.test('cts published modules outlive staging transactions and remain linkabl
     const transaction = graph.begin();
     const consumer = transaction.prepare({ specPath: 'inline:consumer' }, {
         descriptor: { payloadKind: PayloadKind.JavaScript, sourceDigest: 'consumer' },
-        source: 'export { answer } from "inline:published";',
+        source: 'import { answer as first } from "inline:published"; import { answer as second } from "inline:alias"; export const answer = first + second;',
     });
+    transaction.connect(consumer, {
+        ordinal: 1, operation: ModuleOperation.StaticImport, specifier: 'inline:alias',
+    }, graph.get('inline:published')!, 1);
     transaction.connect(consumer, {
         ordinal: 0, operation: ModuleOperation.StaticImport, specifier: 'inline:published',
     }, graph.get('inline:published')!, 0);
     transaction.commit();
-    strictEqual((await graph.evaluate(consumer)).namespace.answer, 42);
+    strictEqual((await graph.evaluate(consumer)).namespace.answer, 84);
 });
 
 Deno.test('cts inline entries resolve dependencies from their local source location', async () => {

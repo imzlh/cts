@@ -41,7 +41,7 @@ export class ModuleRecord {
     #hasResultReplacement = false;
     #resultGetter: (() => unknown) | undefined;
     #occurrences = new Map<number, ModuleBinding>();
-    #nativeTargets = new Map<number, ModuleRecord>();
+    #nativeTargets: (ModuleRecord | undefined)[] = [];
     #nativeHandle: NativeModuleHandle;
     #driver: NativeModuleDriver;
     #authority: object;
@@ -196,11 +196,11 @@ export class ModuleRecord {
             if (!target) {
                 throw new ModuleGraphError('ERR_MODULE_NATIVE_SLOT_REQUIRED', `Static import '${request.specifier}' has no native slot`);
             }
-            const nativePrevious = this.#nativeTargets.get(nativeIndex);
+            const nativePrevious = this.#nativeTargets[nativeIndex];
             if (nativePrevious && nativePrevious !== target) {
                 throw new ModuleGraphError('ERR_MODULE_DEPENDENCY_REBOUND', `Native request ${nativeIndex} is already bound in ${this.id}`);
             }
-            this.#nativeTargets.set(nativeIndex, target);
+            this.#nativeTargets[nativeIndex] = target;
         }
         if (!previous) this.#occurrences.set(request.ordinal, { request, target, targetIdentity, nativeIndex, deferred });
     }
@@ -212,7 +212,7 @@ export class ModuleRecord {
 
     nativeTargetAt(authority: object, index: number): ModuleRecord | undefined {
         this.assertAuthority(authority);
-        return this.#nativeTargets.get(index);
+        return this.#nativeTargets[index];
     }
 
     markPrepared(authority: object): void {
@@ -343,7 +343,7 @@ export class ModuleRecord {
         this.#evaluationPromise = undefined;
         this.#namespaceValue = undefined;
         this.#occurrences.clear();
-        this.#nativeTargets.clear();
+        this.#nativeTargets.length = 0;
     }
 
     assertUsable(authority: object): void {
