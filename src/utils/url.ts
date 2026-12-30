@@ -134,9 +134,11 @@ class URLSearchParams {
     getAll(name: string): string[] {
         requireArguments('URLSearchParams.getAll', arguments.length, 1);
         const nameStr = String(name);
-        return this.#params
-            .filter(([k]) => k === nameStr)
-            .map(([, v]) => v);
+        const values: string[] = [];
+        for (const [key, value] of this.#params) {
+            if (key === nameStr) values.push(value);
+        }
+        return values;
     }
 
     has(name: string, value?: string): boolean {
@@ -156,24 +158,17 @@ class URLSearchParams {
         const nameStr = String(name);
         const valueStr = String(value);
 
+        const params: Array<[string, string]> = [];
         let found = false;
-        this.#params = this.#params.filter(([k]) => {
-            if (k === nameStr) {
-                if (!found) {
-                    found = true;
-                    return true;
-                }
-                return false;
+        for (const entry of this.#params) {
+            if (entry[0] !== nameStr) params.push(entry);
+            else if (!found) {
+                params.push([nameStr, valueStr]);
+                found = true;
             }
-            return true;
-        });
-
-        if (found) {
-            const index = this.#params.findIndex(([k]) => k === nameStr);
-            this.#params[index] = [nameStr, valueStr];
-        } else {
-            this.#params.push([nameStr, valueStr]);
         }
+        if (!found) params.push([nameStr, valueStr]);
+        this.#params = params;
 
         this.#notifyUpdate();
     }
