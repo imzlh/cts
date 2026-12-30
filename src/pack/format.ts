@@ -444,7 +444,7 @@ function spanKey(start: number, end: number): string {
 }
 
 function validateBlobLayout(modules: Record<string, unknown>): void {
-    const spans: BlobSpan[] = [];
+    const spans = new Map<string, BlobSpan>();
     const artifactOwner = new Map<string, string>();
     const sourceSpans = new Set<string>();
 
@@ -454,7 +454,9 @@ function validateBlobLayout(modules: Record<string, unknown>): void {
         if (source.length > 0) {
             const key = spanKey(source.offset, source.offset + source.length);
             sourceSpans.add(key);
-            spans.push({ start: source.offset, end: source.offset + source.length, id, what: 'source' });
+            const span = { start: source.offset, end: source.offset + source.length, id, what: 'source' };
+            const capturedKey = spanKey(span.start, span.end);
+            if (!spans.has(capturedKey)) spans.set(capturedKey, span);
         }
         const artifact = raw.artifact as PackCompilerArtifact | undefined;
         if (artifact && artifact.length > 0) {
@@ -466,7 +468,9 @@ function validateBlobLayout(modules: Record<string, unknown>): void {
                     `range ${artifact.offset}+${artifact.length}; artifacts are compiled under their own module id`);
             }
             artifactOwner.set(key, id);
-            spans.push({ start: artifact.offset, end: artifact.offset + artifact.length, id, what: 'artifact' });
+            const span = { start: artifact.offset, end: artifact.offset + artifact.length, id, what: 'artifact' };
+            const capturedKey = spanKey(span.start, span.end);
+            if (!spans.has(capturedKey)) spans.set(capturedKey, span);
         }
     }
 
@@ -479,12 +483,7 @@ function validateBlobLayout(modules: Record<string, unknown>): void {
         }
     }
 
-    const distinct = new Map<string, BlobSpan>();
-    for (const span of spans) {
-        const key = spanKey(span.start, span.end);
-        if (!distinct.has(key)) distinct.set(key, span);
-    }
-    const sorted = [...distinct.values()].sort((a, b) => a.start - b.start || a.end - b.end);
+    const sorted = [...spans.values()].sort((a, b) => a.start - b.start || a.end - b.end);
     let coveredTo = 0;
     let coveredBy: BlobSpan | null = null;
     for (const span of sorted) {
