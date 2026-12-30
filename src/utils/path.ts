@@ -156,16 +156,6 @@ export function toHostPath(p: string): string {
     return p.indexOf('/') === -1 ? p : p.replace(/\//g, '\\');
 }
 
-/** toHostPath over an array; `undefined` holes become ''. */
-export function toHostPaths(paths: string[]): string[] {
-    const out = new Array<string>(paths.length);
-    for (let i = 0; i < paths.length; i++) {
-        const p = paths[i];
-        out[i] = p === undefined ? '' : toHostPath(p);
-    }
-    return out;
-}
-
 /** Posix-ish path + upper drive letter so Windows case doesn't split cache keys. */
 export function canonicalizePath(p: string): string {
     p = normalizeSlashes(p);
