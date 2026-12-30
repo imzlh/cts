@@ -63,7 +63,7 @@ function decodeMappings(map: SourceMap): number[][][] {
             if (generatedColumn < previousColumn || generatedColumn > MAX_COORDINATE) {
                 throw new Error('Source-map columns must be sorted and nonnegative.');
             }
-            const segment = [generatedColumn];
+            fields[0] = generatedColumn;
             if (fields.length > 1) {
                 sourceIndex += fields[1]!;
                 sourceLine += fields[2]!;
@@ -72,16 +72,18 @@ function decodeMappings(map: SourceMap): number[][][] {
                     sourceColumn < 0 || sourceColumn > MAX_COORDINATE) {
                     throw new Error('Invalid source mapping coordinate.');
                 }
-                segment.push(sourceIndex, sourceLine, sourceColumn);
+                fields[1] = sourceIndex;
+                fields[2] = sourceLine;
+                fields[3] = sourceColumn;
                 if (fields.length === 5) {
                     nameIndex += fields[4]!;
                     if (nameIndex < 0 || nameIndex >= map.names.length) {
                         throw new Error('Invalid source-map name index.');
                     }
-                    segment.push(nameIndex);
+                    fields[4] = nameIndex;
                 }
             }
-            return segment;
+            return fields;
         });
     });
 }
@@ -161,23 +163,31 @@ export function composeSourceMaps(outerInput: SourceMapInput, innerInput: Source
     const innerLines = decodeMappings(inner);
     const names: string[] = [];
     const nameIndices = new Map<string, number>();
-    const lines = decodeMappings(outer).map(line => line.map(segment => {
-        const original = segment.length > 1 ? findSegment(innerLines[segment[2]!], segment[3]!) : undefined;
-        if (!original || original.length === 1) return [segment[0]!];
-        const result = [segment[0]!, original[1]!, original[2]!, original[3]!];
-        const name = original.length === 5 ? inner.names[original[4]!]
-            : segment.length === 5 ? outer.names[segment[4]!] : undefined;
-        if (name !== undefined) {
-            let nameIndex = nameIndices.get(name);
-            if (nameIndex === undefined) {
-                nameIndex = names.length;
-                names.push(name);
-                nameIndices.set(name, nameIndex);
+    const lines = decodeMappings(outer);
+    for (const line of lines) {
+        for (const segment of line) {
+            const original = segment.length > 1 ? findSegment(innerLines[segment[2]!], segment[3]!) : undefined;
+            if (!original || original.length === 1) {
+                segment.length = 1;
+                continue;
             }
-            result.push(nameIndex);
+            const name = original.length === 5 ? inner.names[original[4]!]
+                : segment.length === 5 ? outer.names[segment[4]!] : undefined;
+            segment.length = 4;
+            segment[1] = original[1]!;
+            segment[2] = original[2]!;
+            segment[3] = original[3]!;
+            if (name !== undefined) {
+                let nameIndex = nameIndices.get(name);
+                if (nameIndex === undefined) {
+                    nameIndex = names.length;
+                    names.push(name);
+                    nameIndices.set(name, nameIndex);
+                }
+                segment.push(nameIndex);
+            }
         }
-        return result;
-    }));
+    }
     return {
         version: 3,
         file: outer.file,
