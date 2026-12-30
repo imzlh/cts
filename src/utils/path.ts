@@ -350,8 +350,8 @@ export function resolvePath(...parts: string[]): string {
 
 /** POSIX-relative path from `base` to `target`, or null if `target` isn't under `base`. */
 export function relativePath(base: string, target: string): string | null {
-    let b = normalizePath(toPosixPath(base));
-    const t = normalizePath(toPosixPath(target));
+    let b = normalizePath(base);
+    const t = normalizePath(target);
     if (b !== '/' && b.endsWith('/')) b = b.slice(0, -1);
     const baseKey = isWindows ? b.toLowerCase() : b;
     const targetKey = isWindows ? t.toLowerCase() : t;
