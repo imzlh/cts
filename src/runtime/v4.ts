@@ -23,7 +23,6 @@ import { ModuleOperation } from '../types';
 import { err, ErrorKind, setErrorCode } from '../errors';
 import {
     dirname,
-    schemeId,
     toHostPath,
 } from '../utils';
 

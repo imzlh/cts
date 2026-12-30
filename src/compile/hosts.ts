@@ -1,5 +1,5 @@
 import type { ModuleRecord, ModuleResultCapability } from '../graph/record';
-import type { ModuleHostFacade, ModuleHostOptions, ModuleRequire, SourceLocation } from '../load/providers';
+import type { ModuleHostFacade, ModuleHostOptions, SourceLocation } from '../load/providers';
 import { ModuleRecordState } from '../model/module';
 import { dirname, toHostPath } from '../utils/path';
 

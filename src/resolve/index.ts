@@ -1115,7 +1115,7 @@ export class ModuleResolver {
             persistSource?: boolean;
         },
     ): ModuleInfo {
-        const { parent, attr, sourceParentPath, nodeResolverEpoch, sourceKey, requestKey } = request;
+        const { attr, nodeResolverEpoch, sourceKey, requestKey } = request;
         const transient = this.isTransientResolve(attr);
         // A frozen edge may resolve to an explicit runtime view (for example a
         // persisted ctsview:text target) whose payload kind already matches the

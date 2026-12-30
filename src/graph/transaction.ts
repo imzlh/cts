@@ -3,7 +3,6 @@ import {
     isStaticRequest,
     ModuleGraphError,
     ModuleRecordState,
-    type ModuleDescriptor,
     type ModuleEvaluationResult,
     type ModuleIdentity,
     type ModuleRequest,

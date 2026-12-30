@@ -58,7 +58,7 @@ export class JsrHandler implements ProtocolHandler {
         this.metaMem.clear();
     }
 
-    *resolve(spec: string, parent: string, attr?: Record<string, unknown>, onProgress?: ProgressCallback): Flow<ModuleInfo> {
+    *resolve(spec: string, parent: string, _attr?: Record<string, unknown>, onProgress?: ProgressCallback): Flow<ModuleInfo> {
         let parsed: ParsedJsrSpec;
         if ((spec.startsWith('./') || spec.startsWith('../')) && parent.startsWith('jsr:')) {
             const pp = this.parseSpec(parent);

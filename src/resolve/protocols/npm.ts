@@ -20,7 +20,6 @@ import { LRU, isWindows, getMemoryTier } from '../../utils/index';
 import { findLocalBin } from '../../utils/bin';
 import pkg from '../../../package.json' with { type: 'json' };
 
-const os = import.meta.use('os');
 const fs = import.meta.use('fs');
 const engine = import.meta.use('engine');
 const crypto = import.meta.use('crypto');
