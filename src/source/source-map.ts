@@ -142,18 +142,6 @@ function encodeMappings(lines: number[][][]): string {
     }).join(';');
 }
 
-export function traceSourceMap(
-    input: SourceMapInput,
-    generatedLine: number,
-    generatedColumn: number,
-): { line: number; column: number } | null {
-    const lines = decodeMappings(readSourceMap(input));
-    const original = findSegment(lines[generatedLine], generatedColumn);
-    return original && original.length > 1
-        ? { line: original[2]!, column: original[3]! }
-        : null;
-}
-
 export function composeSourceMaps(outerInput: SourceMapInput, innerInput: SourceMapInput): SourceMap {
     const outer = readSourceMap(outerInput);
     const inner = readSourceMap(innerInput);
