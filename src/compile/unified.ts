@@ -229,11 +229,6 @@ export class UnifiedCompiler {
                     { source: source?.source ?? snapshot.source, descriptor: snapshot.descriptor },
                     { hostNames, bytecode: artifact?.bytecode },
                 );
-            } catch (error) {
-                if (!artifact) throw error;
-                throw new ArtifactRestoreError(`Cannot restore '${location.specPath}'`, { cause: error });
-            }
-            try {
                 if (artifact) this.validateArtifactRequestMetadata(requests);
                 this.validateNativeRequests(record, requests);
             } catch (error) {
@@ -582,12 +577,6 @@ export class UnifiedCompiler {
                 { specPath: location.specPath }, source,
                 { hostNames, bytecode: artifact?.bytecode },
             );
-        } catch (error) {
-            if (!artifact) throw error;
-            this.options.artifactCache?.invalidate(cacheKey!);
-            throw new ArtifactRestoreError(`Cannot restore '${location.specPath}'`, { cause: error });
-        }
-        try {
             if (artifact) this.validateArtifactRequestMetadata(requests);
             this.validateNativeRequests(record, requests);
         } catch (error) {
@@ -691,11 +680,6 @@ export class UnifiedCompiler {
                         bytecode: artifact.bytecode,
                     },
                 );
-            } catch (error) {
-                this.options.artifactCache?.invalidate(cacheKey);
-                throw new ArtifactRestoreError(`Cannot restore '${location.specPath}'`, { cause: error });
-            }
-            try {
                 this.validateArtifactRequestMetadata(requests);
                 this.validateNativeRequests(record, requests);
             } catch (error) {
