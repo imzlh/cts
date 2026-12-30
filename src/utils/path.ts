@@ -381,15 +381,3 @@ export function isRelative(s: string): boolean {
     return s === '.' || s === '..' ||
         s.startsWith('./') || s.startsWith('../') || s.startsWith('.\\') || s.startsWith('..\\');
 }
-
-/**
- * Parent directory identity for relative resolve/scan caches. Handles file://,
- * Windows /C:…, and scheme parents; no slash → keep full parent.
- */
-export function parentDirKey(parent: string): string {
-    let base = parent;
-    if (schemeId(base) === 'file') base = fileUrlToPath(base);
-    const dir = dirname(base);
-    // dirname('npm:pkg@1') is '.' — keep the whole parent ref.
-    return dir === '.' ? base : dir;
-}
