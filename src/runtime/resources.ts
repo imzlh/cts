@@ -29,21 +29,10 @@ export class ResourceManager {
             catch (e) { log.debug('resources', 'cleanup error', e); }
         }
     }
-
-    get released(): boolean { return this.done; }
 }
 
-/** ResourceManager with standard pre-cache cleanups. */
-export function createResourceManager(): ResourceManager {
-    const mgr = new ResourceManager();
-
-    mgr.register(closeConnectionPools);
-    mgr.register(clearDnsCache);
-    mgr.register(clearPkgCache);
-
-    mgr.register(clearResolveCache);
-
-    return mgr;
-}
-
-export const resources = createResourceManager();
+export const resources = new ResourceManager();
+resources.register(closeConnectionPools);
+resources.register(clearDnsCache);
+resources.register(clearPkgCache);
+resources.register(clearResolveCache);
