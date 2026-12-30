@@ -291,27 +291,15 @@ export function normalizePath(p: string): string {
     let prefix = '';
     let start = 0;
     if (isWindows) {
-        const verbatimUnc = p.match(/^\/\/[?.]\/UNC\/[^/]+\/[^/]+(?=\/|$)/i);
-        const verbatimDrive = p.match(/^\/\/[?.]\/[A-Za-z]:/);
-        const deviceNamespace = p.match(/^\/\/[?.]\//);
-        const deviceRoot = p.match(/^\/\/[?.]\/[^/]+(?=\/|$)/);
-        const unc = p.match(/^\/\/[^/]+\/[^/]+(?=\/|$)/);
-        if (verbatimUnc) {
-            prefix = verbatimUnc[0];
-            start = prefix.length;
-        } else if (verbatimDrive) {
-            prefix = verbatimDrive[0];
-            start = prefix.length;
-        } else if (deviceRoot) {
-            // The namespace's first component is a root: `..` must not walk back
-            // through it (\\.\pipe\name, \\?\GLOBALROOT\Device\...).
-            prefix = deviceRoot[0];
-            start = prefix.length;
-        } else if (deviceNamespace) {
-            prefix = deviceNamespace[0];
-            start = prefix.length;
-        } else if (unc) {
-            prefix = unc[0];
+        const rootMatch = p.startsWith('//')
+            ? p.match(/^\/\/[?.]\/UNC\/[^/]+\/[^/]+(?=\/|$)/i)
+                ?? p.match(/^\/\/[?.]\/[A-Za-z]:/)
+                ?? p.match(/^\/\/[?.]\/[^/]+(?=\/|$)/)
+                ?? p.match(/^\/\/[?.]\//)
+                ?? p.match(/^\/\/[^/]+\/[^/]+(?=\/|$)/)
+            : null;
+        if (rootMatch) {
+            prefix = rootMatch[0];
             start = prefix.length;
         } else if (p.length >= 3 && p[1] === ':' && p[2] === '/' && isAsciiAlpha(p.charCodeAt(0))) {
             prefix = p.slice(0, 2);
