@@ -169,13 +169,7 @@ export interface ResolvedPath {
 }
 
 type TargetMode = 'legacy' | 'exports' | 'imports';
-type TargetOutcome =
-    | { status: 'resolved'; value: ResolvedPath }
-    | { status: 'blocked' }
-    | { status: 'unmatched' };
-
-const UNMATCHED: TargetOutcome = { status: 'unmatched' };
-const BLOCKED: TargetOutcome = { status: 'blocked' };
+type TargetOutcome = ResolvedPath | null | undefined;
 
 export function createCtx(dir: string, opts: Omit<ResolveCtx, 'pkgDir' | 'pkg'> = {}): ResolveCtx | null {
     const pkg = readPkg(dir);
@@ -423,24 +417,21 @@ function resolveTargetOutcome(
     rep?: string,
     mode: TargetMode = 'legacy',
 ): TargetOutcome {
-    if (t === null) return BLOCKED;
+    if (t === null) return null;
     if (typeof t === 'string') {
         const target = rep !== undefined ? t.replaceAll('*', rep) : t;
         if (mode === 'imports' && !target.startsWith('./')) {
-            return { status: 'resolved', value: externalImportTarget(ctx, target) };
+            return externalImportTarget(ctx, target);
         }
         let path: string | null;
         let suffix = '';
         if (mode === 'legacy') path = resolveLegacyPath(ctx, target);
         else ({ path, suffix } = packageTargetPath(ctx, target));
-        if (!path) return UNMATCHED;
+        if (!path) return undefined;
         return {
-            status: 'resolved',
-            value: {
-                path,
-                fileKind: extname(path) ? undefined : 'source',
-                specifierSuffix: suffix || undefined,
-            },
+            path,
+            fileKind: extname(path) ? undefined : 'source',
+            specifierSuffix: suffix || undefined,
         };
     }
     if (Array.isArray(t)) {
@@ -454,11 +445,11 @@ function resolveTargetOutcome(
                 lastInvalid = error;
                 continue;
             }
-            if (r.status === 'resolved') return r;
-            if (r.status === 'blocked') lastInvalid = null;
+            if (r) return r;
+            if (r === null) lastInvalid = null;
         }
         if (lastInvalid) throw lastInvalid;
-        return UNMATCHED;
+        return undefined;
     }
     if (t && typeof t === 'object') {
         for (const key of Object.keys(t)) {
@@ -470,11 +461,11 @@ function resolveTargetOutcome(
         for (const [c, value] of Object.entries(t)) {
             if (!active.includes(c)) continue;
             const r = resolveTargetOutcome(ctx, value, rep, mode);
-            if (r.status !== 'unmatched') return r;
+            if (r !== undefined) return r;
         }
-        return UNMATCHED;
+        return undefined;
     }
-    if (t === undefined) return UNMATCHED;
+    if (t === undefined) return undefined;
     throw invalidPackageTargetError(ctx, t);
 }
 
@@ -484,8 +475,7 @@ function resolveTarget(
     rep?: string,
     mode: TargetMode = 'legacy',
 ): ResolvedPath | null {
-    const outcome = resolveTargetOutcome(ctx, t, rep, mode);
-    return outcome.status === 'resolved' ? outcome.value : null;
+    return resolveTargetOutcome(ctx, t, rep, mode) ?? null;
 }
 
 // Longest-prefix-first, matching Node's exports/imports pattern specificity rule.
