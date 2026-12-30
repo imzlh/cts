@@ -49,6 +49,7 @@ function moduleHostNames(
     completionBinding?: string,
 ): readonly string[] {
     const names = payloadKind === PayloadKind.Json ? JSON_HOST_NAMES : HOST_NAMES;
+    if (bindings === undefined && completionBinding === undefined) return names;
     return [
         ...names,
         ...(bindings === undefined ? [] : Object.keys(bindings)),

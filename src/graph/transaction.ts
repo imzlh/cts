@@ -69,7 +69,7 @@ export class ModuleGraph {
 
     records(): readonly ModuleRecord[] {
         this.assertReadable();
-        return [...this.committed.values()].filter(record => record.isPublished);
+        return [...this.committed.values()];
     }
 
     module(record: ModuleRecord): CModuleEngine.Module {

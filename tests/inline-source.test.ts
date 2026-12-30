@@ -31,6 +31,7 @@ const loader: SourceLoader = {
 
 Deno.test('cts published modules outlive staging transactions and remain linkable', async () => {
     const graph = new ModuleGraph(new EngineModuleDriver());
+    deepStrictEqual(graph.records(), []);
     const publish = () => {
         const transaction = graph.begin();
         const record = transaction.prepare({ specPath: 'inline:published' }, {
@@ -38,13 +39,18 @@ Deno.test('cts published modules outlive staging transactions and remain linkabl
             source: 'export const answer = 42;',
         });
         transaction.result(record).initialize({});
+        deepStrictEqual(graph.records(), []);
         transaction.commit();
+        transaction.rollback();
+        strictEqual(graph.get(record.id), record);
         return new WeakRef(transaction);
     };
     const previous = publish();
     await new Promise(resolve => setTimeout(resolve, 0));
     engine.gc.run();
     strictEqual(previous.deref(), undefined);
+    const previousRecords = graph.records();
+    deepStrictEqual(previousRecords.map(record => record.id), ['inline:published']);
 
     const transaction = graph.begin();
     const consumer = transaction.prepare({ specPath: 'inline:consumer' }, {
@@ -57,7 +63,14 @@ Deno.test('cts published modules outlive staging transactions and remain linkabl
     transaction.connect(consumer, {
         ordinal: 0, operation: ModuleOperation.StaticImport, specifier: 'inline:published',
     }, graph.get('inline:published')!, 0);
+    deepStrictEqual(graph.records(), previousRecords);
     transaction.commit();
+    transaction.rollback();
+    const records = graph.records();
+    deepStrictEqual(records.map(record => record.id), ['inline:published', 'inline:consumer']);
+    strictEqual(previousRecords.length, 1);
+    strictEqual(Reflect.set(records, 'length', 0), true);
+    strictEqual(graph.records().length, 2);
     strictEqual((await graph.evaluate(consumer)).namespace.answer, 84);
 });
 
