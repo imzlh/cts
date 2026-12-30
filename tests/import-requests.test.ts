@@ -1,7 +1,7 @@
 import { deepStrictEqual, strictEqual, throws } from 'node:assert';
 import { ImportScanner } from '../src/import-scanner.ts';
 import { tryLoadOxc } from '../src/oxc.ts';
-import { extractImportRequests, extractImports } from '../src/scan.ts';
+import { extractImportRequests, requestSpecifiers } from '../src/scan.ts';
 import { ModuleOperation } from '../src/types.ts';
 
 const engine = import.meta.use('engine');
@@ -21,7 +21,7 @@ Deno.test('import requests preserve operation and occurrence order', () => {
         ['./same', ModuleOperation.DynamicImport],
         ['./same', ModuleOperation.Require],
     ]);
-    deepStrictEqual(extractImports(source), ['./same']);
+    deepStrictEqual(requestSpecifiers(requests), ['./same']);
 });
 
 Deno.test('import request spans retain raw literals with cooked specifiers', () => {

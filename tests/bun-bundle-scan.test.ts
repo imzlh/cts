@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { createConfig } from '../src/config.ts';
 import { DepScanner } from '../../src/loader/dependencies.ts';
-import { extractImports } from '../src/scan.ts';
+import { extractImportRequests, requestSpecifiers } from '../src/scan.ts';
 import { OxcTranspiler, tryLoadOxc } from '../src/oxc.ts';
 import { ModuleResolver } from '../src/resolve/index.ts';
 import { Transformer } from '../src/source/transform.ts';
@@ -21,9 +21,9 @@ Deno.test('bun:bundle detection can include type-only imports without changing g
         `import type { feature } from 'bun:\\x62undle';`,
     ]) {
         const source = `${declaration}\nimport './dependency.ts';`;
-        deepStrictEqual(extractImports(source, true, true), ['./dependency.ts'], declaration);
+        deepStrictEqual(requestSpecifiers(extractImportRequests(source, true, true)), ['./dependency.ts'], declaration);
         deepStrictEqual(
-            extractImports(source, true, true, { includeTypeOnlyImports: true }),
+            requestSpecifiers(extractImportRequests(source, true, true, { includeTypeOnlyImports: true })),
             ['bun:bundle', './dependency.ts'],
             declaration,
         );
@@ -35,8 +35,8 @@ Deno.test('bun:bundle detection can include type-only imports without changing g
         import type from './value.ts';
         export type { Feature } from './export-types.ts';
     `;
-    deepStrictEqual(extractImports(ordinary, true, true), ['./value.ts']);
-    deepStrictEqual(extractImports(ordinary, true, true, { includeTypeOnlyImports: true }),
+    deepStrictEqual(requestSpecifiers(extractImportRequests(ordinary, true, true)), ['./value.ts']);
+    deepStrictEqual(requestSpecifiers(extractImportRequests(ordinary, true, true, { includeTypeOnlyImports: true })),
         ['./types.ts', './value.ts']);
 });
 

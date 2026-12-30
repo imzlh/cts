@@ -41,15 +41,6 @@ export function isCompileTimeOnlyImport(specifier: string): boolean {
     return specifier === 'bun:bundle';
 }
 
-export function extractImports(
-    source: string,
-    isTs = true,
-    strict = false,
-    options: ImportScanOptions = {},
-): string[] {
-    return requestSpecifiers(extractImportRequests(source, isTs, strict, options));
-}
-
 export function requestSpecifiers(requests: readonly ImportRequest[]): string[] {
     const specifiers = new Set<string>();
     for (const request of requests) {
@@ -316,17 +307,6 @@ export function analyzeRuntimeExports(source: string, ...additionalSources: read
         openExports: true,
         completionBinding: completionBindingName(sources),
     };
-}
-
-/** Whether source references the lexical CommonJS hosts that can publish names at runtime. */
-export function mayCreateRuntimeExports(source: string): boolean {
-    let file: ReturnType<typeof parse>;
-    try {
-        file = parse(source, true, false, false);
-    } catch {
-        return true;
-    }
-    return collectHostBindings(source, file, true).openExports;
 }
 
 export function decodeStringToken(source: string, start: number, end: number): string {
