@@ -426,12 +426,6 @@ function hexDigit(code: number): number {
     return -1;
 }
 
-export function isTsLikePath(filename: string): boolean {
-    const ext = moduleExtension(filename);
-    return ext === '.ts' || ext === '.mts' || ext === '.cts' ||
-        ext === '.tsx' || ext === '.mtsx' || ext === '.ctsx';
-}
-
 export function isScannablePath(filename: string): boolean {
     const ext = moduleExtension(filename);
     return ext === '.ts' || ext === '.mts' || ext === '.cts' ||
