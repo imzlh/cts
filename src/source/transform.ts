@@ -324,16 +324,18 @@ export class Transformer {
                 }
                 rejectNonUtf8(bytes, filename);
                 const decoded = engine.decodeString(bytes);
-                return this.run(
+                const result = composeCaptureMap(this.runSucrase(
                     decoded, filename,
                     kind !== KIND_JSX && kind !== KIND_JS_TRANSFORM,
                     kind === KIND_TSX || kind === KIND_JSX,
                     mapKey,
                     kind === KIND_CTS,
-                    inputMap,
+                    inputMap !== undefined,
                     analysis.hasDecorators,
                     analysis.hasBundleImport,
-                );
+                ), inputMap);
+                if (result.sourceMap) this.registerSourceMap(mapKey ?? filename, result.sourceMap, inputMap !== undefined);
+                return result.code;
             }
             case KIND_JSON:
                 if (inputMap !== undefined) throw new Error('Source maps require JavaScript payloads.');
@@ -408,25 +410,6 @@ export class Transformer {
         } catch (e) {
             log.debug('transformer', () => `smap: ${moduleKey}: ${errMsg(e)}`);
         }
-    }
-
-    private run(
-        code: string,
-        filename: string,
-        isTypeScriptEnabled: boolean,
-        isJSXEnabled: boolean,
-        mapKey?: string,
-        keepUnusedImports = false,
-        inputMap?: SourceMapInput,
-        hasDecorators?: boolean,
-        hasBundleImport?: boolean,
-    ): string {
-        const result = composeCaptureMap(this.runSucrase(
-            code, filename, isTypeScriptEnabled, isJSXEnabled, mapKey,
-            keepUnusedImports, inputMap !== undefined, hasDecorators, hasBundleImport,
-        ), inputMap);
-        if (result.sourceMap) this.registerSourceMap(mapKey ?? filename, result.sourceMap, inputMap !== undefined);
-        return result.code;
     }
 
     private runSucrase(
