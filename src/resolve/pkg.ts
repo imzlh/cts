@@ -490,19 +490,20 @@ function resolveTarget(
 
 // Longest-prefix-first, matching Node's exports/imports pattern specificity rule.
 function matchWildcard(ctx: ResolveCtx, entries: [string, unknown][], sub: string, mode: TargetMode): ResolvedPath | null {
-    let best: { pre: string; suf: string; v: unknown; keyLength: number } | null = null;
-    for (const [k, v] of entries) {
-        if (!k.includes('*')) continue;
-        const pre = k.slice(0, k.indexOf('*')), suf = k.slice(k.indexOf('*') + 1);
-        if (k.lastIndexOf('*') !== k.indexOf('*') || sub.length < k.length) continue;
-        if (sub.startsWith(pre) && sub.endsWith(suf) &&
-            (!best || pre.length > best.pre.length || (pre.length === best.pre.length && k.length > best.keyLength))) {
-            best = { pre, suf, v, keyLength: k.length };
+    let best: { key: string; prefixLength: number; value: unknown } | null = null;
+    for (const [key, value] of entries) {
+        const wildcard = key.indexOf('*');
+        if (wildcard === -1 || sub.length < key.length || key.indexOf('*', wildcard + 1) !== -1) continue;
+        if (best && (wildcard < best.prefixLength ||
+            (wildcard === best.prefixLength && key.length <= best.key.length))) continue;
+        if (sub.startsWith(key.slice(0, wildcard)) && sub.endsWith(key.slice(wildcard + 1))) {
+            best = { key, prefixLength: wildcard, value };
         }
     }
     if (!best) return null;
-    const rep = sub.slice(best.pre.length, best.suf.length ? -best.suf.length : undefined);
-    return resolveTarget(ctx, best.v, rep, mode);
+    const suffixLength = best.key.length - best.prefixLength - 1;
+    const rep = sub.slice(best.prefixLength, sub.length - suffixLength);
+    return resolveTarget(ctx, best.value, rep, mode);
 }
 
 function exportsObjectKind(ctx: ResolveCtx, exports: Record<string, unknown>): 'subpath' | 'conditions' {
