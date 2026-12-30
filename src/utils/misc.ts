@@ -2,6 +2,7 @@ import { extname } from './path';
 import { err, ErrorKind } from '../errors';
 import { URL } from './url';
 
+const algorithm = import.meta.use('algorithm');
 const crypto = import.meta.use('crypto');
 const zlib = import.meta.use('zlib');
 
@@ -333,11 +334,11 @@ const TAR_ENTRY_TYPES: Record<string, TarFile['type']> = {
 
 /** ustar prefix (345..500) + name when magic is ustar; name alone is ≤100 bytes. */
 function tarHeaderPath(bytes: Uint8Array, pos: number, name: string): string {
-    const magic = String.fromCharCode(...bytes.subarray(pos + 257, pos + 263));
+    const magic = algorithm.latin1DecodeLoose(bytes.subarray(pos + 257, pos + 263));
     if (magic !== 'ustar\0' && magic !== 'ustar ') return name;
     const prefixSlice = bytes.subarray(pos + 345, pos + 500);
     const n = prefixSlice.indexOf(0);
-    const prefix = String.fromCharCode(...(n === -1 ? prefixSlice : prefixSlice.subarray(0, n)));
+    const prefix = algorithm.latin1DecodeLoose(n === -1 ? prefixSlice : prefixSlice.subarray(0, n));
     if (!prefix) return name;
     return name ? `${prefix}/${name}` : prefix;
 }
@@ -349,9 +350,9 @@ function parsePaxPath(content: Uint8Array): string | null {
         let j = i;
         while (j < content.length && content[j]! >= 0x30 && content[j]! <= 0x39) j++;
         if (j === i || content[j] !== 0x20) break;
-        const recLen = parseInt(String.fromCharCode(...content.subarray(i, j)), 10);
+        const recLen = parseInt(algorithm.latin1DecodeLoose(content.subarray(i, j)), 10);
         if (!(recLen > 0) || i + recLen > content.length) break;
-        const rec = String.fromCharCode(...content.subarray(j + 1, i + recLen));
+        const rec = algorithm.latin1DecodeLoose(content.subarray(j + 1, i + recLen));
         const eq = rec.indexOf('=');
         if (eq > 0 && rec.slice(0, eq) === 'path') {
             const v = rec.slice(eq + 1);
@@ -367,8 +368,7 @@ export function unTarGz(data: ArrayBuffer | Uint8Array): TarFile[] {
     const str = (off: number, len: number) => {
         const slice = bytes.subarray(off, off + len);
         const n = slice.indexOf(0);
-        // Spread is safe: tar header fields are at most 155 bytes.
-        return String.fromCharCode(...(n === -1 ? slice : slice.subarray(0, n)));
+        return algorithm.latin1DecodeLoose(n === -1 ? slice : slice.subarray(0, n));
     };
     const oct = (off: number, len: number) => {
         const s = str(off, len).trim();
@@ -401,7 +401,7 @@ export function unTarGz(data: ArrayBuffer | Uint8Array): TarFile[] {
         // GNU long name / pax path apply to the next real entry only.
         if (flag === 'L') {
             const n = content.indexOf(0);
-            nextPath = String.fromCharCode(...(n === -1 ? content : content.subarray(0, n)));
+            nextPath = algorithm.latin1DecodeLoose(n === -1 ? content : content.subarray(0, n));
             continue;
         }
         if (flag === 'x' || flag === 'g') {
