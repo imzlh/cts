@@ -40,7 +40,7 @@ export function prepareWasmPayload(
                 const imports = new Map(modules.map((name, index) => [name, namespaces[index]!]));
                 return instantiateWasmModule(nativeModule, filename, {
                     require: name => imports.get(name) ?? null,
-                }).exports;
+                });
             },
         },
     };

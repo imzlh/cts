@@ -270,15 +270,6 @@ function resolveGlobalImport(
     };
 }
 
-export interface WasmInstanceResult {
-    readonly exports: Record<string, unknown>;
-    readonly wrappedInstance: {
-        callFunction(name: string, ...args: CModuleWASM.WasmValue[]): CModuleWASM.WasmFunctionResult;
-        exports: Record<string, unknown>;
-    };
-    readonly instance: CModuleWASM.Instance;
-}
-
 export function loadWasmSource(source: Uint8Array | ArrayBuffer): CModuleWASM.Module {
     if (!wasm) throw new CompileError('WASM support not available in this build');
     return mapWasmError(() => wasm.load(source));
@@ -289,7 +280,7 @@ export function instantiateWasmModule(
     specPath: string,
     importSource: WasmImportSource,
     displayPath = specPath,
-): WasmInstanceResult {
+): WasmImportExports {
     const imports = wmod.imports();
     const standaloneImports = new WeakMap<object, number>();
     const pendingBindings: PendingTableBinding[] = [];
@@ -450,17 +441,6 @@ export function instantiateWasmModule(
         exportCache.set(key, ns[e.name]);
     }
 
-    // V8/Deno compatibility
-    const wrappedInst: {
-        callFunction(name: string, ...args: CModuleWASM.WasmValue[]): CModuleWASM.WasmFunctionResult;
-        exports: Record<string, unknown>;
-    } = {
-        callFunction: (name: string, ...args: CModuleWASM.WasmValue[]) =>
-            mapWasmError(() => inst.call(name, ...args)),
-        exports: ns,
-    };
-    Object.defineProperty(wrappedInst, Symbol.toStringTag, { value: 'WebAssembly.Instance' });
-
     log.debug('wasm', () => `loaded: ${exp.length} exports`);
-    return { exports: ns, wrappedInstance: wrappedInst, instance: inst };
+    return ns;
 }
