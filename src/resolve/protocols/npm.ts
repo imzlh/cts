@@ -90,6 +90,16 @@ function isSafeStoreVersionSegment(version: string): boolean {
         !version.includes(':') && !/[\u0000-\u0020\u007f]/.test(version);
 }
 
+function storePackageId(relative: string | null): { name: string; version: string } | null {
+    if (!relative) return null;
+    const at = relative.indexOf('@', relative.startsWith('@') ? 1 : 0);
+    if (at <= 0) return null;
+    const name = relative.slice(0, at);
+    const version = relative.slice(at + 1);
+    if (!isValidNpmPackageName(name) || !isSafeStoreVersionSegment(version)) return null;
+    return { name, version };
+}
+
 function rejectVersionAfterSubpath(raw: string, name: string, subpath: string): void {
     const at = subpath.lastIndexOf('@');
     if (at <= 0) return;
@@ -900,22 +910,16 @@ export class NpmHandler implements ProtocolHandler {
         return rel === 'package.json' ? '' : rel;
     }
 
-    /** Walk up from a store file to the `<cache>/<name>@<ver>` dir that owns it. */
     private storeOwnerOf(localPath: string): { dir: string; name: string; version: string } | null {
-        const root = normalizePath(this.cacheDir);
-        let dir = normalizePath(localPath);
-        let rel = relativePath(root, dir);
-        if (rel === null) return null;
-        while (rel !== '') {
-            const id = this.storePackageId(dir);
-            if (id) return { dir, name: id.name, version: id.version };
-            const up = dirname(dir);
-            if (up === dir) break;
-            dir = normalizePath(up);
-            rel = relativePath(root, dir);
-            if (rel === null) break;
-        }
-        return null;
+        const relative = relativePath(this.cacheDir, localPath);
+        if (!relative) return null;
+        const start = relative.startsWith('@') ? relative.indexOf('/') + 1 : 0;
+        const end = relative.indexOf('/', start);
+        const id = storePackageId(end === -1 ? relative : relative.slice(0, end));
+        if (!id) return null;
+        const path = normalizePath(localPath);
+        const dir = end === -1 ? path : path.slice(0, end - relative.length);
+        return { dir, name: id.name, version: id.version };
     }
 
     private *resolveRelative(spec: string, parent: string, attr?: Record<string, unknown>, onProgress?: ProgressCallback): Flow<ModuleInfo> {
@@ -1198,7 +1202,7 @@ export class NpmHandler implements ProtocolHandler {
                     const realRoot = real && this.realPath(root);
                     if (real) {
                         const relative = relativePath(this.realPath(this.cacheDir) ?? this.cacheDir, real);
-                        const id = relative ? this.storePackageId(joinPaths(this.cacheDir, relative)) : null;
+                        const id = storePackageId(relative);
                         const pkg = readPkg(candidate);
                         if (id?.name === name && pkg?.name === name && pkg.version === id.version
                             && isExactSemver(id.version) && !isNpmUrlStoreVersion(id.version)) {
@@ -1677,7 +1681,7 @@ export class NpmHandler implements ProtocolHandler {
                 // github:/tarball pins land in URL-tagged store dirs (+u…).
                 // A plain registry copy must not count as "complete".
                 if (isOpaqueVersionRange(range)) {
-                    const id = this.storePackageId(fs.realpath(linked));
+                    const id = storePackageId(relativePath(this.cacheDir, fs.realpath(linked)));
                     return !!id && isNpmUrlStoreVersion(id.version);
                 }
                 const child = readPkg(linked);
@@ -2248,8 +2252,8 @@ export class NpmHandler implements ProtocolHandler {
             }
             // Prefer store path identity — URL-tagged dirs differ by +u… even when
             // package.json.version is the same base semver.
-            const wantId = this.storePackageId(depDir);
-            const haveId = this.storePackageId(target);
+            const wantId = storePackageId(relativePath(this.cacheDir, depDir));
+            const haveId = storePackageId(relativePath(this.cacheDir, target));
             if (wantId && haveId) {
                 return wantId.name === haveId.name && wantId.version === haveId.version;
             }
@@ -2265,20 +2269,6 @@ export class NpmHandler implements ProtocolHandler {
         } catch {
             return false;
         }
-    }
-
-    /** name@version from store path when under cacheDir; else null. */
-    private storePackageId(dir: string): { name: string; version: string } | null {
-        const root = normalizePath(this.cacheDir);
-        const norm = normalizePath(dir);
-        const rel = relativePath(root, norm);
-        if (rel === null || rel === '') return null;
-        const at = rel.startsWith('@') ? rel.indexOf('@', 1) : rel.indexOf('@');
-        if (at <= 0) return null;
-        const name = rel.slice(0, at);
-        const version = rel.slice(at + 1);
-        if (!isValidNpmPackageName(name) || !isSafeStoreVersionSegment(version)) return null;
-        return { name, version };
     }
 
     private linkCacheAlias(name: string, dir: string): void {
