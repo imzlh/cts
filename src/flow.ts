@@ -8,7 +8,7 @@ const engine = import.meta.use('engine');
 const curlMod = import.meta.use('curl');
 const asyncfs = import.meta.use('asyncfs');
 
-export type ProgressCallback = (now: number, total: number) => void;
+export type ProgressCallback = (now: number, total: number, delta?: number) => void;
 
 export const enum StepType {
     FS_EXISTS,
@@ -160,10 +160,13 @@ function configureCurl(curl: CModuleCURL.CURL, step: NetFetchStep): void {
     if (step.onProgress || isEnabled('fetch')) {
         let lastLog = 0;
         let lastDone = -1;
+        let previousBytes = 0;
         curl.onProgress((dltotal, dlnow) => {
             const done = Number(dlnow);
             const total = Number(dltotal);
-            step.onProgress?.(done, total);
+            const delta = done < previousBytes ? done : done - previousBytes;
+            previousBytes = done;
+            step.onProgress?.(done, total, delta);
             const now = Date.now();
             if (isEnabled('fetch') && done !== lastDone && now - lastLog >= 1000) {
                 lastLog = now;

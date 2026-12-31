@@ -1,5 +1,6 @@
 import { fmtBytes } from './misc';
 import { readEnv } from './env';
+import type { ProgressCallback } from '../flow';
 
 const os = import.meta.use('os');
 const engine = import.meta.use('engine');
@@ -65,7 +66,7 @@ export class PrecacheProgress {
     private retainedFinished: DownloadItem[] = [];
     private lastFinished: DownloadItem | null = null;
 
-    private lastBytes    = 0;
+    private pendingBytes = 0;
     private lastBytesMs  = Date.now();
     private speed        = 0;
 
@@ -107,8 +108,8 @@ export class PrecacheProgress {
         this.addItem(key, label, 0, false, retainFinished);
     }
 
-    onDownloadProgress(spec: string): (now: number, total: number) => void {
-        return (now: number, total: number) => {
+    onDownloadProgress(spec: string): ProgressCallback {
+        return (now: number, total: number, delta?: number) => {
             const item = this.items.get(spec);
             if (!item) {
                 this.addItem(spec, `fetch ${short(spec)}`, total, true);
@@ -116,7 +117,7 @@ export class PrecacheProgress {
                 item.label = `fetch ${short(spec)}`;
                 item.downloaded = true;
             }
-            this.updateItem(spec, now, total);
+            this.updateItem(spec, now, total, delta);
             this.ensureTimer();
         };
     }
@@ -184,6 +185,9 @@ export class PrecacheProgress {
         this.retainedFinished = [];
         this.lastFinished = null;
         this.activity = null;
+        this.pendingBytes = 0;
+        this.lastBytesMs = Date.now();
+        this.speed = 0;
     }
 
     /** Terminal shutdown: no further paints. */
@@ -219,18 +223,17 @@ export class PrecacheProgress {
         this.ensureTimer();
     }
 
-    private updateItem(key: string, done: number, total: number): void {
+    private updateItem(key: string, done: number, total: number, delta?: number): void {
         const item = this.items.get(key);
         if (!item || item.finished) return;
+        this.pendingBytes += delta ?? (done < item.done ? done : done - item.done);
         item.done = done;
         if (total) item.total = total;
         const now = Date.now();
         const dt = now - this.lastBytesMs;
         if (dt > 500) {
-            let allDone = 0;
-            for (const v of this.items.values()) if (!v.finished) allDone += v.done;
-            this.speed = Math.max(0, (allDone - this.lastBytes) / (dt / 1000));
-            this.lastBytes = allDone;
+            this.speed = this.pendingBytes / (dt / 1000);
+            this.pendingBytes = 0;
             this.lastBytesMs = now;
         }
     }
