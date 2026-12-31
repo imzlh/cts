@@ -1,12 +1,13 @@
 import { ModuleGraph, type ModuleGraphTransaction } from '../graph';
 import { ModuleRecord } from '../graph/record';
-import type { ModuleEvaluationResult } from '../model/module';
 import {
     ModuleOperation,
     type ImportRequest,
 } from '../types';
 import {
     PayloadKind,
+    sameAttributes,
+    type ModuleEvaluationResult,
     type ModuleRequest,
     type ModuleSource,
 } from '../model/module';
@@ -768,11 +769,8 @@ export class UnifiedCompiler {
         for (const request of requests) {
             if (request.operation !== ModuleOperation.StaticImport) continue;
             const native = record.nativeRequests[nativeIndex];
-            const attributes = request.attributes ?? {};
-            const keys = Object.keys(attributes);
             if (!native || native.specifier !== request.specifier ||
-                keys.length !== Object.keys(native.attributes ?? {}).length ||
-                keys.some(key => attributes[key] !== native.attributes?.[key])) {
+                !sameAttributes(request.attributes, native.attributes)) {
                 throw new UnifiedCompilerError(
                     'ERR_NATIVE_REQUEST_MISSING',
                     `Static request '${request.specifier}' does not match dependency ${nativeIndex} in ${record.id}`,
@@ -910,35 +908,32 @@ export class UnifiedCompiler {
         original: readonly ImportRequest[],
         generated: readonly ImportRequest[],
     ): ImportRequest[] {
-        const signatures = (request: ImportRequest): string => JSON.stringify([
-            request.specifier, request.operation, request.runtimeUnknown === true,
-            request.attributesKnown !== false,
-            Object.keys(request.attributes ?? {}).sort().map(key => [key, request.attributes![key]]),
-        ]);
-        const rawIndices = new Map<string, number[]>();
+        if (!generated.length) return [];
+        const signature = (request: ImportRequest): string => {
+            const { attributes, specifier, operation } = request;
+            const keys = attributes && Object.keys(attributes);
+            if (!keys?.length && request.attributesKnown !== false && request.runtimeUnknown !== true) {
+                return operation + ':' + specifier;
+            }
+            return stringifyJson([specifier, operation, request.runtimeUnknown === true,
+                request.attributesKnown !== false, keys?.sort().map(key => [key, attributes![key]]) ?? []]);
+        };
+        const groups = new Map<string, { indices: number[]; count: number; next: number }>();
         original.forEach((request, index) => {
-            const signature = signatures(request);
-            const indices = rawIndices.get(signature);
-            if (indices) indices.push(index);
-            else rawIndices.set(signature, [index]);
+            const key = signature(request);
+            const group = groups.get(key);
+            if (group) group.indices.push(index);
+            else groups.set(key, { indices: [index], count: 0, next: 0 });
         });
-        const generatedSignatures = generated.map(signatures);
-        const generatedCounts = new Map<string, number>();
-        for (const signature of generatedSignatures) {
-            generatedCounts.set(signature, (generatedCounts.get(signature) ?? 0) + 1);
-        }
-        const consumed = new Map<string, number>();
+        const matches = generated.map(request => {
+            const group = groups.get(signature(request));
+            if (group) group.count++;
+            return group;
+        });
         return generated.map((request, index) => {
-            const signature = generatedSignatures[index]!;
-            const indices = rawIndices.get(signature);
-            const position = consumed.get(signature) ?? 0;
-            consumed.set(signature, position + 1);
-            return Object.freeze({
-                ...request,
-                sourceOccurrence: indices && indices.length === generatedCounts.get(signature)
-                    ? indices[position]!
-                    : null,
-            });
+            const group = matches[index];
+            const sourceOccurrence = group && group.indices.length === group.count ? group.indices[group.next++]! : null;
+            return Object.freeze({ ...request, sourceOccurrence });
         });
     }
 
