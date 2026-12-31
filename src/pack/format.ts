@@ -287,84 +287,47 @@ export function decodePack(bytes: Uint8Array): PackContainer {
     }
 
     const manifestText = engine.decodeString(manifestBytes);
-    // The digest cannot catch duplicate keys (it hashes them faithfully).
-    assertNoDuplicateKeys(manifestText);
     let parsed: unknown;
     try {
         parsed = JSON.parse(manifestText);
     } catch (e) {
         throw new Error(`Invalid .jspack file: malformed manifest: ${errMsg(e)}`);
     }
+    assertNoDuplicateKeys(manifestText);
     const blob = bytes.subarray(manifestEnd);
     const manifest = validateManifest(parsed, blob.byteLength, true);
     return { manifest: manifest as ValidatedPackManifest, blob };
 }
 
-/** Scan the JSON string at `start`; null if malformed. Escapes are decoded. */
-function scanJsonString(text: string, start: number): { value: string; end: number } | null {
-    let out = '';
-    let i = start + 1;
-    while (i < text.length) {
-        const ch = text[i]!;
-        if (ch === '"') return { value: out, end: i + 1 };
-        if (ch !== '\\') { out += ch; i++; continue; }
-        const esc = text[i + 1];
-        if (esc === undefined) return null;
-        if (esc === 'u') {
-            const hex = text.slice(i + 2, i + 6);
-            if (hex.length < 4) return null;
-            let code = 0;
-            for (let k = 0; k < 4; k++) {
-                const c = hex.charCodeAt(k);
-                const d = c >= 48 && c <= 57 ? c - 48
-                    : c >= 97 && c <= 102 ? c - 87
-                    : c >= 65 && c <= 70 ? c - 55
-                    : -1;
-                if (d < 0) return null;
-                code = code * 16 + d;
-            }
-            out += String.fromCharCode(code);
-            i += 6;
-            continue;
-        }
-        const simple = esc === 'n' ? '\n' : esc === 't' ? '\t' : esc === 'r' ? '\r'
-            : esc === 'b' ? '\b' : esc === 'f' ? '\f' : esc === '/' ? '/'
-            : esc === '\\' ? '\\' : esc === '"' ? '"' : null;
-        if (simple === null) return null;
-        out += simple;
-        i += 2;
-    }
-    return null;
-}
-
-/** Reject a repeated key inside any one object: JSON.parse keeps only the last,
- *  so the file would run differently than it reads. */
 function assertNoDuplicateKeys(text: string): void {
-    // null frame = array (no keys); Set frame = object.
-    const stack: Array<Set<string> | null> = [];
-    let i = 0;
-    while (i < text.length) {
-        const ch = text[i]!;
-        if (ch === '{') { stack.push(new Set<string>()); i++; continue; }
-        if (ch === '[') { stack.push(null); i++; continue; }
-        if (ch === '}' || ch === ']') { stack.pop(); i++; continue; }
-        if (ch !== '"') { i++; continue; }
-        const str = scanJsonString(text, i);
-        if (str === null) return; // JSON.parse reports it next
-        let j = str.end;
-        while (j < text.length && (text[j] === ' ' || text[j] === '\t' || text[j] === '\n' || text[j] === '\r')) j++;
-        if (text[j] === ':') {
-            const frame = stack.length > 0 ? stack[stack.length - 1] : undefined;
-            if (frame) {
-                if (frame.has(str.value)) {
-                    throw new Error(
-                        `Invalid .jspack file: manifest repeats the key "${str.value}"; ` +
-                        `JSON keeps only the last value, so the file would run differently than it reads`);
-                }
-                frame.add(str.value);
-            }
+    const stack: Set<string>[] = [];
+    for (let index = 0; index < text.length; index++) {
+        const token = text[index];
+        if (token === '{') stack.push(new Set());
+        else if (token === '}') stack.pop();
+        if (token !== '"') continue;
+
+        const start = index;
+        for (;;) {
+            index = text.indexOf('"', index + 1);
+            if (index === -1) return;
+            let slash = index;
+            while (text[slash - 1] === '\\') slash--;
+            if ((index - slash) % 2 === 0) break;
         }
-        i = str.end;
+        const end = index;
+        while (text.charCodeAt(index + 1) <= 32) index++;
+        if (text[index + 1] !== ':') continue;
+
+        const raw = text.slice(start + 1, end);
+        const key: string = raw.includes('\\') ? JSON.parse(text.slice(start, end + 1)) : raw;
+        const keys = stack[stack.length - 1]!;
+        if (keys.has(key)) {
+            throw new Error(
+                `Invalid .jspack file: manifest repeats the key "${key}"; ` +
+                `JSON keeps only the last value, so the file would run differently than it reads`);
+        }
+        keys.add(key);
     }
 }
 
