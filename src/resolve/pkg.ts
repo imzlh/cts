@@ -300,12 +300,12 @@ function externalImportTarget(ctx: ResolveCtx, target: string): ResolvedPath {
     return { path: target, externalSpecifier: true };
 }
 
-function isRegularFile(path: string): boolean {
+function statPath(path: string): CModuleFS.Stats | null {
     try {
-        return fs.stat(path).isFile;
+        return fs.stat(path);
     } catch (error) {
         if (!isMissingFileError(error)) throw error;
-        return false;
+        return null;
     }
 }
 
@@ -557,20 +557,9 @@ export function resolveMain(ctx: ResolveCtx): ResolvedPath | null {
         : ['index.js', 'index.mjs', 'index.cjs', 'index.ts'];
     for (const f of fallbacks) {
         const p = joinPaths(ctx.pkgDir, f);
-        if (isRegularFile(p)) return { path: p };
+        if (statPath(p)?.isFile) return { path: p };
     }
     return null;
-}
-
-/** Nested folder package.json (e.g. constants/package.json → main). */
-function resolveNestedPackageDir(ctx: ResolveCtx, dir: string): ResolvedPath | null {
-    try {
-        if (!fs.stat(dir).isDirectory) return null;
-    } catch {
-        return null;
-    }
-    const nested = createCtx(dir, { operation: ctx.operation, resolvedConditions: packageConditions(ctx) });
-    return nested ? resolveMain(nested) : null;
 }
 
 function resolvedSubpath(path: string): ResolvedPath {
@@ -595,11 +584,11 @@ export function resolveSubpath(ctx: ResolveCtx, sub: string): ResolvedPath | nul
     // Import package subpaths are exact. Keep the nested package.json exception,
     // but do not add source extensions or directory indexes here.
     if (ctx.operation !== ModuleOperation.Require) {
-        if (isRegularFile(base)) return resolvedSubpath(base);
-        // react-remove-scroll-bar/constants etc. — folder package, no exports field
-        const nested = resolveNestedPackageDir(ctx, base);
-        if (nested) return nested;
-        return null;
+        const stat = statPath(base);
+        if (stat?.isFile) return resolvedSubpath(base);
+        if (!stat?.isDirectory) return null;
+        const nested = createCtx(base, { operation: ctx.operation, resolvedConditions: packageConditions(ctx) });
+        return nested ? resolveMain(nested) : null;
     }
     try {
         const path = resolvePackagePath(base);
