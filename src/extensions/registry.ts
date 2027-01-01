@@ -85,15 +85,10 @@ function freezeSnapshot(location: SourceLocation, snapshot: SourceSnapshot): Sou
     });
 }
 
-function remove<T>(items: T[], item: T): void {
-    const index = items.indexOf(item);
-    if (index !== -1) items.splice(index, 1);
-}
-
 /** Runtime-scoped protocol and transform registrations. */
 export class LoaderExtensions {
     private readonly protocols = new Map<string, LoaderExtension>();
-    private readonly transforms: { readonly hook: TransformHook }[] = [];
+    private transforms: readonly { readonly hook: TransformHook }[] = [];
     private readonly conditions = new Set<string>();
     private epoch = 0;
     private closed = false;
@@ -137,9 +132,11 @@ export class LoaderExtensions {
     registerTransformer(hook: TransformHook): Disposable {
         this.assertOpen();
         const registration = { hook };
-        this.transforms.unshift(registration);
+        this.transforms = [registration, ...this.transforms];
         this.epoch++;
-        return this.disposable(() => remove(this.transforms, registration));
+        return this.disposable(() => {
+            this.transforms = this.transforms.filter(entry => entry !== registration);
+        });
     }
 
     registerCondition(condition: string): Disposable {
@@ -179,11 +176,10 @@ export class LoaderExtensions {
             return await fallback(request);
         }
         const extension = this.protocols.get(scheme);
-        const location = extension?.resolveAsync
+        if (!extension) return await fallback(request);
+        const location = extension.resolveAsync
             ? await extension.resolveAsync(request)
-            : extension?.resolve
-                ? extension.resolve(request)
-                : await fallback(request);
+            : extension.resolve?.(request);
         return location === null || location === undefined
             ? await fallback(request)
             : freezeLocation(scheme, location);
@@ -223,9 +219,10 @@ export class LoaderExtensions {
 
     transform(input: TransformInput, location: SourceLocation, fallback: (input: TransformInput) => TransformInput): TransformInput {
         this.assertOpen();
+        if (this.transforms.length === 0) return fallback(input);
         const scheme = schemeOf(location.specPath);
         if (scheme !== null && PACK_SCHEMES.has(scheme)) return fallback(input);
-        const transforms = [...this.transforms];
+        const transforms = this.transforms;
         const dispatch = (current: TransformInput, index: number): TransformInput => {
             if (index < 0) return fallback(current);
             const { hook } = transforms[index]!;
@@ -238,7 +235,7 @@ export class LoaderExtensions {
         if (this.closed) return;
         this.closed = true;
         this.protocols.clear();
-        this.transforms.length = 0;
+        this.transforms = [];
         this.conditions.clear();
         this.epoch++;
     }

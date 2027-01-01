@@ -381,7 +381,40 @@ Deno.test('cts protocol registrations retain provider instances and method snaps
         strictEqual(extensions.loadSync(location, unexpected).source, 'export const value = 42;');
         strictEqual((await extensions.load(location, unexpected)).source, 'export const value = 42;');
         registration.dispose();
-        strictEqual(extensions.resolve(request, () => location), location);
+        const fallbackLocation: SourceLocation = { specPath: 'file:///fallback.json', payloadKind: PayloadKind.Json };
+        for (const specifier of [request.specifier, 'absent:entry']) {
+            const fallbackRequest = sourceRequest(specifier, request.parent, request.operation);
+            let fallbacks = 0;
+            const fallback = (current: typeof request): SourceLocation => {
+                strictEqual(current, fallbackRequest);
+                fallbacks++;
+                return fallbackLocation;
+            };
+            strictEqual(extensions.resolve(fallbackRequest, fallback), fallbackLocation);
+            strictEqual(fallbacks, 1);
+            strictEqual(await extensions.resolveAsync(fallbackRequest, fallback), fallbackLocation);
+            strictEqual(fallbacks, 2);
+        }
+        for (const extension of [{ resolve: () => null }, { resolveAsync: async () => null }]) {
+            const declining = extensions.registerProtocol('provider', extension);
+            try {
+                let fallbacks = 0;
+                strictEqual(await extensions.resolveAsync(request, async () => {
+                    fallbacks++;
+                    return fallbackLocation;
+                }), fallbackLocation);
+                strictEqual(fallbacks, 1);
+            } finally {
+                declining.dispose();
+            }
+        }
+        const invalid = extensions.registerProtocol('provider', { resolve: () => fallbackLocation });
+        try {
+            throws(() => extensions.resolve(request, unexpected), { code: ExtensionErrorCode.IdentityMismatch });
+            await rejects(extensions.resolveAsync(request, unexpected), { code: ExtensionErrorCode.IdentityMismatch });
+        } finally {
+            invalid.dispose();
+        }
         registration.dispose();
     } finally {
         extensions.dispose();
@@ -397,6 +430,7 @@ Deno.test('cts transformers preserve registration ownership and dispatch snapsho
     const appendFirst = append('A');
     for (const [removed, expected] of [[0, 'BA'], [2, 'AB']] as const) {
         const extensions = new LoaderExtensions();
+        strictEqual(transform(extensions), '');
         const registrations = [
             extensions.registerTransformer(appendFirst),
             extensions.registerTransformer(append('B')),
@@ -404,12 +438,18 @@ Deno.test('cts transformers preserve registration ownership and dispatch snapsho
         ];
         try {
             strictEqual(transform(extensions), 'ABA');
+            const input = { source: '' };
+            for (const specPath of ['pack:/entry.js', 'ctsview:entry']) {
+                strictEqual(extensions.transform(input, { ...location, specPath }, current => current), input);
+            }
             registrations[removed]!.dispose();
             strictEqual(transform(extensions), expected);
             const epoch = extensions.cacheEpoch;
             registrations[removed]!.dispose();
             strictEqual(extensions.cacheEpoch, epoch);
             strictEqual(transform(extensions), expected);
+            for (const registration of registrations) registration.dispose();
+            strictEqual(transform(extensions), '');
         } finally {
             extensions.dispose();
         }
