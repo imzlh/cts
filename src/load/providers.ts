@@ -56,6 +56,7 @@ export interface SourceResolveOptions {
     readonly occurrence?: number;
     readonly attributes?: Readonly<Record<string, string>>;
     readonly conditions?: readonly string[];
+    readonly mapDefaultLocation?: (location: SourceLocation) => SourceLocation;
 }
 
 export interface SourceSnapshot {

@@ -172,16 +172,16 @@ export class ResolverSourceLoader implements SourceLoader {
         const request = requestOf(specifier, parent, options, this.resolver, this.extensions);
         const parentLocation = this.parentLocation(parent, options);
         return hasModuleResolveHooks() && !this.isPacked(parent)
-            ? this.resolveWithHooks(request, false, options?.parentURL, parentLocation)
-            : this.remember(this.resolveBase(request, false, parentLocation), request);
+            ? this.resolveWithHooks(request, false, options?.parentURL, parentLocation, options?.mapDefaultLocation)
+            : this.remember(this.resolveBase(request, false, parentLocation, options?.mapDefaultLocation), request);
     }
 
     resolveForInspection(specifier: string, parent: string, options?: SourceResolveOptions): SourceLocation {
         const request = requestOf(specifier, parent, options, this.resolver, this.extensions);
         const parentLocation = this.parentLocation(parent, options);
         return hasModuleResolveHooks() && !this.isPacked(parent)
-            ? this.resolveWithHooks(request, true, options?.parentURL, parentLocation)
-            : this.resolveBase(request, true, parentLocation);
+            ? this.resolveWithHooks(request, true, options?.parentURL, parentLocation, options?.mapDefaultLocation)
+            : this.resolveBase(request, true, parentLocation, options?.mapDefaultLocation);
     }
 
     resolveFinalTarget(specifier: string, parent: string, options?: SourceResolveOptions): SourceLocation {
@@ -203,12 +203,15 @@ export class ResolverSourceLoader implements SourceLoader {
         const request = requestOf(specifier, parent, options, this.resolver, this.extensions);
         const parentLocation = this.parentLocation(parent, options);
         if (hasModuleResolveHooks() && !this.isPacked(parent)) {
-            return this.resolveWithHooks(request, false, options?.parentURL, parentLocation);
+            return this.resolveWithHooks(request, false, options?.parentURL, parentLocation, options?.mapDefaultLocation);
         }
         const baseRequest = this.baseRequest(request);
         const location = await this.extensions.resolveAsync(baseRequest, current => this.resolver.resolveAsync(
             current.specifier, current.parent, requestAttributes(current), undefined, parentLocation?.localPath,
-        ).then(locationOf));
+        ).then(info => {
+            const location = locationOf(info);
+            return current.attributes.type === undefined ? options?.mapDefaultLocation?.(location) ?? location : location;
+        }));
         return this.remember(location, request);
     }
 
@@ -236,14 +239,22 @@ export class ResolverSourceLoader implements SourceLoader {
         return this.extensions.transform(input, sourceLocation, current => current);
     }
 
-    private resolveBase(request: SourceRequest, inspect = false, parentLocation?: SourceLocation): SourceLocation {
-        return this.extensions.resolve(this.baseRequest(request), current => locationOf(inspect
-            ? this.resolver.resolveForInspection(
-                current.specifier, current.parent, requestAttributes(current), parentLocation?.localPath,
-            )
-            : this.resolver.resolve(
-                current.specifier, current.parent, requestAttributes(current), parentLocation?.localPath,
-            )));
+    private resolveBase(
+        request: SourceRequest,
+        inspect = false,
+        parentLocation?: SourceLocation,
+        mapDefaultLocation?: SourceResolveOptions['mapDefaultLocation'],
+    ): SourceLocation {
+        return this.extensions.resolve(this.baseRequest(request), current => {
+            const location = locationOf(inspect
+                ? this.resolver.resolveForInspection(
+                    current.specifier, current.parent, requestAttributes(current), parentLocation?.localPath,
+                )
+                : this.resolver.resolve(
+                    current.specifier, current.parent, requestAttributes(current), parentLocation?.localPath,
+                ));
+            return current.attributes.type === undefined ? mapDefaultLocation?.(location) ?? location : location;
+        });
     }
 
     private baseRequest(request: SourceRequest): SourceRequest {
@@ -265,6 +276,7 @@ export class ResolverSourceLoader implements SourceLoader {
         inspect = false,
         publishedParentURL?: string,
         parentLocation?: SourceLocation,
+        mapDefaultLocation?: SourceResolveOptions['mapDefaultLocation'],
     ): SourceLocation {
         const resolvedParent = this.locations.get(request.parent) ?? this.views.get(request.parent) ??
             locationOf(this.resolver.getInfo(request.parent));
@@ -289,10 +301,10 @@ export class ResolverSourceLoader implements SourceLoader {
                 request.occurrence,
             );
             const currentParentLocation = current.parent === request.parent ? parentLocation : undefined;
-            const location = this.resolveBase(current, inspect, currentParentLocation);
+            const location = this.resolveBase(current, inspect, currentParentLocation, mapDefaultLocation);
             const terminal: ModuleResolveResult = {
                 url: locationUrl(location),
-                format: hookFormat(location.payloadKind),
+                format: hookFormat(location.payloadKind, location.lang),
                 shortCircuit: true,
             };
             terminals.push({ result: terminal, url: terminal.url, location, request: current });
@@ -329,7 +341,7 @@ export class ResolverSourceLoader implements SourceLoader {
         const location = this.resolveBase(sourceRequest(
             result.url, request.parent, request.operation, request.attributes, request.conditions,
             request.occurrence,
-        ), inspect);
+        ), inspect, undefined, mapDefaultLocation);
         const resolved = this.withPayloadHint(location, result.format, !inspect);
         return inspect ? resolved : this.remember(resolved, request);
     }
