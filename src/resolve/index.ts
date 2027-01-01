@@ -481,8 +481,10 @@ export class ModuleResolver {
         }
 
         const bunInternalParent = this.bunInternalParent(parent);
-        const internalNode = await this.internalNodeAsync(spec, parent);
-        const nodeRelative = await this.nodeRelativeAsync(spec, parent, sourceParentPath);
+        const internalNode = bunInternalParent && isBuiltinSpecifier(spec)
+            ? await this.internalNodeAsync(spec, parent) : null;
+        const nodeRelative = parent.startsWith('node:') && isRelative(spec)
+            ? await this.nodeRelativeAsync(spec, parent, sourceParentPath) : null;
         if (spec.includes('\\') || spec[1] === ':') spec = canonicalizePath(spec);
 
         if (isBunInternalSpecifier(spec) && !this.bun.isIssuedInternal(spec)) {

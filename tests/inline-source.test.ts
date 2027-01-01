@@ -79,6 +79,7 @@ Deno.test('cts inline entries resolve dependencies from their local source locat
     const config = createConfig({
         cacheDir: join(root, 'cache'), disableLock: true, enableCache: false, enableOxc: false,
         cachedOnly: true, silent: true,
+        importMap: { 'extension-alias:entry': toPosixPath(join(root, 'static.js')) },
     });
     const resolver = new ModuleResolver(config, root, true);
     const runtime = new V4Runtime({ loader: new ResolverSourceLoader(resolver) });
@@ -108,6 +109,8 @@ Deno.test('cts inline entries resolve dependencies from their local source locat
         runtime.setEntry(location);
         strictEqual(runtime.resolve('./static.js', location.specPath).specPath,
             pathToFileURL(join(root, 'static.js')).href);
+        strictEqual(runtime.resolve('extension-alias:entry', location.specPath).specPath,
+            pathToFileURL(join(root, 'static.js')).href);
         const namespace = await runtime.evaluateSource(`
             import { url } from './static.js';
             import { url as localPackageUrl } from 'local-entry';
@@ -126,6 +129,8 @@ Deno.test('cts inline entries resolve dependencies from their local source locat
         strictEqual(namespace.requiredPackageUrl, pathToFileURL(join(localPackage, 'index.js')).href);
         strictEqual((await runtime.import('./dynamic.js', location.specPath)).url,
             pathToFileURL(join(root, 'dynamic.js')).href);
+        strictEqual((await runtime.import('extension-alias:entry', location.specPath)).url,
+            pathToFileURL(join(root, 'static.js')).href);
         strictEqual((await runtime.import('#local', location.specPath)).url,
             pathToFileURL(join(root, 'local.js')).href);
         strictEqual((await runtime.import('local-entry', location.specPath)).url,
